@@ -1,4 +1,5 @@
 #include "rootd_ap_filter.h"
+#include "rootd_ap_config.h"
 #include "rootd_net.h"
 #include <assert.h>
 #include <stdio.h>
@@ -12,8 +13,8 @@ static const char *const rules[] = {
     "-N ALLPLAY_AP_OUT",
     "-A ALLPLAY_AP_OUT -p udp --sport 67 --dport 68 -j ACCEPT",
     "-A ALLPLAY_AP_OUT -j DROP",
-    "-A INPUT -i allplayap0 -j ALLPLAY_AP_IN",
-    "-A OUTPUT -o allplayap0 -j ALLPLAY_AP_OUT",
+    "-A INPUT -i " ROOTD_AP_NAME " -j ALLPLAY_AP_IN",
+    "-A OUTPUT -o " ROOTD_AP_NAME " -j ALLPLAY_AP_OUT",
 };
 static unsigned live, writes, fail_at;
 static unsigned inserts;
@@ -37,7 +38,7 @@ int firewall_exec(const char *const args[], char *output, size_t cap) {
     }
     assert(!output && !cap);
     if (strcmp(args[0], "-C") && ++writes == fail_at) return 1;
-    const char *insert[] = {"-A", "INPUT", "-i", "allplayap0", "-j", "ALLPLAY_AP_IN", NULL};
+    const char *insert[] = {"-A", "INPUT", "-i", ROOTD_AP_NAME, "-j", "ALLPLAY_AP_IN", NULL};
     if (!strcmp(args[0], "-I")) {
         assert(!strcmp(args[1], "INPUT") && !strcmp(args[2], "4"));
         for (unsigned j = 2; insert[j]; ++j) assert(!strcmp(args[j + 1], insert[j]));
@@ -81,7 +82,7 @@ int main(void) {
     unreadable = true;
     assert(!rootd_ap_filter_start() && !writes);
     unreadable = false;
-    extra = "-A INPUT -i allplayap0 -j OTHER\n";
+    extra = "-A INPUT -i " ROOTD_AP_NAME " -j OTHER\n";
     assert(!rootd_ap_filter_start() && !writes);
     extra = "";
     live = 1;
@@ -104,7 +105,7 @@ int main(void) {
     extra = "";
     assert(!rootd_ap_filter_recover() && live == 253);
     live = 255;
-    extra = "-A ALLPLAY_AP_IN -i allplayap0 -p tcp -j ACCEPT\n";
+    extra = "-A ALLPLAY_AP_IN -i " ROOTD_AP_NAME " -p tcp -j ACCEPT\n";
     assert(rootd_ap_filter_recover() && !live);
     extra = "";
     assert(rootd_ap_filter_recover() && !live);

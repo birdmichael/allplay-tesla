@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "car_audio.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,7 @@
     exit(1); } } while (0)
 
 static void write_text(const char *path, const char *text, mode_t mode) {
+    CHECK(unlink(path) == 0 || errno == ENOENT);
     FILE *f = fopen(path, "w");
     CHECK(f && fputs(text, f) >= 0 && fclose(f) == 0);
     CHECK(chmod(path, mode) == 0);

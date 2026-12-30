@@ -1,5 +1,6 @@
 // Exercise the controller without a real radio, network namespace or system bus.
 #include "rootd_ap.h"
+#include "rootd_ap_config.h"
 #include "rootd_ap_dhcp.h"
 #include "rootd_ap_filter.h"
 #include "rootd_ap_supplicant.h"
@@ -10,7 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define NAME "allplayap0"
+#define NAME ROOTD_AP_NAME
 #define DEV "phy#78\n\tInterface wlan0\n\t\ttype managed\n"
 #define ACTIVE "phy#78\n\tInterface p2p0\n\t\ttype P2P-device\n\tInterface wlan0\n\t\ttype managed\n" \
                "\t\tchannel 149 (5745 MHz), width: 80 MHz, center1: 5775 MHz\n"
@@ -31,7 +32,7 @@ static const char *info_ap = AP_INFO "\tchannel 149 (5745 MHz), width: 20 MHz, c
 static const char *wl_channel = WL_CHANNEL("149");
 static const char *info_after_wl;
 static unsigned wl_queries;
-static bool bcm, lose_alias_on_query;
+static bool bcm, lose_alias_on_query, reject_station_add;
 static enum { NO_CLEANUP, LINK_DOWN, AP_TYPE } cleanup;
 static HotspotInfo credentials = {"TestAP", "test-pass"};
 static DBusConnection *bus;
@@ -105,11 +106,14 @@ int wifi_exec(const char *const a[], char *out, size_t cap) {
         assert(dev ? !a[1] : !strcmp(a[0], "phy") && !strcmp(a[1], expected_phy) && !strcmp(a[2], "info"));
         assert(strlen(dev ? listing : caps) < cap);
         strcpy(out, dev ? listing : caps);
-    } else if (!strcmp(a[0], "phy")) {
-        assert(!index_ap && !strcmp(a[1], expected_phy) && !strcmp(a[2], "interface") &&
+    } else if (!strcmp(a[2], "interface")) {
+        bool station = !strcmp(a[0], "dev");
+        if (station) assert(bcm && !strcmp(a[1], "wlan0"));
+        else assert(!strcmp(a[0], "phy") && !strcmp(a[1], expected_phy) && (!bcm || reject_station_add));
+        assert(!index_ap &&
                !strcmp(a[3], "add") && !strcmp(a[4], NAME) && !strcmp(a[5], "type") &&
                !strcmp(a[6], bcm ? "managed" : "__ap") && !a[7]);
-        if (fail == ADD) return 1;
+        if (fail == ADD || (station && reject_station_add)) return 1;
         index_ap = 244;
         ++adds;
     } else {
@@ -366,6 +370,13 @@ static void check_bcm4359(void) {
     check_bcm_channel();
     assert(rootd_ap_stop(bus));
     clean();
+
+    // Fall back to the wiphy if the station device rejects the managed link.
+    reject_station_add = true;
+    assert(rootd_ap_start(bus, &credentials));
+    assert(rootd_ap_stop(bus));
+    clean();
+    reject_station_add = false;
 
     // A managed virtual interface must also be retired on partial setup.
     const int setup_errors[] = {ALIAS, MARK, PROFILE};

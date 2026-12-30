@@ -19,7 +19,7 @@ static const Hotspot ap = {"wlan1", "192.168.22.2", 24, 11};
 static const Hotspot bridge = {"br-ap", "10.9.8.33", 27, 42};
 static const Hotspot board = {ROOTD_AP_NAME, "192.168.245.1", 29, 244};
 static const char cellular_path[] = "1.1.1.1 from 192.168.245.2 via 192.168.20.1 dev eth0.2 table cellular\n"
-                                    "    cache iif allplayap0\n";
+                                    "    cache iif " ROOTD_AP_NAME "\n";
 static const char *path;
 static unsigned lookups;
 static const char good_route[] = "default via 192.168.20.1 dev eth0.2 \n";

@@ -200,19 +200,28 @@ std::vector<uint8_t> buildInfoPlist(const DeviceInfo& info, const VideoPlaybackO
         audioFormat(101, "default", pcm48 | opus),
         audioFormat(102, "media", aac48),
     };
-    auto audioLatency = [](int type, const char* audioType) {
+    // Estimates use 120 ms ALSA ring buffers plus receiver prebuffering
+    // (80 ms voice/PCM, 75 ms AAC). Actual car latency varies with graph buffering.
+    constexpr uint64_t kCaptureLatencyMicros = 120000;
+    constexpr uint64_t kPcmOutputLatencyMicros = 120000 + 80000;
+    constexpr uint64_t kAacOutputLatencyMicros = 120000 + 75000;
+    auto audioLatency = [&info](int type, const char* audioType, bool hasInput, uint64_t outputMicros) {
         return dict({
             {"type", u((uint64_t)type)},
             {"audioType", str(audioType)},
-            {"inputLatencyMicros", u(0)},
-            {"outputLatencyMicros", u(0)},
+            {"inputLatencyMicros", u(hasInput && info.microphone ? kCaptureLatencyMicros : 0)},
+            {"outputLatencyMicros", u(outputMicros)},
         });
     };
     std::vector<Ptr> audioLatencies = {
-        audioLatency(100, "default"), audioLatency(100, "media"),
-        audioLatency(100, "telephony"), audioLatency(100, "speechRecognition"),
-        audioLatency(100, "alert"), audioLatency(101, "default"),
-        audioLatency(102, "default"),
+        audioLatency(100, "default", true, kPcmOutputLatencyMicros),
+        audioLatency(100, "media", false, kPcmOutputLatencyMicros),
+        audioLatency(100, "telephony", true, kPcmOutputLatencyMicros),
+        audioLatency(100, "speechRecognition", true, kPcmOutputLatencyMicros),
+        audioLatency(100, "alert", false, kPcmOutputLatencyMicros),
+        audioLatency(101, "default", false, kPcmOutputLatencyMicros),
+        audioLatency(102, "default", false, kAacOutputLatencyMicros),
+        audioLatency(102, "media", false, kAacOutputLatencyMicros),
     };
 
     std::vector<std::pair<std::string, Ptr>> root = {

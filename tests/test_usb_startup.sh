@@ -44,8 +44,11 @@ timeout() {
 STUB
 # Keep the normal file checks and pipelines. Never include the live restart
 # sequence, and fail explicitly if the preflight allows it to run.
+# Control the optional PipeWire check independently of the build host.
+ln -s ../bin/allplay-usb "$tmp/tools/pw-cli"
 sed -e 's|^PATH=.*|PATH="$sandbox/tools"|' -e 's|^base=.*|base="$sandbox"|' \
-    -e '/^patch_runmode_helper()/,/^)/d' -e '/^# Root-only settings backend/,$d' "$1" >>"$tmp/restart"
+    -e 's|/usr/bin/pw-cli|"$sandbox/tools/pw-cli"|g' \
+    -e '/^patch_runmode_helper()/,/^)/d' -e '/^# Intel Atom cars have no kernel Bluetooth\/BlueZ/,$d' "$1" >>"$tmp/restart"
 cat >>"$tmp/restart" <<'STUB'
 [ "$failure" = disconnect ] || forbidden restart
 echo "preflight ready"
@@ -89,7 +92,7 @@ PY
 
 usb='allplay-usb --background
 keep allplay-usb'
-workers='carplay-allplay carplay-view carplay-supervisor allplay-rootd'
+workers='carplay-allplay carplay-view carplay-supervisor allplay-rootd allplay-btbridge'
 for name in $workers; do
     ln -s allplay-usb "$tmp/bin/$name"
 done
@@ -103,6 +106,10 @@ pw-cli" "No accessible PipeWire mediaserver sink"
 check_failure audioctl "$usb
 pw-cli
 audioctl" "Cannot read native audiod stream state"
+rm "$tmp/tools/pw-cli"
+check_failure audioctl "$usb
+audioctl" "Cannot read native audiod stream state"
+ln -s ../bin/allplay-usb "$tmp/tools/pw-cli"
 
 # A conflicting log path must not change startup or overwrite another file.
 mv "$tmp/restart_media.log" "$tmp/previous"

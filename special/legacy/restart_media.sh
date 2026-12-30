@@ -220,6 +220,10 @@ fi
 # carplay-view (tesla) sends to /run/allplay-rootd.sock.  It is deliberately
 # left running after this script exits, so add its comm to the PPID-1 cleanup
 # whitelist used by runmode_helper.
+qtcar_plugin_same=0
+if cmp -s "$base/apps/AllPlayView/libAllPlayView.so" /usr/tesla/UI/apps/AllPlayView/libAllPlayView.so; then
+    qtcar_plugin_same=1
+fi
 rootd_pid=$(pgrep -x allplay-rootd 2>/dev/null | head -1 || :)
 if [ -n "$rootd_pid" ]; then
     exe_matches "$rootd_pid" "$base/bin/allplay-rootd" || exit 1
@@ -296,12 +300,21 @@ while [ "$n" -lt 60 ]; do
     sleep 0.1
 done
 [ "$alive" = 0 ] || { echo "Previous AllPlay workers did not exit" >&2; exit 1; }
-nohup /sbin/chpst -u "$user" /usr/bin/env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin \
-    HOME=/home/tesla DISPLAY=:0.0 TMPDIR=/tmp LIBVA_DRIVER_NAME=i965 ALLPLAY_COMPACT_PIPE=1 ALLPLAY_PIXEL_565=1 PIPEWIRE_RUNTIME_DIR="$PIPEWIRE_RUNTIME_DIR" \
+if [ -z "${LIBVA_DRIVER_NAME+x}" ]; then
+    drm_driver=$(readlink /sys/class/drm/renderD128/device/driver 2>/dev/null || :)
+    case ${drm_driver##*/} in
+        i915) LIBVA_DRIVER_NAME=i965 ;;
+        *) LIBVA_DRIVER_NAME= ;;
+    esac
+fi
+set -- /sbin/chpst -u "$user" /usr/bin/env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin \
+    HOME=/home/tesla DISPLAY=:0.0 TMPDIR=/tmp ALLPLAY_COMPACT_PIPE=1 ALLPLAY_PIXEL_565=1 PIPEWIRE_RUNTIME_DIR="$PIPEWIRE_RUNTIME_DIR" \
     PIPEWIRE_CONFIG_NAME="$PIPEWIRE_CONFIG_NAME" ALLPLAY_MIC="${ALLPLAY_MIC-on}" \
-    ALLPLAY_PACING="${ALLPLAY_PACING-on}" \
-    ./carplay-supervisor --allplay --qtcar-native \
-    </dev/null >"$base/workers" 2>>"$base/supervisor.log" &
+    ALLPLAY_PACING="${ALLPLAY_PACING-on}"
+if [ -n "$LIBVA_DRIVER_NAME" ]; then
+    set -- "$@" "LIBVA_DRIVER_NAME=$LIBVA_DRIVER_NAME"
+fi
+nohup "$@" ./carplay-supervisor --allplay --qtcar-native </dev/null >"$base/workers" 2>>"$base/supervisor.log" &
 supervisor=$!
 echo "$supervisor" >"$base/supervisor.pid"
 n=0
@@ -315,9 +328,29 @@ while [ "$n" -lt 80 ] && kill -0 "$supervisor" 2>/dev/null; do
         ss -ltn | grep -q ':7000 '; then
         echo "AllPlay supervisor=$supervisor source=$rx view=$view"
         # QtCar keeps its libAllPlayView.so mapping for its whole lifetime.
-        # Reload the refreshed plugin with the platform's normal service command.
-        sv -w 60 restart qtcar
-        echo "Restarting QtCar to load the refreshed AllPlayView plugin"
+        need_qtcar_restart=1
+        case ${ALLPLAY_RESTART_QTCAR:-auto} in
+            1|yes|true|always) need_qtcar_restart=1 ;;
+            0|no|false|never) need_qtcar_restart=0 ;;
+            *)
+                if [ "$qtcar_plugin_same" = 1 ]; then
+                    qtcar_pid=$(cat /run/service/qtcar/qtcar.pid 2>/dev/null || :)
+                    # An unreadable or empty maps file cannot rule out a stale mapping.
+                    if [ -n "$qtcar_pid" ] && awk '
+                        index($0, "/libAllPlayView.so (deleted)") { stale = 1 }
+                        END { exit (NR == 0 || stale) }
+                    ' "/proc/$qtcar_pid/maps" 2>/dev/null; then
+                        need_qtcar_restart=0
+                    fi
+                fi
+                ;;
+        esac
+        if [ "$need_qtcar_restart" = 1 ]; then
+            sv -w 60 restart qtcar
+            echo "Restarting QtCar to load the refreshed AllPlayView plugin"
+        else
+            echo "Skipping QtCar restart (ALLPLAY_RESTART_QTCAR=${ALLPLAY_RESTART_QTCAR:-auto})"
+        fi
         exit 0
     fi
 done

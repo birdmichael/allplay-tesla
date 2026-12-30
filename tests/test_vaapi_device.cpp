@@ -41,6 +41,24 @@ int XCloseDisplay(Display *) { return 0; }
 XErrorHandler XSetErrorHandler(XErrorHandler) { return nullptr; }
 Atom XInternAtom(Display *, const char *, Bool) { return 1; }
 int XSync(Display *, Bool) { return 1; }
+// attach() allocates its own backing pixmap even for the first viewer.
+// Keep the fake Display out of Xlib during both setup and teardown.
+Pixmap XCreatePixmap(Display *, Drawable root, unsigned width, unsigned height, unsigned depth) {
+    assert(root == 1 && width == 1920 && height == 1080 && depth == 24);
+    return 4;
+}
+GC XCreateGC(Display *, Drawable drawable, unsigned long mask, XGCValues *values) {
+    assert(drawable == 4 && (mask & GCGraphicsExposures) && !values->graphics_exposures);
+    return reinterpret_cast<GC>(&active);
+}
+int XFreeGC(Display *, GC gc) {
+    assert(gc == reinterpret_cast<GC>(&active));
+    return 1;
+}
+int XFreePixmap(Display *, Pixmap pixmap) {
+    assert(pixmap == 4);
+    return 1;
+}
 Status XGetWindowAttributes(Display *, Window, XWindowAttributes *attr) {
     attr->width = 1920;
     attr->height = 1180;

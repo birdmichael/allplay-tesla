@@ -154,9 +154,10 @@ static void manual_failed(void) {
 
 static void failed(void) {
     manual_failed();
-    static const int backoff[] = {4000, 8000, 16000, 30000};
+    static const int backoff[] = {4000, 8000, 16000, 30000, 60000, 120000};
+    const unsigned max_stage = (unsigned)(sizeof backoff / sizeof backoff[0] - 1);
     wait_ms(backoff[state.failures]);
-    if (state.failures < 3) ++state.failures;
+    if (state.failures < max_stage) ++state.failures;
 }
 
 // A successful ConnectProfile normally returns *after* Profile1.NewConnection.

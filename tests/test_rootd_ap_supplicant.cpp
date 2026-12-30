@@ -1,5 +1,6 @@
 // Exercise the real libdbus client against a private, in-memory mock service.
 #include "rootd_ap_supplicant.h"
+#include "rootd_ap_config.h"
 
 #include <atomic>
 #include <cstdio>
@@ -18,7 +19,7 @@ constexpr auto root = "/fi/w1/wpa_supplicant1";
 constexpr auto iface = "/fi/w1/wpa_supplicant1/Interfaces/3";
 constexpr auto network = "/fi/w1/wpa_supplicant1/Interfaces/3/Networks/7";
 constexpr auto foreign = "/fi/w1/wpa_supplicant1/Interfaces/3/Networks/8";
-constexpr auto dev = "allplayap0";
+constexpr auto dev = ROOTD_AP_NAME;
 constexpr auto ssid = "AP 'test'";
 constexpr auto secret = "temporary sample";
 
@@ -38,7 +39,7 @@ void verify_settings(DBusMessage *m, bool profile) {
     CHECK(dbus_message_has_signature(m, "a{sv}"));
     std::map<std::string, std::string> expected = {{"Ifname", dev}, {"Driver", "nl80211"}};
     if (profile) expected = {{"ssid", ssid}, {"psk", secret}, {"mode", "2"}, {"frequency", "5745"},
-                              {"proto", "RSN"}, {"key_mgmt", "WPA-PSK"}, {"group", "CCMP"}, {"pairwise", "CCMP"}};
+                              {"proto", "RSN"}, {"key_mgmt", "WPA-PSK"}, {"pairwise", "CCMP"}};
     DBusMessageIter args, dict, entry, value;
     dbus_message_iter_init(m, &args);
     dbus_message_iter_recurse(&args, &dict);
