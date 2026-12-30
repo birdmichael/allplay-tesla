@@ -4,12 +4,11 @@ target_sources(allplay_core PRIVATE common/location.cpp common/location_link.cpp
     common/park_classic.cpp common/park_resources.cpp common/park_protocol.cpp common/park_diagnostics.cpp)
 target_include_directories(allplay_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/common")
 target_link_libraries(allplay_core PRIVATE PkgConfig::OPUS)
-add_library(adapter_address STATIC common/adapter_address.c common/hotspot.c common/radio_snapshot.c)
+add_library(adapter_address STATIC common/adapter_address.c common/car_audio.c common/hotspot.c common/radio_snapshot.c)
 target_include_directories(adapter_address PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/common")
 
 add_subdirectory(usb)
 add_subdirectory(rootd)
-add_subdirectory(btbridge)
 add_dependencies(allplay-rootd allplay-usb)
 add_subdirectory(receiver)
 add_executable(carplay-supervisor supervisor/carplay_supervisor.c)
@@ -20,7 +19,7 @@ target_compile_definitions(carplay-view PRIVATE DEVICES_VIEW_ONLY ALLPLAY_PRESEN
     ALLPLAY_VERSION="${PROJECT_VERSION}")
 target_link_libraries(carplay-view PRIVATE adapter_address PkgConfig::XRENDER PkgConfig::XCB PkgConfig::CAIRO)
 
-set(programs allplay-rootd allplay-usb allplay-btbridge carplay-allplay carplay-supervisor carplay-view)
+set(programs allplay-rootd allplay-usb carplay-allplay carplay-supervisor carplay-view)
 foreach(program IN LISTS programs)
     target_compile_options(${program} PRIVATE -Wall -Wextra)
 endforeach()

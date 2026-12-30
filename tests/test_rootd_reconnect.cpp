@@ -462,7 +462,7 @@ void deviceActions(const Fixture &fixture) {
 
 int main(int argc, char **argv) {
     if (!usePrivateBus(argc, argv)) return 2;
-    alarm(45);
+    alarm(60);
     Fixture fixture;
     timeoutBlock();
     hotspotHandoff(fixture);
@@ -518,5 +518,26 @@ int main(int argc, char **argv) {
         CHECK(b.attemptsToConnect == 3 && b.peer >= 0);
         b.stop();
     }
-    std::puts("PASS paired phone reconnect, adapter and UUID filtering, receiver gates, out of range, return and iAP2");
+    {
+        // A phone already attached to the AllPlay hotspot must not be paged
+        // again over Bluetooth until the hotspot changes or the station leaves.
+        Reconnect b;
+        b.start(fixture, true);
+        rootd_iap2_receiver(RX_IDLE);
+        rootd_reconnect_station(true);
+        rootd_reconnect_ready(true);
+        b.wait(4500ms);
+        CHECK(!b.attemptsToConnect);
+        rootd_reconnect_ready(false);
+        rootd_iap2_clear_config();
+        rootd_reconnect_hotspot_changed();
+        fixture.configure("replacement");
+        rootd_reconnect_ready(true);
+        b.wait(3500ms, true);
+        CHECK(b.attemptsToConnect == 1 && b.peer >= 0);
+        rootd_iap2_receiver(RX_ACTIVE);
+        b.wait(100ms);
+        b.stop();
+    }
+    std::puts("PASS paired phone reconnect, adapter and UUID filtering, receiver gates, out of range, return, iAP2 and hotspot station gate");
 }

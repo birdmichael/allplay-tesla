@@ -26,6 +26,9 @@ void rootd_reconnect_cancel_block(void);
 // Main thread. Call after disabling reconnect and clearing the old iAP2
 // configuration, before publishing settings for the replacement hotspot.
 void rootd_reconnect_hotspot_changed(void);
+// Main thread. True while a phone is already associated with the AllPlay
+// hotspot. Automatic Bluetooth probing pauses until the station is gone.
+void rootd_reconnect_station(bool present);
 // Main thread. Commands use a validated BlueZ device id, never a row index.
 void rootd_reconnect_status(PairedDevices *list, const AllplayAdapter *adapter);
 bool rootd_reconnect_manual(const char *id, const AllplayAdapter *adapter);

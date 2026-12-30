@@ -15,6 +15,7 @@
 #define DEVICE "org.bluez.Device1"
 #define LOG "allplay-rootd: reconnect "
 #define HANDOFF_MS 90000 // allow the full initial iAP2 timeout plus Wi-Fi setup
+#define STATION_LATCH_MS 12000 // ignore brief ARP/TCP gaps while the phone roams
 typedef char DevicePath[DEVICE_PATH_SIZE];
 
 // The dispatcher alone touches the D-Bus connection and iAP2 sessions.
@@ -30,7 +31,8 @@ static struct {
     long long due, deadline, handoff;
     unsigned failures;
     int receiver;
-    bool was_enabled, refused, client, hotspot_changed;
+    bool was_enabled, refused, client, hotspot_changed, station_logged;
+    long long station_until;
     DevicePath manual, removing, error;
     long long error_until;
     DevicePath target, last_attempt, link, preferred;
@@ -103,6 +105,16 @@ void rootd_reconnect_hotspot_changed(void) {
     pthread_mutex_lock(&lock);
     rootd_iap2_hotspot_changed();
     state.hotspot_changed = true;
+    state.station_until = 0;
+    pthread_mutex_unlock(&lock);
+}
+
+// A phone that already joined the AllPlay hotspot can reach AirPlay directly.
+// Paging it over Bluetooth again only churns the link and can retrigger
+// playback, so remember the association for a short grace period.
+void rootd_reconnect_station(bool present) {
+    pthread_mutex_lock(&lock);
+    if (present) state.station_until = now_ms() + STATION_LATCH_MS;
     pthread_mutex_unlock(&lock);
 }
 
@@ -213,6 +225,12 @@ static void path_for(DevicePath path, const AllplayAdapter *adapter, const char 
 static void choose(DBusMessage *m) {
     PairedDevices phones;
     if (!devices_parse(m, &phones, &state.adapter)) { failed(); return; }
+    // An automatic listing that overlapped the phone joining the hotspot must
+    // not turn into a directed page. Explicit user selections still dial.
+    if (!state.manual[0] && state.station_until > now_ms()) {
+        wait_ms(2000);
+        return;
+    }
     DevicePath best = {0};
     int score = -1;
     for (size_t i = 0; i < phones.count; i++) {
@@ -499,6 +517,17 @@ static void tick(void) {
     const int rx = rootd_iap2_receiver_state();
     long long t = now_ms();
     const bool on = atomic_load(&enabled);
+    if (state.station_until && t >= state.station_until) state.station_until = 0;
+    const bool station = state.station_until != 0;
+    if (station != state.station_logged) {
+        state.station_logged = station;
+        if (station)
+            fputs(LOG "hotspot station present, pausing automatic reconnect\n", stderr);
+        else {
+            fputs(LOG "hotspot station gone, resuming automatic reconnect\n", stderr);
+            if (state.phase == WAIT && !state.handoff) wait_ms(2000);
+        }
+    }
     if (on != state.was_enabled) {
         state.was_enabled = on;
         state.failures = 0;
@@ -531,7 +560,8 @@ static void tick(void) {
     if (!state.client || (state.refused && !state.manual[0])) return;
     if (state.phase != WAIT) {
         if (t >= state.deadline) failed();
-    } else if ((state.manual[0] || (state.due && t >= state.due)) && idle()) request(NULL);
+    } else if ((state.manual[0] || (state.due && t >= state.due && !station)) && idle())
+        request(NULL);
 }
 
 void rootd_reconnect_event(DBusMessage *m) {

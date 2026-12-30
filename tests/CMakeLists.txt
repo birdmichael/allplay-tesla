@@ -193,6 +193,7 @@ allplay_test(rootd-input-peers test_rootd_input_peers.c "${rootd}/rootd_input_pe
 target_compile_definitions(test-rootd-input-peers PRIVATE ALLPLAY_PEERS_TEST=1)
 allplay_test(rootd-state test_rootd_state.c "${rootd}/rootd_state.c")
 target_compile_definitions(test-rootd-state PRIVATE ROOTD_STATE_TEST=1)
+allplay_test(car-audio test_car_audio.c "${src}/common/car_audio.c")
 allplay_test(mfi-device test_mfi_device.cpp "${rootd}/mfi_device.cpp")
 target_link_libraries(test-mfi-device PRIVATE allplay_core)
 add_executable(mfi-probe EXCLUDE_FROM_ALL mfi_probe.cpp "${rootd}/mfi_device.cpp")

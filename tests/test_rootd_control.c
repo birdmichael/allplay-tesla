@@ -161,6 +161,10 @@ int main(void) {
     submit(sender, "sim-share true");
     submit(sender, "sim-share on eth0.2");
     submit(sender, "sim-share off\nsim-share on");
+    submit(sender, "car-audio");
+    submit(sender, "car-audio true");
+    submit(sender, "car-audio on extra");
+    submit(sender, "car-audio off\ncar-audio on");
     const char bad_block[] = "va-block on\0extra";
     CHECK(send(sender, bad_block, sizeof bad_block, 0) == sizeof bad_block);
     const char embedded[] = "bluetooth on\0extra";
@@ -204,6 +208,7 @@ int main(void) {
     CHECK(!rootd_control_pair(&pairing) && pairing.action == PAIR_NONE);
     CHECK(rootd_control_take_va_block() == -1);
     CHECK(rootd_control_take_sim_share() == -1);
+    CHECK(rootd_control_take_car_audio() == -1);
 
     // Advanced switches are independent of Bluetooth and hotspot readiness.
     submit(sender, "va-block on\n");
@@ -212,6 +217,12 @@ int main(void) {
     submit(sender, "sim-share on\n");
     CHECK(take_wake(wake) == 1 && !rootd_control_pending() && !atomic_load(&pauses));
     CHECK(rootd_control_take_sim_share() == 1 && rootd_control_take_sim_share() == -1);
+    submit(sender, "car-audio off\n");
+    CHECK(take_wake(wake) == 1 && !rootd_control_pending() && !atomic_load(&pauses));
+    CHECK(rootd_control_take_car_audio() == 0 && rootd_control_take_car_audio() == -1);
+    submit(sender, "car-audio on\n");
+    CHECK(take_wake(wake) == 1 && !rootd_control_pending() && !atomic_load(&pauses));
+    CHECK(rootd_control_take_car_audio() == 1 && rootd_control_take_car_audio() == -1);
 
     // Simulate the main thread waiting on ConnMan. All heartbeats still
     // arrive and a burst of requests leaves only the last of each switch.

@@ -217,7 +217,7 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     def color(x, y):
         return pixel(pixmap, x, y + offset)
 
-    devices_y, list_top, row_height = 468, 518, 88
+    devices_y, list_top, row_height = 582, 632, 88
     previous_x, next_x, pair_x = 676, 852, 1016
     first_y, second_y, third_y = (list_top + row_height // 2 + i * row_height for i in range(3))
 
@@ -812,6 +812,7 @@ def check_settings(mode, name, height):
             "--offscreen", "--layout", mode, "--size", size, "--host-rect", size + "+0+0",
             raw="1180x1020", name=name, env=dict(os.environ, ALLPLAY_ROOTD_SOCK=tmp+"/sock",
                                                  ALLPLAY_ROOTD_STATE=tmp+"/state",
+                                                 ALLPLAY_ROOTD_CAR_AUDIO=tmp+"/car-audio",
                                                  ALLPLAY_ROOTD_HOTSPOT=tmp+"/hotspot",
                                                  ALLPLAY_ROOTD_SIM_INFO=tmp+"/info",
                                                  ALLPLAY_ROOTD_PAIRING=tmp+"/pairing",
@@ -1486,6 +1487,7 @@ def check_native_layout():
                 "--host-rect", "1180x1020+0+0", raw="1180x1020", name="AllPlayView",
                 env=dict(os.environ, ALLPLAY_RAW_TIMING="1", ALLPLAY_PACING="off",
                          ALLPLAY_ROOTD_STATE=tmp+"/state", ALLPLAY_ROOTD_DEVICES=tmp+"/devices",
+                         ALLPLAY_ROOTD_CAR_AUDIO=tmp+"/car-audio",
                          ALLPLAY_ROOTD_HOTSPOT=tmp+"/hotspot", ALLPLAY_ROOTD_PAIRING=tmp+"/pairing",
                          ALLPLAY_ROOTD_SOCK=tmp+"/sock")) as (p, win):
             left = geometry(win)["X"]

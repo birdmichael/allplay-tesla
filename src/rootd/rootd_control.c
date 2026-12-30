@@ -26,8 +26,8 @@ static char *receiver_path, *view_path;
 static pthread_mutex_t device_lock = PTHREAD_MUTEX_INITIALIZER;
 static DeviceCommand device;
 static PairCommand pairing;
-static time_t device_expires, pair_expires, va_expires, share_expires;
-static int va_block = -1, sim_share = -1;
+static time_t device_expires, pair_expires, va_expires, share_expires, car_audio_expires;
+static int va_block = -1, sim_share = -1, car_audio = -1;
 enum { COMMAND_SECONDS = 6 };
 static pid_t current;
 static time_t last_heartbeat;
@@ -241,13 +241,17 @@ static void receive_one(bool *confirmed) {
         return;
     }
     bool share = !strcmp(cmd, "sim-share on") || !strcmp(cmd, "sim-share off");
-    if (share || !strcmp(cmd, "va-block on") || !strcmp(cmd, "va-block off")) {
+    bool audio = !strcmp(cmd, "car-audio on") || !strcmp(cmd, "car-audio off");
+    if (share || audio || !strcmp(cmd, "va-block on") || !strcmp(cmd, "va-block off")) {
         if (cred.uid != 0 && !is_program(cred.pid, view_path)) return;
         // Do not apply a stale tap after a slow ConnMan operation.
         pthread_mutex_lock(&device_lock);
         if (share) {
             sim_share = !strcmp(cmd, "sim-share on");
             share_expires = seconds_now() + 3;
+        } else if (audio) {
+            car_audio = !strcmp(cmd, "car-audio on");
+            car_audio_expires = seconds_now() + 3;
         } else {
             va_block = !strcmp(cmd, "va-block on");
             va_expires = seconds_now() + 3;
@@ -335,6 +339,14 @@ int rootd_control_take_sim_share(void) {
     return value;
 }
 
+int rootd_control_take_car_audio(void) {
+    pthread_mutex_lock(&device_lock);
+    int value = seconds_now() < car_audio_expires ? car_audio : -1;
+    car_audio = -1;
+    pthread_mutex_unlock(&device_lock);
+    return value;
+}
+
 unsigned rootd_control_pending(void) {
     return (atomic_load(&bluetooth) >= 0 ? 1u : 0u) |
            (atomic_load(&hotspot) >= 0 ? 2u : 0u);
@@ -366,4 +378,5 @@ void rootd_control_stop(void) {
     atomic_store(&hotspot, -1);
     va_block = -1;
     sim_share = -1;
+    car_audio = -1;
 }

@@ -2,6 +2,7 @@
 #include "settings.h"
 #define CARPLAY_CONTROLS_CAIRO
 #include "carplay_controls.h"
+#include "car_audio.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -189,6 +190,9 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
     if (sync_confirmed(&s->va_block, available ? next.va_block : -1, now)) changed = true;
     if (sync_confirmed(&s->sim_share, available ? next.sim_share : SIM_SHARE_UNAVAILABLE, now))
         changed = true;
+    bool car_enabled = true;
+    int car_state = car_audio_read(NULL, &car_enabled) ? (car_enabled ? 1 : 0) : 1;
+    if (sync_confirmed(&s->car_audio, car_state, now)) changed = true;
     if (available) {
         if (sync_switch(&s->bluetooth, next.bluetooth, next.pending, 1, now)) changed = true;
         if (sync_switch(&s->hotspot, next.hotspot, next.pending, 2, now)) changed = true;
@@ -201,12 +205,14 @@ enum {
     PAGE_W = 1180, MARGIN = 64, BACK_X = 86, BACK_Y = 66,
     HEADER_H = BACK_Y + 48,
     SWITCH_X = PAGE_W - 150, STATS_X = SWITCH_X - 178,
-    FIRST_Y = 246, ROW_H = 114, DEVICES_Y = 468, LIST_Y = 518,
+    FIRST_Y = 246, ROW_H = 114, DEVICES_Y = 468 + ROW_H, LIST_Y = 518 + ROW_H,
     DEVICE_ROW_H = 88, ADVANCED_HEADER_H = 64, ADVANCED_ROW_H = 80,
     HOTSPOT_INFO_H = 64,
     DELAY_STEP = 90, DELAY_X = SWITCH_X - DELAY_STEP,
     BOTTOM_PAD = 14,
-    PAGE_H = LIST_Y + SETTINGS_ROWS * DEVICE_ROW_H + ADVANCED_HEADER_H + ADVANCED_ROW_H + BOTTOM_PAD,
+    // Keep the original page height so the added wireless row scrolls
+    // instead of shrinking controls on a short display.
+    PAGE_H = LIST_Y - ROW_H + SETTINGS_ROWS * DEVICE_ROW_H + ADVANCED_HEADER_H + ADVANCED_ROW_H + BOTTOM_PAD,
     SEARCH_W = 200, SEARCH_X = PAGE_W - MARGIN - SEARCH_W/2,
     NEXT_X = SEARCH_X - SEARCH_W/2 - 64, PREVIOUS_X = NEXT_X - 176,
     CONNECT_X = 800, FORGET_X = 1000, KEEP_X = 420, CONFIRM_X = 760, CONFIRM_Y = PAGE_H/2 + 100,
@@ -442,6 +448,12 @@ static SettingsAction confirmed_action(const AllPlaySettings *s, bool sim) {
     return control->state ? SETTINGS_VA_BLOCK_OFF : SETTINGS_VA_BLOCK_ON;
 }
 
+static SettingsAction car_audio_action(const AllPlaySettings *s) {
+    const ConfirmedSwitch *control = &s->car_audio;
+    if (control->state < 0 || control->wait_until) return SETTINGS_DISABLED;
+    return control->state ? SETTINGS_CAR_AUDIO_OFF : SETTINGS_CAR_AUDIO_ON;
+}
+
 static SettingsAction advanced_action(const AllPlaySettings *s, double x, double y) {
     if (y < ADVANCED_ROW_H) return confirmed_action(s, false);
     if (y < 2 * ADVANCED_ROW_H) return confirmed_action(s, true);
@@ -500,6 +512,7 @@ SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long
     }
     if (py >= FIRST_Y - ROW_H/2 && py < FIRST_Y + ROW_H/2) return SETTINGS_BLUETOOTH;
     if (py >= FIRST_Y + ROW_H/2 && py < FIRST_Y + 3*ROW_H/2) return SETTINGS_HOTSPOT;
+    if (py >= FIRST_Y + 3*ROW_H/2 && py < FIRST_Y + 5*ROW_H/2) return car_audio_action(s);
     if (py >= DEVICES_Y - 40 && py < DEVICES_Y + 40) {
         if (px >= SEARCH_X-SEARCH_W/2-10 && px < SEARCH_X+SEARCH_W/2+10) {
             if (searching(s)) return SETTINGS_CANCEL_SEARCH;
@@ -619,6 +632,17 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
         if (!s->native || !s->open || searching(s) || s->confirm_id[0]) break;
         s->geofence = !s->geofence;
         break;
+    case SETTINGS_CAR_AUDIO_ON:
+    case SETTINGS_CAR_AUDIO_OFF: {
+        if (!s->open || searching(s) || s->confirm_id[0]) break;
+        long long now = now_ms();
+        refresh_switches(s, now);
+        if (action != car_audio_action(s)) break;
+        bool sent = ask_allplay_rootd("car-audio", action == SETTINGS_CAR_AUDIO_ON ? "on" : "off");
+        s->car_audio.wait_until = sent ? now + 3000 : 0;
+        s->car_audio.error = sent ? NULL : "发送失败，请重试";
+        break;
+    }
     case SETTINGS_VA_BLOCK_ON:
     case SETTINGS_VA_BLOCK_OFF:
     case SETTINGS_SIM_SHARE_ON:
@@ -839,6 +863,37 @@ static void wireless_row(cairo_t *c, bool bluetooth, const AllPlaySettings *s) {
     } else if (detail) {
         carplay_label(c, detail, SWITCH_X, y+29, 19, false);
     }
+}
+
+static void car_audio_row(cairo_t *c, const AllPlaySettings *s) {
+    const int y = FIRST_Y + 2 * ROW_H;
+    cairo_save(c);
+    cairo_translate(c, 128, y);
+    color(c, PAGE_BG);
+    carplay_rounded(c, 0, 0, 66, 66, 18);
+    cairo_fill(c);
+    color(c, ICON);
+    cairo_set_line_width(c, 3.5);
+    cairo_move_to(c, -17, -7);
+    cairo_line_to(c, -7, -7);
+    cairo_line_to(c, 6, -18);
+    cairo_line_to(c, 6, 18);
+    cairo_line_to(c, -7, 7);
+    cairo_line_to(c, -17, 7);
+    cairo_close_path(c);
+    cairo_stroke(c);
+    cairo_arc(c, 6, 0, 11, -.28*tau, .28*tau);
+    cairo_stroke(c);
+    cairo_arc(c, 6, 0, 20, -.25*tau, .25*tau);
+    cairo_stroke(c);
+    cairo_restore(c);
+    label(c, "蓝牙连接时，音频在车机播放", 188, y - 18, 30, true, INK);
+    label(c, "关闭后 CarPlay 保持连接，车机不播放声音", 188, y + 23, 22, false, SECONDARY);
+    if (s->car_audio.wait_until)
+        label(c, "切换中", SWITCH_X - 178, y - 14, 22, false, SECONDARY);
+    else if (s->car_audio.error)
+        label(c, s->car_audio.error, SWITCH_X - 280, y - 14, 21, false, FAILED);
+    draw_switch(c, y - 14, s->car_audio.state > 0);
 }
 
 static void phone(cairo_t *c, int x, int y, double scale) {
@@ -1263,11 +1318,13 @@ void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h) {
         label(c, "缺少 MFi 认证，请将 identity.pk8 和 certificate.p7b 放入 identity/ 目录",
               204, 143, 22, false, FAILED);
     color(c, SURFACE);
-    carplay_rounded(c, PAGE_W/2, FIRST_Y + ROW_H/2, PAGE_W - 2*MARGIN, 2*ROW_H, 28);
+    carplay_rounded(c, PAGE_W/2, FIRST_Y + ROW_H, PAGE_W - 2*MARGIN, 3*ROW_H, 28);
     cairo_fill(c);
     divider(c, FIRST_Y + ROW_H/2);
+    divider(c, FIRST_Y + 3*ROW_H/2);
     wireless_row(c, true, s);
     wireless_row(c, false, s);
+    car_audio_row(c, s);
     devices(c, s);
     if (!searching(s)) advanced_settings(c, s);
     cairo_restore(c);

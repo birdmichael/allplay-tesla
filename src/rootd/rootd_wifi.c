@@ -156,6 +156,42 @@ static int discover(const struct ifaddrs *list, int fd, bool tcu, int *hardware,
     return 0;
 }
 
+static bool station_neighbor(const Hotspot *ap) {
+    FILE *f = fopen("/proc/net/arp", "r");
+    if (!f) return false;
+    char line[256], ip[16], hw[32], mask[16], ifname[IFNAMSIZ];
+    unsigned type, flags;
+    bool found = false;
+    while (!found && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%15s %x %x %31s %15s %15s", ip, &type, &flags, hw, mask, ifname) == 6 &&
+            (flags & 2) && !strcmp(ifname, ap->ifname) && hotspot_contains(ap, ip))
+            found = true;
+    }
+    fclose(f);
+    return found;
+}
+
+static bool station_socket(const Hotspot *ap) {
+    FILE *f = fopen("/proc/net/tcp", "r");
+    if (!f) return false;
+    char line[256];
+    unsigned local, remote, tcp_state;
+    bool found = false;
+    while (!found && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%*s %x:%*x %x:%*x %x", &local, &remote, &tcp_state) != 3 ||
+            tcp_state == 0x0a) continue;
+        struct in_addr addr = {.s_addr = remote};
+        char ip[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &addr, ip, sizeof ip) && hotspot_contains(ap, ip)) found = true;
+    }
+    fclose(f);
+    return found;
+}
+
+bool rootd_wifi_station(const Hotspot *ap) {
+    return hotspot_valid(ap) && (station_neighbor(ap) || station_socket(ap));
+}
+
 int rootd_wifi_tcu(void) {
     int tcu = present("/sys/bus/platform/devices/TCU0001:00");
     if (!tcu && present("/sys/bus/platform/devices") != 1) return -1;

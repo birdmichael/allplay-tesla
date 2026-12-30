@@ -56,8 +56,20 @@ static bool forwarding(const char *name) {
 }
 #endif
 
-// Open outbound forwarding last, and withdraw it first.
-enum { ROUTE, NAT, REPLY, OUTBOUND, PARTS };
+// The 200.11 kernel has no xt_iprange. Express the same exclusions with
+// standard RETURN/ACCEPT rules so sharing works without optional modules.
+static const char *const excluded[] = {
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3",
+};
+enum {
+    ROUTE,
+    NAT_RETURN, NAT_MASQ, // never masquerade the AP host's own address
+    REPLY,
+    OUT_FIRST,
+    OUT_ACCEPT = OUT_FIRST + (int)(sizeof excluded / sizeof excluded[0]),
+    RULE_COUNT
+};
 typedef struct {
     Hotspot ap;
     unsigned owned;
@@ -104,9 +116,9 @@ static bool recover(void) {
     bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
               (st.st_mode & 07777) == 0600 && st.st_nlink == 1 && st.st_size > 0 &&
               st.st_size < (off_t)sizeof line && read(fd, line, sizeof line) == st.st_size &&
-              sscanf(line, "v1 %10u %15s %15s %2u %2u %c", &p.ap.index, p.ap.ifname,
+              sscanf(line, "v1 %10u %15s %15s %2u %5u %c", &p.ap.index, p.ap.ifname,
                      p.ap.ip, &p.ap.prefix, &p.owned, &extra) == 5 &&
-              p.owned && p.owned < (1u << PARTS) && valid_ap(&p.ap);
+              p.owned && p.owned < (1u << RULE_COUNT) && valid_ap(&p.ap);
     close(fd);
     if (ok) active = p;
     return ok;
@@ -122,12 +134,10 @@ static int route_present(const char *net, const char *iface) {
     return !strcmp(rules, match) ? 1 : -1;
 }
 
-static int rule(const Policy *p, unsigned part, const char *op) {
-    const Hotspot *ap = &p->ap;
-    char net[19], local[32];
+static int apply_rule(const Hotspot *ap, unsigned index, const char *op) {
+    char net[19];
     if (!hotspot_network(ap, net)) return -1;
-    switch (part) {
-    case ROUTE:
+    if (index == ROUTE) {
         if (!strcmp(op, "-C")) {
             int found = route_present(net, ap->ifname);
             return found < 0 ? -1 : !found;
@@ -135,36 +145,38 @@ static int rule(const Policy *p, unsigned part, const char *op) {
         return route_exec((const char *[]){"rule", !strcmp(op, "-A") ? "add" : "del",
                           "pref", PRIORITY, "from", net, "iif", ap->ifname, "lookup", "cellular",
                           NULL}, NULL, 0);
-    case NAT:
-        snprintf(local, sizeof local, "%s-%s", ap->ip, ap->ip);
+    }
+    switch (index) {
+    case NAT_RETURN:
+        return firewall_exec((const char *[]){"-t", "nat", op, "POSTROUTING", "-s", ap->ip,
+            "-o", CELL, "-j", "RETURN", NULL}, NULL, 0);
+    case NAT_MASQ:
         return firewall_exec((const char *[]){"-t", "nat", op, "POSTROUTING", "-s", net,
-            "-o", CELL, "-m", "iprange", "!", "--src-range", local, "-j", "MASQUERADE",
-            NULL}, NULL, 0);
+            "-o", CELL, "-j", "MASQUERADE", NULL}, NULL, 0);
     case REPLY:
         return firewall_exec((const char *[]){op, "FORWARD", "-i", CELL, "-o", ap->ifname,
             "-d", net, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT",
             NULL}, NULL, 0);
-    default:
-        // Append after factory denials. Exclude private, shared, link-local,
-        // loopback, multicast and reserved destinations in the same rule.
-#define EXCLUDE(range) "-m", "iprange", "!", "--dst-range", range
+    case OUT_ACCEPT:
         return firewall_exec((const char *[]){op, "FORWARD", "-i", ap->ifname, "-o", CELL,
             "-s", net, "-m", "conntrack", "--ctstate", "NEW,ESTABLISHED,RELATED",
-            EXCLUDE("0.0.0.0-0.255.255.255"), EXCLUDE("10.0.0.0-10.255.255.255"),
-            EXCLUDE("100.64.0.0-100.127.255.255"), EXCLUDE("127.0.0.0-127.255.255.255"),
-            EXCLUDE("169.254.0.0-169.254.255.255"), EXCLUDE("172.16.0.0-172.31.255.255"),
-            EXCLUDE("192.168.0.0-192.168.255.255"), EXCLUDE("224.0.0.0-255.255.255.255"),
             "-j", "ACCEPT", NULL}, NULL, 0);
-#undef EXCLUDE
+    default:
+        if (index < OUT_FIRST || index >= OUT_ACCEPT) return -1;
+        // Append after factory denials. Private, shared, link-local, loopback,
+        // multicast and reserved destinations return before the ACCEPT below.
+        return firewall_exec((const char *[]){op, "FORWARD", "-i", ap->ifname, "-o", CELL,
+            "-s", net, "-d", excluded[index - OUT_FIRST], "-m", "conntrack",
+            "--ctstate", "NEW,ESTABLISHED,RELATED", "-j", "RETURN", NULL}, NULL, 0);
     }
 }
 
 static bool withdraw(void) {
     recheck = 0;
     if (!active.ap.index) return true;
-    for (int i = PARTS - 1; i >= 0; --i) {
+    for (int i = RULE_COUNT - 1; i >= 0; --i) {
         if (!(active.owned & (1u << i))) continue;
-        if (!rule(&active, i, "-D") || rule(&active, i, "-C") == 1)
+        if (!apply_rule(&active.ap, i, "-D") || apply_rule(&active.ap, i, "-C") == 1)
             active.owned &= ~(1u << i);
     }
     if (active.owned || (unlink(JOURNAL) && errno != ENOENT)) return false;
@@ -194,21 +206,41 @@ static bool onboard_cell_route(const Hotspot *ap) {
 }
 
 static bool install(const Hotspot *ap) {
-    active.ap = *ap;
-    for (unsigned i = 0; i < PARTS; ++i) {
-        if (i == NAT && !onboard_cell_route(ap)) return false;
-        int exists = rule(&active, i, "-C");
-        if (!exists) continue;
-        if (exists != 1) return false;
-        if (!(active.owned & (1u << i))) {
-            Policy next = active;
-            next.owned |= 1u << i;
-            if (!save(&next)) return false;
-            active = next;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool missing = false, present = false;
+        for (unsigned i = 0; i < RULE_COUNT; ++i) {
+            int exists = apply_rule(ap, i, "-C");
+            if (exists < 0 || exists > 1) return false;
+            missing |= exists == 1;
+            present |= exists == 0;
         }
-        if (rule(&active, i, "-A")) return false;
+        if (!missing) {
+            active.ap = *ap;
+            return onboard_cell_route(ap);
+        }
+        if (!present) {
+            active.ap = *ap;
+            for (unsigned i = 0; i < RULE_COUNT; ++i) {
+                if (i == NAT_RETURN && !onboard_cell_route(ap)) return false;
+                Policy next = active;
+                next.owned |= 1u << i;
+                if (!save(&next)) return false;
+                active = next;
+                if (apply_rule(ap, i, "-A")) return false;
+            }
+            return true;
+        }
+        if (attempt) return false;
+        // Partial rules from an interrupted or older run: clear them once and
+        // rebuild in order so every exclusion still precedes the final ACCEPT.
+        if (active.owned && !withdraw()) return false;
+        for (unsigned i = 0; i < RULE_COUNT; ++i) {
+            int exists = apply_rule(ap, i, "-C");
+            if (exists < 0 || exists > 1) return false;
+            if (!exists && apply_rule(ap, i, "-D")) return false;
+        }
     }
-    return true;
+    return false;
 }
 
 static SimShareState readiness(const Hotspot *ap) {

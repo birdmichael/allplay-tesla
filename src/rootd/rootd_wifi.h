@@ -8,3 +8,8 @@ int rootd_wifi_tcu(void);
 
 // Passive checks only. The output is empty unless the live AP is unambiguous.
 WifiDevice rootd_wifi_probe(int enabled, long long now_ms, Hotspot *out);
+
+// Passive check for a client already associated with the hotspot. The
+// Broadcom virtual AP does not expose stations through nl80211/wl, so use
+// complete ARP neighbours and live TCP sockets to the AP subnet.
+bool rootd_wifi_station(const Hotspot *ap);

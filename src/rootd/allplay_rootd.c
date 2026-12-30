@@ -17,6 +17,7 @@
 // AP on its existing radio so the station can stay connected.
 #define _GNU_SOURCE
 #include "carplay_log.h"
+#include "car_audio.h"
 #include "radio_snapshot.h"
 #include "rootd_adapter.h"
 #include "rootd_bluetooth_log.h"
@@ -1249,35 +1250,6 @@ static unsigned pending_switches(void) {
 }
 
 static void resume_radios(void);
-static void sync_switches(void);
-static bool hotspot_enable(void);
-
-static bool auto_connect_attempted;
-static void auto_connect_tick(void) {
-    if (auto_connect_attempted || !running) return;
-    const PairedDevices *phones = rootd_phones_previous();
-    if (!phones || !phones->count) return;
-    bool iap = false;
-    for (size_t i = 0; i < phones->count; ++i)
-        if (phones->items[i].flags & DEVICE_IAP) iap = true;
-    if (!iap) return;
-    auto_connect_attempted = true;
-    logmsg("auto-connect: paired phone found, restoring Bluetooth and hotspot");
-    if (actual_bt != 1 || bt_state == BT_OFF) {
-        radio_request(WAKE_BT, true);
-        bluetooth_enable();
-    }
-    if (!(actual_hotspot == 1 && rootd_ap_owned() &&
-          rootd_ap_enabled(ensure_bus() ? bus : NULL) == 1)) {
-        radio_request(WAKE_AP, true);
-        if (!hotspot_enable()) {
-            logmsg("auto-connect: hotspot start failed, retrying");
-            radio.repair |= WAKE_AP;
-            radio.ap_due = now_ms() + 5000;
-        }
-    }
-    sync_switches();
-}
 
 // Keep toggles independent. ConnMan can also change the AP outside AllPlay.
 // Do not turn a previously disabled hotspot on just because a phone is nearby.
@@ -1328,6 +1300,9 @@ static void sync_switches(void) {
     }
     const bool ap_ready = actual_hotspot == 1 && hotspot.index && radios.wifi == WIFI_READY &&
                           !(radio.repair & WAKE_AP);
+    // Once the phone is on the hotspot it owns the AirPlay path; stop
+    // Bluetooth paging/iAP2 probes until it leaves or the hotspot changes.
+    rootd_reconnect_station(ap_ready && rootd_wifi_station(&hotspot));
     sync_sharing(ap_ready && running && !(rootd_control_pending() & WAKE_AP) ? &hotspot : NULL);
     const bool usable = actual_bt == 1 && ap_ready;
     // Keep the firmware's policy if it does not use interface-specific chains.
@@ -2554,6 +2529,13 @@ static void set_va_block(bool enabled) {
     publish_switches(actual_bt, pending_switches());
 }
 
+static void set_car_audio(bool enabled) {
+    if (!car_audio_publish(NULL, enabled))
+        logmsg("car-audio %s failed: %s", enabled ? "on" : "off", strerror(errno));
+    else
+        logmsg("car-audio %s", enabled ? "on" : "off");
+}
+
 // The reader keeps consuming receiver heartbeats while ConnMan is busy.
 // Only this thread changes radio state or publishes a confirmed switch value.
 static void apply_switches(void) {
@@ -2569,6 +2551,8 @@ static void apply_switches(void) {
     }
     int block = rootd_control_take_va_block();
     if (block >= 0) set_va_block(block != 0);
+    int audio = rootd_control_take_car_audio();
+    if (audio >= 0) set_car_audio(audio != 0);
     int bt = rootd_control_take(true);
     if (bt >= 0) {
 #ifndef ALLPLAY_HOSTED
@@ -2608,12 +2592,15 @@ static void apply_switches(void) {
 static int send_request(int argc, char **argv) {
     // allplay-rootd --request bluetooth on
     if (argc != 4 || (strcmp(argv[2], "bluetooth") && strcmp(argv[2], "hotspot") &&
-                      strcmp(argv[2], "va-block") && strcmp(argv[2], "sim-share")) ||
+                      strcmp(argv[2], "va-block") && strcmp(argv[2], "sim-share") &&
+                      strcmp(argv[2], "car-audio")) ||
         (strcmp(argv[3], "on") && strcmp(argv[3], "off"))) {
-        fputs("usage: allplay-rootd --request <bluetooth|hotspot|va-block|sim-share> <on|off>\n", stderr);
+        fputs("usage: allplay-rootd --request <bluetooth|hotspot|va-block|sim-share|car-audio> <on|off>\n",
+              stderr);
         return 2;
     }
-    if ((!strcmp(argv[2], "va-block") || !strcmp(argv[2], "sim-share")) && getuid() != 0) {
+    if ((!strcmp(argv[2], "va-block") || !strcmp(argv[2], "sim-share") ||
+         !strcmp(argv[2], "car-audio")) && getuid() != 0) {
         fprintf(stderr, "allplay-rootd: %s requires root\n", argv[2]);
         return 1;
     }
@@ -2713,6 +2700,9 @@ static int serve(void) {
     chmod(CONTROL_PATH, 0666);  // local clients: root and the tesla carplay-view
     logmsg("ready: %s", CONTROL_PATH);
     rootd_state_open();
+    bool saved_audio = true;
+    car_audio_read(NULL, &saved_audio);
+    set_car_audio(saved_audio);
 #ifndef ALLPLAY_HOSTED
     front_bt_recover_store();
 #endif
@@ -2736,7 +2726,6 @@ static int serve(void) {
     sync_switches();
     rootd_phones_sync(ensure_bus() ? bus : NULL, DEVICES_PATH, viewer_group, NULL,
                       adapter.path[0] ? &adapter : NULL);
-    auto_connect_tick();
     while (running) {
         bool refresh = false;
         struct pollfd p[] = {{wake, POLLIN, 0}, {info_listener, POLLIN, 0}};
@@ -2797,7 +2786,6 @@ static int serve(void) {
             bool action = rootd_control_device(&cmd);
             rootd_phones_sync(ensure_bus() ? bus : NULL, DEVICES_PATH, viewer_group,
                               action ? &cmd : NULL, adapter.path[0] ? &adapter : NULL);
-            auto_connect_tick();
 #ifndef ALLPLAY_HOSTED
             front_phone_initial();
             front_phone_verify();

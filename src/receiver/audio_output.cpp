@@ -1,6 +1,7 @@
 #include "audio_output.h"
 #include "park_audio.h"
 #include "media_route.h"
+#include "car_audio.h"
 
 #include <alsa/asoundlib.h>
 #include <opus/opus.h>
@@ -29,6 +30,27 @@ constexpr int rate = 48000;
 constexpr int queueChannels = 2;
 using Block = std::vector<int16_t>;
 MediaRoute cabinRoute("/var/run/audiod/audiod.sock");
+
+// Settings page switch "蓝牙连接时，音频在车机播放". Off keeps the CarPlay
+// connection and video but releases the audiod route and drops audio.
+bool carAudioEnabled() {
+    static std::mutex mutex;
+    static bool enabled = true;
+    static bool logged = false;
+    static Clock::time_point next{};
+    auto now = Clock::now();
+    std::lock_guard<std::mutex> lock(mutex);
+    if (now < next) return enabled;
+    next = now + 250ms;
+    bool current = true;
+    if (!car_audio_read(NULL, &current)) current = true;
+    bool changed = !logged || current != enabled;
+    enabled = current;
+    logged = true;
+    if (changed)
+        std::fprintf(stderr, "car audio output %s\n", current ? "enabled" : "disabled");
+    return enabled;
+}
 
 struct Sink {
     std::string name;
@@ -61,24 +83,31 @@ public:
     bool open(const Sink& sink) {
         if (handle) return active == &sink;
         const char* device = sink.name.c_str();
+        // Enable the audiod route before attaching the ALSA client. Opening
+        // the media PCM while its stream is not enabled makes audiod report
+        // "awe_in_media: Broken pipe" and repump the audio graph, which can
+        // stop the A2B clock and hang the UI.
+        if (sink.route && !sink.route->acquire()) {
+            std::fputs("audiod mediaserver cabin request failed\n", stderr);
+            return false;
+        }
         int rc = snd_pcm_open(&handle, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
         if (rc >= 0)
             rc = snd_pcm_set_params(handle, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
                                     sink.channels, rate, 1, 120000);
         if (rc < 0) {
             std::fprintf(stderr, "playback open %s failed: %s\n", device, snd_strerror(rc));
-            close();
+            if (handle) {
+                snd_pcm_close(handle);
+                handle = nullptr;
+            }
+            if (sink.route) sink.route->release();
             return false;
         }
         // The reference audio graph uses a 2048-frame quantum. Allow two full cycles
         // plus scheduling jitter, even for 20 ms mono Opus packets.
         snd_pcm_uframes_t buffer = 0, period = 0;
         snd_pcm_get_params(handle, &buffer, &period);
-        if (sink.route && !sink.route->acquire()) {
-            std::fputs("audiod mediaserver cabin request failed\n", stderr);
-            close();
-            return false;
-        }
         active = &sink;
         std::fprintf(stderr, "playback opened device=%s rate=%d channels=%d S16_LE buffer=%lu period=%lu\n",
                      device, rate, sink.channels, buffer, period);
@@ -137,19 +166,35 @@ class Player {
             Block block;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                ready.wait(lock, [&]{ return stopping.load() || !queue.empty(); });
-                // iPhone AAC arrives in bursts of 18 packets (~384 ms). Leave
-                // headroom for network jitter before consuming the first burst.
-                if (prebuffer && !stopping.load()) {
-                    ready.wait_for(lock, music ? 75ms : 80ms, [&]{
-                        return stopping.load() || (!music && queued >= 3840 * queueChannels);
-                    });
-                    prebuffer = false;
-                }
+                // Wake periodically so a settings change can release the route
+                // even when no new audio arrives.
+                ready.wait_for(lock, 250ms, [&]{ return stopping.load() || !queue.empty(); });
                 if (stopping.load()) break;
-                block = std::move(queue.front());
-                queue.pop_front();
-                queued -= block.size();
+                if (!carAudioEnabled()) {
+                    dropped += queued / queueChannels;
+                    queue.clear();
+                    queued = 0;
+                    prebuffer = true;
+                } else if (queue.empty()) {
+                    continue;
+                } else {
+                    // iPhone AAC arrives in bursts of 18 packets (~384 ms). Leave
+                    // headroom for network jitter before consuming the first burst.
+                    if (prebuffer) {
+                        ready.wait_for(lock, music ? 75ms : 80ms, [&]{
+                            return stopping.load() || (!music && queued >= 3840 * queueChannels);
+                        });
+                        prebuffer = false;
+                    }
+                    if (stopping.load()) break;
+                    block = std::move(queue.front());
+                    queue.pop_front();
+                    queued -= block.size();
+                }
+            }
+            if (block.empty()) {
+                pcm.close();
+                continue;
             }
             const size_t frames = block.size() / queueChannels;
             bool opened = pcm.open(*sink);
@@ -213,7 +258,7 @@ public:
         worker = std::thread([this] { run(); });
     }
     void enqueue(Block block) {
-        if (block.empty() || !worker.joinable()) return;
+        if (block.empty() || !worker.joinable() || !carAudioEnabled()) return;
         // Two AAC bursts fit even if the playback thread is descheduled.
         const size_t limit = rate * queueChannels * (music ? 900 : 250) / 1000;
         std::lock_guard<std::mutex> lock(mutex);
