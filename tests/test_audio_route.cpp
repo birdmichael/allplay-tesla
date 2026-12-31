@@ -230,6 +230,26 @@ void webPlayback(Daemon& daemon) {
         CHECK(!route.takePause(7));
         route.release();
     }
+    // A transient missing player field must stop PCM immediately. Only a
+    // subsequent positive takeover may pause the phone, even after close.
+    for (auto next : {Playback::playing, Playback::paused, Playback::unknown}) {
+        player = Playback::paused;
+        MediaRoute route(endpoint.sun_path, sample, true);
+        const char *pcm = "mediaserver";
+        CHECK(route.acquire(&pcm));
+        route.musicWritten(12);
+        player = Playback::unknown;
+        for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
+        CHECK(!route.valid() && !route.takePause(12));
+        route.release();
+        player = next;
+        bool paused = false;
+        for (int i=0; i<55 && !paused; ++i) {
+            std::this_thread::sleep_for(10ms);
+            paused = route.takePause(12);
+        }
+        CHECK(paused == (next == Playback::playing) && !route.takePause(12));
+    }
     for (bool stale : {false,true}) {
         player = Playback::paused;
         MediaRoute route(endpoint.sun_path, sample, true);

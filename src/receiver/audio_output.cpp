@@ -543,8 +543,10 @@ bool takeMusicPause(uint64_t generation, bool controlsReady) {
         lastOutput = lastInput = 0;
     }
     musicControlsUntil = controlsReady && generation ? audioNowMs() + 250 : 0;
-    return cabinRoute.takePause(generation) && controlsReady && carAudioEnabled() &&
-           currentMix().gain(false, true, false);
+    if (!cabinRoute.takePause(generation)) return false;
+    const bool allowed = controlsReady && carAudioEnabled() && currentMix().gain(false, true, false);
+    if (!allowed) std::fputs("media source takeover: controls busy or output disabled\n", stderr);
+    return allowed;
 }
 
 int musicOutputState() {

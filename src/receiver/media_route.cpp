@@ -147,6 +147,7 @@ MediaRoute::Snapshot MediaRoute::status() const {
                     result.native = true;
                 } else {
                     const auto playback = readPlayback();
+                    result.playerUnknown = playback == Playback::unknown;
                     result.native = playback != Playback::paused;
                     result.takeover = playback == Playback::playing || playback == Playback::transitioning ||
                                       playback == Playback::otherSource;
@@ -291,21 +292,39 @@ bool MediaRoute::takePause(uint64_t generation) {
     return pending && pending == generation && elapsedMs() <= pauseDeadline.load();
 }
 
-void MediaRoute::revoke(bool takeover) {
+void MediaRoute::revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool recheck) {
     revoked = true;
     held = true;
     const auto generation = musicGeneration.exchange(0);
+    const auto started = elapsedMs();
+    retryAfter = Clock::now() + std::chrono::seconds(2);
+    std::fprintf(stderr, "audiod yielding PCM takeover=%d unknown=%d recent_music=%d\n",
+                 int(takeover), int(recheck), int(generation && started - lastMusic.load() < 1250));
+    if (!generation || started - lastMusic.load() >= 1250) return;
+
+    // Playback fields can disappear before the first Playing snapshot.
+    // Release PCM immediately, but keep the previous session's pause eligible
+    // briefly. Never infer a takeover from an unavailable player or call.
+    if (recheck) {
+        for (int i = 0; i < 3; ++i) {
+            if (changed.wait_for(lock, std::chrono::milliseconds(100),
+                                 [&] { return stopping || fault.load(); })) return;
+            const auto live = status();
+            if (live.playerUnknown && elapsedMs() - started < 500) continue;
+            takeover = live.takeover;
+            break;
+        }
+        std::fprintf(stderr, "native media recheck takeover=%d\n", int(takeover));
+    }
     const auto now = elapsedMs();
-    if (takeover && generation && now - lastMusic.load() < 1250) {
-        pauseDeadline = now + 1000;
+    if (takeover && now - started < 750 && now - lastMusic.load() < 1250 && !fault.load()) {
+        pauseDeadline = started + 1000;
         pauseGeneration = generation;
     }
-    retryAfter = Clock::now() + std::chrono::seconds(2);
-    std::fputs("audiod cabin route changed or unavailable, yielding PCM\n", stderr);
 }
 
-// One monitor checks the factory player while borrowing its mixer. Keep
-// full stream dumps to once a second and all polling off the PCM thread.
+// One monitor checks the factory player while borrowing its mixer. In
+// steady state read the full dump once a second, off the PCM thread.
 void MediaRoute::watch() {
     std::unique_lock<std::mutex> lock(mutex);
     Clock::time_point nextDump{};
@@ -318,14 +337,13 @@ void MediaRoute::watch() {
         if (sharedWeb && Clock::now() < nextDump) {
             const auto playback = readPlayback();
             if (playback != Playback::paused)
-                revoke(playback == Playback::playing || playback == Playback::transitioning ||
-                       playback == Playback::otherSource);
+                revoke(lock, playback != Playback::unknown, playback == Playback::unknown);
             continue;
         }
         auto live = status();
         nextDump = Clock::now() + std::chrono::seconds(1);
         if (!live.native && live.state == active.state && live.owner == active.owner) continue;
-        revoke(live.takeover);
+        revoke(lock, live.takeover, sharedWeb && live.playerUnknown);
     }
 }
 

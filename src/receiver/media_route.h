@@ -41,6 +41,7 @@ private:
         bool native = false;
         bool takeover = false;
         bool canPause = false;
+        bool playerUnknown = false;
     };
     using Clock = std::chrono::steady_clock;
     const std::string path;
@@ -61,7 +62,7 @@ private:
 
     bool request(const char* command, std::string& reply) const;
     Snapshot status() const;
-    void revoke(bool takeover);
+    void revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool recheck);
     void watch();
     void disableIfOwned();
 };

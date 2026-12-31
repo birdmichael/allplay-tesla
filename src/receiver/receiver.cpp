@@ -773,9 +773,11 @@ struct Pump {
             inputs.poll(rx);
             const auto controls = rx.controlsGeneration();
             const bool musicControls = inputs.canPauseMusic() && rx.sessionActive() && !info.paused;
-            if (takeMusicPause(controls, musicControls) && rx.sendMediaKey(core::MediaKey::Pause, true, controls)) {
-                const bool released = rx.sendMediaKey(core::MediaKey::Pause, false, controls);
-                std::fprintf(stderr, "media source takeover: pause requested released=%d\n", int(released));
+            if (takeMusicPause(controls, musicControls)) {
+                const bool pressed = rx.sendMediaKey(core::MediaKey::Pause, true, controls);
+                const bool released = pressed && rx.sendMediaKey(core::MediaKey::Pause, false, controls);
+                std::fprintf(stderr, "media source takeover: pause queued pressed=%d released=%d\n",
+                             int(pressed), int(released));
             }
 #ifdef ALLPLAY_PARK_VIDEO
             const bool parkedVideo = park.update();
