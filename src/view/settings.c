@@ -197,8 +197,8 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
     if (sync_confirmed(&s->va_block, available ? next.va_block : -1, now)) changed = true;
     if (sync_confirmed(&s->sim_share, available ? next.sim_share : SIM_SHARE_UNAVAILABLE, now))
         changed = true;
-    bool car_enabled = true;
-    int car_state = car_audio_read(NULL, &car_enabled) ? (car_enabled ? 1 : 0) : 1;
+    bool car_enabled = false;
+    int car_state = car_audio_read(NULL, &car_enabled) && car_enabled;
     if (sync_confirmed(&s->car_audio, car_state, now)) changed = true;
     if (available) {
         if (sync_switch(&s->bluetooth, next.bluetooth, next.pending, 1, now)) changed = true;

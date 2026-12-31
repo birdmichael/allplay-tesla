@@ -2551,7 +2551,11 @@ static void apply_switches(void) {
     int block = rootd_control_take_va_block();
     if (block >= 0) set_va_block(block != 0);
     int audio = rootd_control_take_car_audio();
-    if (audio >= 0) set_car_audio(audio != 0);
+    if (audio >= 0) {
+        set_car_audio(audio != 0);
+        if (!car_audio_save(CAR_AUDIO_STORE, audio != 0))
+            logmsg("car-audio preference not saved to persistent storage");
+    }
     int bt = rootd_control_take(true);
     if (bt >= 0) {
 #ifndef ALLPLAY_HOSTED
@@ -2705,9 +2709,7 @@ static int serve(void) {
     chmod(CONTROL_PATH, 0666);  // local clients: root and the tesla carplay-view
     logmsg("ready: %s", CONTROL_PATH);
     rootd_state_open();
-    bool saved_audio = true;
-    car_audio_read(NULL, &saved_audio);
-    set_car_audio(saved_audio);
+    set_car_audio(car_audio_restore(CAR_AUDIO_STORE));
 #ifndef ALLPLAY_HOSTED
     front_bt_recover_store();
 #endif

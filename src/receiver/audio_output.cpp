@@ -23,6 +23,7 @@ extern "C" {
 #include <vector>
 
 namespace {
+MediaRoute cabinRoute("/var/run/audiod/audiod.sock");
 std::atomic<int> mixBits{100 << 8 | 100 << 16};
 std::atomic<unsigned> audioRevision{0};
 allplay::AudioMix currentMix() {
@@ -32,7 +33,10 @@ allplay::AudioMix currentMix() {
 }
 void updateAudioMix(allplay::AudioMix mix, bool reset) {
     mixBits.store(mix.mode | mix.media << 8 | mix.prompt << 16);
-    if (reset) ++audioRevision;
+    if (reset) {
+        ++audioRevision;
+        cabinRoute.repair();
+    }
 }
 namespace {
 using namespace std::chrono_literals;
@@ -41,21 +45,20 @@ using Codec = core::AudioCodec;
 constexpr int rate = 48000;
 constexpr int queueChannels = 2;
 using Block = std::vector<int16_t>;
-MediaRoute cabinRoute("/var/run/audiod/audiod.sock");
 
 // Settings page switch "蓝牙连接时，音频在车机播放". Off keeps the CarPlay
 // connection and video but releases the audiod route and drops audio.
 bool carAudioEnabled() {
     static std::mutex mutex;
-    static bool enabled = true;
+    static bool enabled = false;
     static bool logged = false;
     static Clock::time_point next{};
     auto now = Clock::now();
     std::lock_guard<std::mutex> lock(mutex);
     if (now < next) return enabled;
     next = now + 250ms;
-    bool current = true;
-    if (!car_audio_read(NULL, &current)) current = true;
+    bool current = false;
+    if (!car_audio_read(NULL, &current)) current = false;
     bool changed = !logged || current != enabled;
     enabled = current;
     logged = true;
@@ -84,6 +87,10 @@ public:
     Pcm(const Pcm&) = delete;
     ~Pcm() { close(); }
 
+    bool valid() const {
+        return !active || !active->route || (carAudioEnabled() && active->route->valid());
+    }
+
     void close() {
         if (!handle) return;
         snd_pcm_drop(handle);
@@ -93,16 +100,13 @@ public:
         active = nullptr;
     }
     bool open(const Sink& sink) {
-        if (handle) return active == &sink;
+        if (handle) return active == &sink && valid();
         const char* device = sink.name.c_str();
         // Enable the audiod route before attaching the ALSA client. Opening
         // the media PCM while its stream is not enabled makes audiod report
         // "awe_in_media: Broken pipe" and repump the audio graph, which can
         // stop the A2B clock and hang the UI.
-        if (sink.route && !sink.route->acquire()) {
-            std::fputs("audiod mediaserver cabin request failed\n", stderr);
-            return false;
-        }
+        if (sink.route && (!carAudioEnabled() || !sink.route->acquire())) return false;
         int rc = snd_pcm_open(&handle, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
         if (rc >= 0)
             rc = snd_pcm_set_params(handle, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
@@ -113,7 +117,10 @@ public:
                 snd_pcm_close(handle);
                 handle = nullptr;
             }
-            if (sink.route) sink.route->release();
+            if (sink.route) {
+                sink.route->fail();
+                sink.route->release();
+            }
             return false;
         }
         // The reference audio graph uses a 2048-frame quantum. Allow two full cycles
@@ -132,14 +139,20 @@ public:
               const std::atomic<uint64_t>* permit = nullptr) {
         const int channels = active->channels;
         size_t offset = 0;
+        bool prepared = false;
         auto deadline = Clock::now() + 500ms;
         while (offset < block.size() && !stop.load()) {
             if (permit && uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                     Clock::now().time_since_epoch()).count()) >= permit->load()) break;
-            if (Clock::now() >= deadline) return -ETIMEDOUT;
+            if (!valid()) return -ECANCELED;
+            if (Clock::now() >= deadline) {
+                if (active->route) active->route->fail();
+                return -ETIMEDOUT;
+            }
             auto rc = snd_pcm_writei(handle, block.data() + offset, (block.size() - offset) / channels);
             if (rc > 0) {
                 offset += size_t(rc) * channels;
+                prepared = false;
                 continue;
             }
             if (rc == 0 || rc == -EAGAIN) {
@@ -147,7 +160,13 @@ public:
                 if (rc >= 0) continue;
             }
             if (rc == -EINTR) continue;
-            if (rc != -EPIPE || snd_pcm_prepare(handle) < 0) return int(rc);
+            // A second xrun without any successful write is a broken path,
+            // not a short starvation. Do not spin on prepare for 500 ms.
+            if (rc != -EPIPE || prepared || snd_pcm_prepare(handle) < 0) {
+                if (active->route) active->route->fail();
+                return int(rc);
+            }
+            prepared = true;
             ++underruns;
         }
         return int(offset / channels);
@@ -166,6 +185,9 @@ class Player {
     std::thread worker;
     uint64_t dropped = 0;
     bool music = false;
+
+    // Loopback tests have no rootd. Both real sinks share the same switch.
+    bool enabled() const { return !outputs.media.route || carAudioEnabled(); }
 
     void run() {
         const Sink* sink = alternate && !outputs.prompt.name.empty() ? &outputs.prompt : &outputs.media;
@@ -186,13 +208,18 @@ class Player {
                 if (stopping.load()) break;
                 const auto mix = currentMix();
                 const unsigned wanted = audioRevision.load();
-                if (revision != wanted || !carAudioEnabled() || !mix.gain(alternate, music, false)) {
+                if (revision != wanted || !enabled() || !mix.gain(alternate, music, false)) {
                     revision = wanted;
                     dropped += queued / queueChannels;
                     queue.clear();
                     queued = 0;
                     prebuffer = true;
                 } else if (queue.empty()) {
+                    lock.unlock();
+                    if (!pcm.valid()) {
+                        pcm.close();
+                        prebuffer = true;
+                    }
                     continue;
                 } else {
                     // iPhone AAC arrives in bursts of 18 packets (~384 ms). Leave
@@ -246,10 +273,11 @@ class Player {
                 else if (n > 0 && !stopping.load()) outputs.activity->written();
             }
             if (n < 0) {
-                if (opened) std::fprintf(stderr, "playback write %s failed: %s\n",
+                if (opened && n != -ECANCELED) std::fprintf(stderr, "playback write %s failed: %s\n",
                                          sink->name.c_str(), snd_strerror(n));
                 pcm.close();
-                // Retry on fresh data. Do not play missed audio after a device outage.
+                // Only transient contention retries. A failed cabin PCM stays
+                // disarmed across new streams until explicit audio repair.
                 std::unique_lock<std::mutex> lock(mutex);
                 ready.wait_for(lock, 1s, [&]{ return stopping.load(); });
                 dropped += frames + queued / queueChannels;
@@ -259,7 +287,13 @@ class Player {
                 continue;
             }
             written += n;
-            if (previousUnderruns != pcm.underruns) prebuffer = true;
+            if (previousUnderruns != pcm.underruns) {
+                prebuffer = true;
+                std::fprintf(stderr, "audio underrun mono_ms=%lld stream=%s total=%u\n",
+                             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 Clock::now().time_since_epoch()).count(),
+                             alternate ? "alternate" : (music ? "aac" : "voice/pcm"), pcm.underruns);
+            }
             for (int i = 0; i < n * sink->channels; ++i)
                 peak = std::max(peak, std::abs(int(block[i])));
             if (n && Clock::now() >= report) {
@@ -284,7 +318,7 @@ public:
         worker = std::thread([this] { run(); });
     }
     void enqueue(Block block) {
-        if (block.empty() || !worker.joinable() || !carAudioEnabled() || !currentMix().gain(alternate, music, false)) return;
+        if (block.empty() || !worker.joinable() || !enabled() || !currentMix().gain(alternate, music, false)) return;
         // Two AAC bursts fit even if the playback thread is descheduled.
         const size_t limit = rate * queueChannels * (music ? 900 : 250) / 1000;
         std::lock_guard<std::mutex> lock(mutex);
@@ -488,8 +522,9 @@ struct allplay::ParkAudio::State {
         std::unique_lock<std::mutex> guard(mutex);
         bool open = false;
         while (!quit) {
-            if (flush || until <= now()) {
-                if (until <= now()) {
+            const bool muted = !carAudioEnabled();
+            if (flush || muted || until <= now()) {
+                if (muted || until <= now()) {
                     queue.clear();
                     queued = 0;
                 }
@@ -503,7 +538,15 @@ struct allplay::ParkAudio::State {
                 }
             }
             if (queue.empty()) {
-                if (open) ready.wait_for(guard, 20ms);
+                if (open) {
+                    guard.unlock();
+                    if (!pcm.valid()) {
+                        pcm.close();
+                        open = false;
+                    }
+                    guard.lock();
+                    if (!quit && !flush && queue.empty()) ready.wait_for(guard, 20ms);
+                }
                 else ready.wait(guard);
                 continue;
             }
@@ -513,6 +556,7 @@ struct allplay::ParkAudio::State {
             interrupt = false;
             guard.unlock();
             open = pcm.open(media);
+            if (!open) pcm.close();
             guard.lock();
             if (quit || flush || until <= now()) continue;
             guard.unlock();
@@ -520,8 +564,8 @@ struct allplay::ParkAudio::State {
             guard.lock();
             if (n < 0 && !flush) {
                 cancel();
-                failed = true;
-                std::fprintf(stderr, "[ParkVideo] audio=failed rc=%d\n", n);
+                failed = open && n != -ECANCELED;
+                if (failed) std::fprintf(stderr, "[ParkVideo] audio=failed rc=%d\n", n);
             }
         }
     }
@@ -546,7 +590,7 @@ void allplay::ParkAudio::clear() {
     state->cancel();
 }
 bool allplay::ParkAudio::write(const int16_t* data, size_t frames) {
-    if (!data || !frames || frames > 24000) return false;
+    if (!data || !frames || frames > 24000 || !carAudioEnabled()) return false;
     std::lock_guard<std::mutex> guard(state->mutex);
     if (state->failed || state->until <= State::now()) return false;
     if (!state->worker.joinable()) state->worker = std::thread(&State::run, state.get());

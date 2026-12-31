@@ -54,6 +54,17 @@ int main(void) {
     CHECK(setenv("ALLPLAY_ROOTD_CAR_AUDIO", env_path, 1) == 0);
     CHECK(car_audio_publish(NULL, false));
     CHECK(car_audio_read(NULL, &enabled) && !enabled);
+    CHECK(!car_audio_restore(dir));
+    CHECK(car_audio_save(dir, true));
+    CHECK(!car_audio_restore(dir)); // live off wins on a service restart
+    CHECK(unlink(env_path) == 0 && car_audio_restore(dir)); // cold boot
+    CHECK(car_audio_save(dir, false) && !car_audio_restore(dir));
+    CHECK(car_audio_save(dir, true));
+    write_text(env_path, "bad\n", 0444);
+    CHECK(!car_audio_restore(dir)); // never resurrect an invalid snapshot
+    char preference[256];
+    snprintf(preference, sizeof preference, "%s/car-audio", dir);
+    CHECK(unlink(preference) == 0);
     CHECK(!unlink(env_path) && !rmdir(dir));
     puts("OK: car audio switch persistence, validation and environment override");
     return 0;

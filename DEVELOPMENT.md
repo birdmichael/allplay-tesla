@@ -670,6 +670,14 @@ Atom 休眠时，原生蓝牙服务可能先于 AllPlay 蓝牙桥退出。若 `b
 
 `AllPlayView` 是 QtCar 识别窗口和类的标识符。运行目录、通信地址、既有偏好文件、DLNA UUID 命名空间和机器读取的日志标记继续沿用原值，避免影响配对和已有脚本。
 
+### 车内媒体输出保护
+
+接收器申请 `mediaserver` 前读取完整的 `stream-dump`。检查原车蓝牙媒体、通话、原车播放器和媒体通道归属。原车服务返回成功后再次确认输出已启用、PCM 名称、所有者及目标 `SINK_CABIN`。持有通道期间，所有写入线程共享一个后台监视线程，每秒复查一次。没有持有者时监视线程休眠。切换音源与检测之间仍有时间差。正常释放和异常退出时只对复核后仍由 AllPlay 持有的通道请求关闭。
+
+暂时占用时丢弃过期音频，等待新数据。打开或写入失败、写入超时、连续缓冲欠载且没有成功写入时，暂停同一接收进程的媒体通道，新的 SETUP 不会解除保护。用户点「恢复声音」后才允许重新申请。日志中的 `audio underrun mono_ms` 可与视频帧时间戳对齐。单独出现欠载不能证明画面卡顿或 A2B 时钟丢失。
+
+运行时使用 `/run/allplay-rootd.car-audio`。若 `/home/allplay-tesla` 为服务账户所有且组和其他用户不可写，手动选择也保存在该目录的 `car-audio` 文件中。冷启动缺少运行时记录时读取保存值。没有可信记录则关闭输出。在本地运行 `ctest -R '^(audio-route|car-audio)$' --output-on-failure`，测试使用模拟 audiod 和 ALSA 空设备，不连接车机或真实扬声器。测试不验证原车 DSP 或 A2B 的行为。
+
 ### 版本配套
 
 升级时请一起更新 `restart_media.sh`、`allplay-usb`、`allplay-btbridge`、`allplay-rootd`、`carplay-allplay`、`carplay-supervisor` 和 `carplay-view`。原生模式下，接收器通过帧头或 X11 消息传递视频编码和解码方式。旧版 supervisor 不支持转发新的帧头标记。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。

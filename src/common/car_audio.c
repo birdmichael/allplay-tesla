@@ -66,3 +66,27 @@ bool car_audio_publish(const char *path, bool enabled) {
     }
     return true;
 }
+
+static bool preference_path(const char *directory, char *path, size_t size) {
+    struct stat st;
+    if (!directory || !*directory || lstat(directory, &st) || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0022)) return false;
+    int written = snprintf(path, size, "%s/car-audio", directory);
+    return written > 0 && (size_t)written < size;
+}
+
+bool car_audio_save(const char *directory, bool enabled) {
+    char path[512];
+    return preference_path(directory, path, sizeof path) && car_audio_publish(path, enabled);
+}
+
+bool car_audio_restore(const char *directory) {
+    // A service restart preserves the current switch. On a cold boot use
+    // the last explicit choice, never infer permission from a read failure.
+    bool enabled = false;
+    char path[512];
+    if (car_audio_read(NULL, &enabled)) return enabled;
+    struct stat st;
+    if (lstat(car_audio_path(NULL), &st) == 0 || errno != ENOENT) return false;
+    return preference_path(directory, path, sizeof path) && car_audio_read(path, &enabled) && enabled;
+}

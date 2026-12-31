@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "settings.h"
+#include "car_audio.h"
 #include <sys/mman.h>
 #include <assert.h>
 #include <stdio.h>
@@ -113,6 +114,7 @@ static void test_home(int fd) {
 int main(void) {
     char tmp[]="/tmp/drive-panel-XXXXXX";
     assert(mkdtemp(tmp) && !chdir(tmp) && !setenv("HOME",tmp,1));
+    assert(!setenv("ALLPLAY_ROOTD_CAR_AUDIO","car-audio",1));
     int fd=memfd_create("panel-test",0);
     assert(fd>=3 && !ftruncate(fd,DRIVE_BYTES));
     char env[20];
@@ -191,7 +193,15 @@ int main(void) {
     s.layout_flags=ALLPLAY_CONTROLS;
     assert(settings_hit(&s,1180,1020,1050,518+offset)==SETTINGS_DISABLED);
     assert(settings_hit(&s,1920,1040,157,418)==SETTINGS_TAB+PANEL_SOUND);
-    assert(settings_hit(&s,1180,1020,1040,400+offset)==SETTINGS_CAR_AUDIO_OFF);
+    assert(settings_hit(&s,1180,1020,1040,400+offset)==SETTINGS_CAR_AUDIO_ON);
+    AllPlaySettings audio_panel={.native=true,.open=true,.quick=true,.drive=fd,.tab=PANEL_HOME};
+    assert(car_audio_publish(NULL,true));
+    settings_refresh(&audio_panel);
+    assert(settings_hit(&audio_panel,1180,1020,1040,400+offset)==SETTINGS_CAR_AUDIO_OFF);
+    assert(unlink("car-audio")==0);
+    audio_panel.next_refresh=0;
+    settings_refresh(&audio_panel);
+    assert(settings_hit(&audio_panel,1180,1020,1040,400+offset)==SETTINGS_CAR_AUDIO_ON);
     settings_activate(&s,settings_hit(&s,1180,1020,587,215+offset));
     assert(s.tab==PANEL_PHONES);
     render(&s,"phones");

@@ -12,6 +12,27 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "car_audio.h"
+#include "park_audio.h"
+#include <alsa/asoundlib.h>
+
+// Run the real PCM workers against a private daemon and null output only.
+static sockaddr_un endpoint{};
+static std::atomic<int> writes{0}, writeError{0};
+extern "C" int __real_connect(int, const sockaddr*, socklen_t);
+extern "C" int __wrap_connect(int fd, const sockaddr* addr, socklen_t size) {
+    if (addr->sa_family != AF_UNIX) { errno = ECONNREFUSED; return -1; }
+    if (!std::strcmp(reinterpret_cast<const sockaddr_un*>(addr)->sun_path, "/var/run/audiod/audiod.sock"))
+        return __real_connect(fd, reinterpret_cast<const sockaddr*>(&endpoint), sizeof endpoint);
+    return __real_connect(fd, addr, size);
+}
+extern "C" snd_pcm_sframes_t __real_snd_pcm_writei(snd_pcm_t*, const void*, snd_pcm_uframes_t);
+extern "C" snd_pcm_sframes_t __wrap_snd_pcm_writei(snd_pcm_t* pcm, const void* data, snd_pcm_uframes_t n) {
+    ++writes;
+    int error = writeError.load();
+    return error ? -error : __real_snd_pcm_writei(pcm, data, n);
+}
+
 namespace {
 #define CHECK(test) do { if (!(test)) { \
     std::fprintf(stderr, "media route test failed at line %d: %s\n", __LINE__, #test); \
@@ -34,7 +55,7 @@ void promptActivity(const char *dir) {
     const std::string path = std::string(dir) + "/asound.conf";
     auto *config = std::fopen(path.c_str(), "w");
     CHECK(config);
-    std::fputs("pcm.music { type null }\npcm.guidance { type null }\n", config);
+    std::fputs("pcm.music { type null }\npcm.guidance { type null }\npcm.mediaserver { type null }\n", config);
     CHECK(std::fclose(config) == 0 && setenv("ALSA_CONFIG_PATH", path.c_str(), 1) == 0);
     auto audio = makeAudioOutput("music", "guidance", false, &activity);
     auto main = audio->makeStream(Role::Main);
@@ -60,13 +81,13 @@ void promptActivity(const char *dir) {
     while (activity.active() && Clock::now() < deadline) std::this_thread::sleep_for(2ms);
     CHECK(!activity.active());
     fallback->reset();
-    CHECK(unlink(path.c_str()) == 0);
     std::puts("OK: wheel focus follows navigation PCM writes, short gaps, expiry and media fallback");
 }
 
 struct Daemon {
     std::atomic<const char*> owner{nullptr};
-    std::atomic<bool> truncate{false};
+    std::atomic<bool> truncate{false}, acknowledgeOnly{false}, disabled{false}, wrongSink{false};
+    std::atomic<const char*> extra{""}, flags{""};
     std::atomic<int> dumps{0}, enables{0}, disables{0};
 
     std::string reply(const std::string& line) {
@@ -76,14 +97,17 @@ struct Daemon {
             const char* who = owner.load();
             const std::string name = who ? "mediaserver" : "chromium-app";
             text += "stream: " + name + "\n\towner: " + (who ? who : "chromium") +
-                    "\n\trole: ROLE_MUSIC\n\tenabled: 1\n\tpersist: 1\n\tpcm: " + name +
-                    "\n\tsink: SINK_CABIN\n\tvolume: 1.000000\n\tsink_dev: SINK_DEV_MEDIA0\n\n";
+                    "\n\trole: ROLE_MUSIC\n\tenabled: " + (disabled ? "0" : "1") + "\n\tpersist: 1\n\tpcm: " + name +
+                    "\n\tsink: " + (wrongSink ? "SINK_OTHER" : "SINK_CABIN") + "\n\tvolume: 1.000000\n\tsink_dev: SINK_DEV_MEDIA0\n\n";
+            text += extra.load();
+            text += "state:\n";
+            text += flags.load();
             if (!truncate) text += "ok\n";
             return text;
         }
         if (line == "stream allplay enable mediaserver cabin\n") {
             CHECK(!owner.load() && !truncate);
-            owner = "allplay";
+            if (!acknowledgeOnly) owner = "allplay";
             ++enables;
         } else {
             CHECK(line == "stream allplay disable mediaserver\n");
@@ -114,13 +138,127 @@ struct Daemon {
         }
     }
 };
+
+void routeChanges(Daemon& daemon) {
+    using namespace std::chrono_literals;
+    const int starts = daemon.enables, stops = daemon.disables;
+    for (auto flag : {"a2dp_active: 1\n", "call_active: 1\n", "ecall_active: 1\n",
+                      "soc_call_active: 1\n", "bt_headset_active: 1\n", "a2dp_active: ?\n"}) {
+        daemon.flags = flag;
+        CHECK(!MediaRoute(endpoint.sun_path).acquire());
+    }
+    daemon.flags = "a2dp_active: 0\n";
+    daemon.extra = "stream: chromium-app\nowner: master-source-controller\n"
+                   "enabled: 1\npcm: chromium-app\nsink: SINK_CABIN\n";
+    CHECK(!MediaRoute(endpoint.sun_path).acquire());
+    daemon.extra = "";
+    daemon.owner = "allplay";
+    daemon.disabled = true;
+    CHECK(!MediaRoute(endpoint.sun_path).acquire());
+    daemon.disabled = false;
+    daemon.wrongSink = true;
+    CHECK(!MediaRoute(endpoint.sun_path).acquire());
+    daemon.wrongSink = false;
+    CHECK(daemon.enables == starts && daemon.disables == stops);
+    daemon.owner = "master-source-controller";
+    CHECK(!MediaRoute(endpoint.sun_path).acquire());
+    daemon.owner = "usb";
+    daemon.extra = "stream: a2dp\nowner: master-source-controller\n"
+                   "enabled: 1\npcm: a2dp\nsink: SINK_CABIN\n";
+    daemon.flags = "a2dp_active: 0\nmusic_active: 1\n";
+    {
+        MediaRoute idleBluetooth(endpoint.sun_path);
+        CHECK(idleBluetooth.acquire());
+        idleBluetooth.release();
+        CHECK(daemon.enables == starts && daemon.disables == stops);
+    }
+    daemon.extra = "";
+    daemon.owner = nullptr;
+    daemon.acknowledgeOnly = true;
+    MediaRoute unconfirmed(endpoint.sun_path);
+    CHECK(!unconfirmed.acquire() && !unconfirmed.valid());
+    CHECK(daemon.enables == starts + 1);
+    daemon.acknowledgeOnly = false;
+    MediaRoute route(endpoint.sun_path);
+    CHECK(route.acquire() && route.acquire());
+    daemon.owner = "master-source-controller";
+    for (int i = 0; i < 150 && route.valid(); ++i) std::this_thread::sleep_for(20ms);
+    CHECK(!route.valid() && !route.acquire());
+    route.release();
+    route.release();
+    CHECK(daemon.disables == stops);
+    daemon.owner = nullptr;
+}
+
+void playbackChanges(Daemon& daemon, const char* dir) {
+    using namespace std::chrono_literals;
+    auto audio = makeAudioOutput("mediaserver", "guidance", true);
+    auto start = [&] { audio->configure(core::AudioCodec::LPCM, 48000, 2); };
+    auto feed = [&](int count) {
+        const uint8_t samples[3840]{};
+        for (int i = 0; i < count; ++i) {
+            audio->feed(samples, sizeof samples, i * 960);
+            std::this_thread::sleep_for(20ms);
+        }
+    };
+    std::string path = std::string(dir) + "/audio-switch";
+    CHECK(!setenv("ALLPLAY_ROOTD_CAR_AUDIO", path.c_str(), 1));
+    int enables = daemon.enables;
+    writes = 0;
+    start();
+    feed(10); // missing switch
+    CHECK(car_audio_publish(nullptr, false));
+    feed(15);
+    allplay::ParkAudio parked;
+    parked.permitUntil(UINT64_MAX);
+    int16_t silence[960 * 2]{};
+    CHECK(!parked.write(silence, 960));
+    CHECK(!writes && daemon.enables == enables);
+    CHECK(car_audio_publish(nullptr, true));
+    feed(30);
+    CHECK(writes && daemon.enables == ++enables);
+    daemon.flags = "a2dp_active: 1\n";
+    feed(70);
+    int stopped = writes;
+    feed(15);
+    CHECK(stopped == writes && !daemon.owner.load());
+    daemon.flags = "a2dp_active: 0\n";
+    feed(150);
+    CHECK(writes > stopped && daemon.enables == ++enables);
+    writeError = EINVAL;
+    feed(75);
+    CHECK(!daemon.owner.load() && daemon.enables == enables);
+    audio->reset();
+    start();
+    feed(20);
+    CHECK(daemon.enables == enables); // new SETUP cannot loop on hard error
+    writeError = 0;
+    updateAudioMix({}, true);
+    feed(70);
+    CHECK(daemon.enables == ++enables && daemon.owner.load());
+    const int before = writes;
+    writeError = EPIPE;
+    feed(65);
+    CHECK(writes == before + 2 && !daemon.owner.load() && daemon.enables == enables);
+    writeError = 0;
+    audio->reset();
+    updateAudioMix({}, true);
+    CHECK(!daemon.owner.load());
+    CHECK(parked.write(silence, 960));
+    for (int i = 0; i < 100 && !daemon.owner.load(); ++i) std::this_thread::sleep_for(10ms);
+    CHECK(daemon.owner.load());
+    CHECK(car_audio_publish(nullptr, false));
+    for (int i = 0; i < 100 && daemon.owner.load(); ++i) std::this_thread::sleep_for(10ms);
+    CHECK(!daemon.owner.load() && !parked.write(silence, 960));
+    CHECK(unlink(path.c_str()) == 0);
+}
 } // namespace
 
 int main() {
     char dir[] = "/tmp/allplay-route-XXXXXX";
     CHECK(mkdtemp(dir));
     promptActivity(dir);
-    sockaddr_un addr{};
+    auto& addr = endpoint;
     addr.sun_family = AF_UNIX;
     std::snprintf(addr.sun_path, sizeof addr.sun_path, "%s/audiod.sock", dir);
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -132,9 +270,9 @@ int main() {
         MediaRoute route(addr.sun_path);
         CHECK(route.acquire() && route.acquire());
         route.release();
-        CHECK(daemon.dumps == 1 && daemon.enables == 1 && daemon.disables == 0);
+        CHECK(daemon.dumps == 2 && daemon.enables == 1 && daemon.disables == 0);
         route.release();
-        CHECK(daemon.dumps == 2 && daemon.disables == 1);
+        CHECK(daemon.dumps == 3 && daemon.disables == 1);
 
         daemon.owner = "usb";
         route.recover();
@@ -158,9 +296,12 @@ int main() {
         route.recover();
         CHECK(daemon.disables == 2 && !daemon.owner.load());
     }
+    routeChanges(daemon);
+    playbackChanges(daemon, dir);
     shutdown(listener, SHUT_RDWR);
     server.join();
     close(listener);
+    CHECK(unlink((std::string(dir) + "/asound.conf").c_str()) == 0);
     CHECK(unlink(addr.sun_path) == 0 && rmdir(dir) == 0);
     std::puts("OK: shared audio route, owner changes, truncated dump and recovery");
 }
