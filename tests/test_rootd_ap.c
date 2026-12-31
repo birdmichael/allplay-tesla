@@ -46,6 +46,7 @@ static const char *station_link = "Not connected.\n";
 static unsigned link_checks, profile_starts;
 static bool associated_during_setup;
 static bool alias, filter, profile, dhcp, overlap;
+static bool stop_unavailable;
 static char address[20];
 static enum { OK, ADD, ALIAS, MARK, RADIO, IPV6, FILTER, UP, ADDR, PROFILE, DHCP, DEL,
               DOWN, RETYPE, REPLACED } fail;
@@ -174,7 +175,7 @@ bool rootd_ap_filter_start(void) { assert(marked(marker)); return filter = fail 
 bool rootd_ap_filter_stop(void) { assert(!index_ap); filter = false; return true; }
 bool rootd_ap_filter_recover(void) { assert(marker && !index_ap); ++recovered; filter = false; return true; }
 bool rootd_ap_supplicant_start(DBusConnection *b, const char *ssid, const char *pw, unsigned mhz) {
-    assert(b == bus && filter && marked(marker) && !strcmp(ssid, credentials.ssid) &&
+    assert(b == bus && filter && marked(marker) && !profile && !strcmp(ssid, credentials.ssid) &&
            !strcmp(pw, credentials.password));
     frequency = mhz;
     ++profile_starts;
@@ -182,11 +183,11 @@ bool rootd_ap_supplicant_start(DBusConnection *b, const char *ssid, const char *
 }
 int rootd_ap_supplicant_ready(DBusConnection *b) { assert(b == bus && profile); return state; }
 bool rootd_ap_supplicant_stop(DBusConnection *b) {
-    assert(b == bus && !dhcp && marked(marker));
+    assert(b == bus && !dhcp && (marked(marker) || (!index_ap && marker == 244)));
+    if (stop_unavailable) return false;
     profile = false;
     return true;
 }
-void rootd_ap_supplicant_forget(void) { profile = false; }
 bool rootd_ap_dhcp_start(const char *name, unsigned index, const char *ip) {
     assert(!strcmp(name, NAME) && marked(index) && profile && !strcmp(ip, "192.168.245.1"));
     return dhcp = fail != DHCP;
@@ -368,6 +369,30 @@ static void check_bcm4359(void) {
     station_link = LINK_149;
     assert(rootd_ap_start(bus, &credentials));
     check_bcm_channel();
+    assert(rootd_ap_stop(bus));
+    clean();
+
+    // Suspend removed the netdev, but wpa_supplicant still has our AP network.
+    // Losing the cached object path here makes every later AddNetwork fail.
+    assert(rootd_ap_start(bus, &credentials));
+    index_ap = 0;
+    alias = false;
+    ++deletes;
+    assert(!rootd_ap_enabled(bus));
+    missing_errno = EIO;
+    assert(!rootd_ap_stop(bus) && profile);
+    missing_errno = ENODEV;
+    marker = 245;
+    assert(!rootd_ap_stop(bus) && profile);
+    marker = 244;
+    assert(!rootd_ap_stop(NULL) && profile);
+    stop_unavailable = true;
+    assert(!rootd_ap_stop(bus) && profile && marker && filter && rootd_ap_owned());
+    stop_unavailable = false;
+    assert(rootd_ap_stop(bus));
+    clean();
+    missing_errno = ENXIO;
+    assert(rootd_ap_start(bus, &credentials));
     assert(rootd_ap_stop(bus));
     clean();
 

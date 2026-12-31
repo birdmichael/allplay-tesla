@@ -2007,10 +2007,7 @@ static void resume_hotspot(long long t) {
             logmsg("TCU hotspot: one-time restart request %s", ok ? "accepted" : "failed");
             return;
         }
-        // Normal SapEnabled delay is up to 13 s. Back off if the modem
-        // is still starting, without holding up the other switch.
-        radio.ap_due = now_ms() + (16000LL << radio.ap_attempts);
-        if (radio.ap_attempts < 2) ++radio.ap_attempts;
+        radio.ap_due = now_ms() + rootd_wifi_retry_ms(ok, &radio.ap_attempts);
         radio.ap_bad_since = 0;
     } else if (!radio.ap_cycled && t - radio.ap_bad_since >= 15000 &&
                rootd_iap2_receiver_state() < RX_CONNECTING) {
@@ -2583,10 +2580,16 @@ static void apply_switches(void) {
     }
     int hotspot = rootd_control_take(false);
     if (hotspot >= 0) {
+        bool recovering = (radio.repair & WAKE_AP) != 0;
         radio_request(WAKE_AP, hotspot != 0);
         publish_switches(actual_bt, pending_switches() | 2u);
-        if (hotspot) hotspot_enable();
-        else hotspot_disable();
+        if (hotspot) {
+            // A manual retry during wake must not cancel ongoing recovery.
+            if (!hotspot_enable() && recovering && rootd_wifi_tcu() == 0) {
+                radio.repair |= WAKE_AP;
+                radio.ap_due = now_ms() + rootd_wifi_retry_ms(false, &radio.ap_attempts);
+            }
+        } else hotspot_disable();
         if (running) sync_switches();
     }
 }

@@ -102,6 +102,10 @@ static Hotspot probe(int on, long long now, WifiDevice expected) {
 }
 
 int main(void) {
+    unsigned attempts = 0;
+    assert(rootd_wifi_retry_ms(false, &attempts) == 16000);
+    assert(rootd_wifi_retry_ms(false, &attempts) == 32000);
+    assert(rootd_wifi_retry_ms(false, &attempts) == 64000);
     probe(0, 0, WIFI_STANDBY);
     probe(-1, 10, WIFI_UNKNOWN);
     assert(!queries);
@@ -133,10 +137,18 @@ int main(void) {
     list_error = 0;
 
     marker_error = EACCES;
+    attempts = 0;
+    assert(rootd_wifi_retry_ms(false, &attempts) == 16000);
     probe(0, 22000, WIFI_UNKNOWN);
     marker_error = parent_error = ENOENT;
     probe(0, 23000, WIFI_UNKNOWN);
     parent_error = 0;
+    attempts = 0;
+    assert(rootd_wifi_retry_ms(true, &attempts) == 16000);
+    attempts = 0;
+    const unsigned delays[] = {3000, 6000, 16000, 32000, 64000, 64000};
+    for (unsigned i = 0; i < sizeof delays / sizeof delays[0]; ++i)
+        assert(rootd_wifi_retry_ms(false, &attempts) == delays[i]);
     count = 0;
     probe(0, 24000, WIFI_MISSING);
     probe(1, 25000, WIFI_STARTING);

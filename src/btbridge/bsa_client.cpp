@@ -19,6 +19,10 @@ namespace carplay::wireless {
 
 namespace {
 constexpr const char* kTag = "bsa";
+constexpr int kManagementLost = 0;
+// Observed on synchronous gateway requests after the Atom server restarted.
+// The same number in a phone's asynchronous result is not a transport error.
+constexpr int kStaleGateway = 105;
 
 BsaClient* g_active_client = nullptr;
 std::mutex g_active_mu;
@@ -358,7 +362,12 @@ bool BsaClient::connect(const std::string& uipc_path) {
         return false;
     }
 
-    connected_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(g_active_mu);
+        // A disconnect can be delivered inside MgtOpen itself.
+        if (g_active_client != this) return false;
+        connected_.store(true);
+    }
     LOGI(kTag, "Connected to bsa_server at %s", uipc_path.c_str());
     return true;
 }
@@ -594,9 +603,14 @@ bool BsaClient::enable_dg() {
     int st = sym_->BSA_DgEnable(&p);
     if (st != 0) {
         LOGE(kTag, "BSA_DgEnable failed: status=%d", st);
+        if (st == kStaleGateway) disconnect();
         return false;
     }
-    dg_enabled_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(g_active_mu);
+        if (!connected_.load()) return false;
+        dg_enabled_.store(true);
+    }
     LOGI(kTag, "BSA_DgEnable OK");
     return true;
 }
@@ -646,6 +660,7 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
     if (st != 0) {
         last_open_status_ = static_cast<unsigned>(st);
         LOGE(kTag, "BSA_DgOpen failed synchronously: status=%d", st);
+        if (st == kStaleGateway) disconnect();
         return false;
     }
     LOGI(kTag, "BSA_DgOpen(iAP2 UUID) pending...");
@@ -655,11 +670,13 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
     uint8_t ch = 0;
     {
         std::unique_lock<std::mutex> lk(dg_mu_);
-        if (!wait_or_cancel(dg_cv_, lk, timeout_ms, cancelled, [this] { return dg_open_done_; })) {
+        if (!wait_or_cancel(dg_cv_, lk, timeout_ms, cancelled,
+                            [this] { return dg_open_done_ || !connected_.load(); })) {
             dg_abandoned_ = true;
             LOGI(kTag, "BSA_DgOpen given up (%s)", cancelled && cancelled() ? "cancelled" : "no answer");
             return false;
         }
+        if (!connected_.load()) return false;
         open_status = dg_open_status_;
         handle = dg_handle_;
         ch = uipc_channel_;
@@ -680,7 +697,11 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
     // Kick RX ready immediately so queued RFCOMM bytes flow right away.
     sym_->UIPC_Ioctl(ch, bsa_abi::kUipcReqRxReady, nullptr);
 
-    rfcomm_open_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(g_active_mu);
+        if (!connected_.load() || rfcomm_eof_.load()) return false;
+        rfcomm_open_.store(true);
+    }
     LOGI(kTag, "RFCOMM connected! handle=%u uipc_channel=%u", handle, ch);
     return true;
 }
@@ -806,6 +827,24 @@ bool BsaClient::close_acl(const BdAddr& target) {
 
 void BsaClient::mgt_cback_trampoline(int evt, void* /*data*/) {
     LOGI(kTag, "BSA MGT event=%d", evt);
+    if (evt != kManagementLost) return;
+    // A suspend can restart the server without restarting the bridge. Do
+    // not call into BSA from its callback or close old handles on a new
+    // server. The next ordinary dial will open a fresh management session.
+    std::lock_guard<std::mutex> active(g_active_mu);
+    auto* self = std::exchange(g_active_client, nullptr);
+    if (!self) return;
+    self->connected_.store(false);
+    self->dg_enabled_.store(false);
+    self->rfcomm_open_.store(false);
+    self->rfcomm_eof_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(self->dg_mu_);
+        self->dg_abandoned_ = self->dg_open_done_ = false;
+        self->dg_handle_ = self->uipc_channel_ = 0;
+    }
+    self->dg_cv_.notify_all();
+    self->rx_cv_.notify_all();
 }
 
 void BsaClient::disc_cback_trampoline(int evt, void* data) {

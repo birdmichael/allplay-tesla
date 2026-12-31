@@ -38,10 +38,6 @@ static struct {
     bool created;
 } ap;
 
-void rootd_ap_supplicant_forget(void) {
-    memset(&ap, 0, sizeof ap);
-}
-
 // Always address the original unique owner, even during rollback. Never
 // activate a service or include profile data in logs or command arguments.
 static DBusMessage *send_call(DBusConnection *bus, DBusMessage *m, const char *signature,
@@ -245,7 +241,8 @@ bool rootd_ap_supplicant_stop(DBusConnection *bus) {
                 !path_action(bus, "RemoveInterface", ap.iface)) return false;
         }
     }
-    rootd_ap_supplicant_forget();
+    // Only discard the object paths after cleanup or a confirmed owner change.
+    memset(&ap, 0, sizeof ap);
     return true;
 }
 

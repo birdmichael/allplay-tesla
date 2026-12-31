@@ -467,10 +467,22 @@ bool rootd_ap_stop(DBusConnection *bus) {
     ap.configured = false;
     explicit_bzero(&ap.credentials, sizeof ap.credentials);
     rootd_ap_dhcp_stop();
-    if (marked(ap.link.index) && bus && !rootd_ap_supplicant_stop(bus))
-        fputs(AP_LOG "could not confirm supplicant profile removal\n", stderr);
+    // Suspend can remove the kernel link while the same supplicant still
+    // owns the interface and our transient network. Only accept definite
+    // absence with our original marker, never a replacement or lookup error.
+    bool missing = !marked(ap.link.index);
+    if (missing) {
+        unsigned index;
+        if (read_marker(&index) != 1 || index != ap.link.index ||
+            if_nametoindex(ROOTD_AP_NAME) || (errno != ENXIO && errno != ENODEV))
+            return step(false, "stop-ownership");
+    }
+    // stop() verifies the unique bus owner, interface name and object paths.
+    // Keep that identity and the marker for a retry if the bus is not ready.
+    bool stopped = bus && rootd_ap_supplicant_stop(bus);
     if (!remove_link(ap.link.index, ap.managed, NULL)) return false;
-    rootd_ap_supplicant_forget();
+    if (!step(stopped, "stop-supplicant")) return false;
+    if (missing) fputs(AP_LOG "retired previous AP after link loss\n", stderr);
     if (!step(rootd_ap_filter_stop(), "remove-filter") || !step(clear_marker(), "remove-marker")) return false;
     memset(&ap, 0, sizeof ap);
     return true;

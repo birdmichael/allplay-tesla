@@ -66,12 +66,13 @@ void verify_settings(DBusMessage *m, bool profile) {
     CHECK(expected.empty());
 }
 
-enum Case { Normal, Registered, Race, Busy, Denied, SelectFailure, OtherNetwork, OtherDevice, OtherOwner };
+enum Case { Normal, Registered, Race, Busy, Denied, SelectFailure, OtherNetwork, OtherDevice, OtherOwner,
+            RetryRemoval };
 
 struct Mock {
     DBusConnection *bus = connect();
     const Case scenario;
-    bool exists, added = false, selected = false;
+    bool exists, added = false, selected = false, removalFailed = false;
     int creations = 0, adds = 0, removals = 0, deletes = 0;
     std::atomic<bool> done{false}, complete{false};
     std::thread worker;
@@ -173,8 +174,13 @@ struct Mock {
                 else selected = true;
             } else if (method == "RemoveNetwork") {
                 CHECK(added);
-                added = false;
-                ++removals;
+                if (scenario == RetryRemoval && !removalFailed) {
+                    removalFailed = true;
+                    error(DBUS_ERROR_FAILED);
+                } else {
+                    added = false;
+                    ++removals;
+                }
             } else {
                 CHECK(method == "RemoveInterface" && exists && !added);
                 exists = false;
@@ -201,7 +207,9 @@ int main(int argc, char **argv) {
     auto *client = connect();
     CHECK(!rootd_ap_supplicant_start(client, ssid, "short", 5745));
     CHECK(!rootd_ap_supplicant_start(client, ssid, secret, 0));
-    for (auto c : {Normal, Registered, Race, Busy, Denied, SelectFailure, OtherNetwork, OtherDevice, OtherOwner}) {
+    // OtherOwner transfers the well-known name to the client until it closes.
+    for (auto c : {Normal, Registered, Race, Busy, Denied, SelectFailure, OtherNetwork, OtherDevice,
+                   RetryRemoval, OtherOwner}) {
         Mock mock(c);
         bool ok = c != Busy && c != Denied && c != SelectFailure && c != OtherDevice;
         CHECK(rootd_ap_supplicant_start(client, ssid, secret, 5745) == ok);
@@ -214,6 +222,10 @@ int main(int argc, char **argv) {
                       DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
             }
             CHECK(rootd_ap_supplicant_ready(client) == (c == OtherOwner ? 0 : c == OtherNetwork ? -1 : 1));
+        }
+        if (c == RetryRemoval) {
+            CHECK(!rootd_ap_supplicant_stop(client));
+            CHECK(!rootd_ap_supplicant_start(client, ssid, secret, 5745));
         }
         CHECK(rootd_ap_supplicant_stop(client));
         CHECK(rootd_ap_supplicant_stop(client));

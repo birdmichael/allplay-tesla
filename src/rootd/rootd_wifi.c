@@ -198,6 +198,18 @@ int rootd_wifi_tcu(void) {
     return tcu;
 }
 
+unsigned rootd_wifi_retry_ms(bool accepted, unsigned *attempts) {
+    // ConnMan may not be available yet when the onboard radio wakes.
+    // Give an accepted request or a slow TCU its full SapEnabled grace.
+    static const unsigned waits[] = {3000, 6000, 16000, 32000, 64000};
+    const unsigned last = sizeof waits / sizeof waits[0] - 1;
+    unsigned i = *attempts;
+    if (i >= last) return waits[last];
+    ++*attempts;
+    if (accepted || rootd_wifi_tcu() != 0) i += 2;
+    return waits[i < last ? i : last];
+}
+
 WifiDevice rootd_wifi_probe(int enabled, long long now_ms, Hotspot *out) {
     static long long deadline;
     *out = (Hotspot){0};

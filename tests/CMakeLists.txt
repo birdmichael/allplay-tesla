@@ -18,6 +18,10 @@ function(allplay_test name)
 endfunction()
 
 allplay_test(allplay-layout test_layout.cpp)
+allplay_test(bsa-wake test_bsa_wake.cpp "${src}/btbridge/bsa_client.cpp" "${src}/btbridge/log.cpp")
+target_include_directories(test-bsa-wake PRIVATE "${src}/btbridge")
+target_link_options(test-bsa-wake PRIVATE -Wl,--wrap=dlopen -Wl,--wrap=dlsym)
+target_link_libraries(test-bsa-wake PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 if(ALLPLAY_BUILD_PLUGIN)
     add_test(NAME registered-app-update COMMAND python3 -B
         "${CMAKE_CURRENT_SOURCE_DIR}/test_registered_app_update.py"

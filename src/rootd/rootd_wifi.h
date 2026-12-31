@@ -6,6 +6,9 @@
 // 1 = TCU (takes precedence), 0 = onboard path, -1 = platform unavailable.
 int rootd_wifi_tcu(void);
 
+// Advance the bounded wake retry schedule. Reset attempts on success or new intent.
+unsigned rootd_wifi_retry_ms(bool accepted, unsigned *attempts);
+
 // Passive checks only. The output is empty unless the live AP is unambiguous.
 WifiDevice rootd_wifi_probe(int enabled, long long now_ms, Hotspot *out);
 
