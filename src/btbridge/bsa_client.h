@@ -393,6 +393,7 @@ private:
     // DG / UIPC RFCOMM state
     std::mutex dg_mu_;
     std::condition_variable dg_cv_;
+    bool dg_close_pending_ = false;
     bool dg_open_done_ = false;
     bool dg_abandoned_ = false; // we stopped waiting; the phone may still answer
     uint16_t dg_open_status_ = 0xffff;

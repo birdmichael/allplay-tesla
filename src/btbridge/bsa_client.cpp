@@ -366,6 +366,8 @@ bool BsaClient::connect(const std::string& uipc_path) {
         std::lock_guard<std::mutex> lk(g_active_mu);
         // A disconnect can be delivered inside MgtOpen itself.
         if (g_active_client != this) return false;
+        std::lock_guard<std::mutex> dg(dg_mu_);
+        dg_close_pending_ = false;
         connected_.store(true);
     }
     LOGI(kTag, "Connected to bsa_server at %s", uipc_path.c_str());
@@ -633,7 +635,18 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
     drop_late_open();
 
     {
-        std::lock_guard<std::mutex> lk(dg_mu_);
+        std::unique_lock<std::mutex> lk(dg_mu_);
+        // DgClose returns before the asynchronous close event. Do not
+        // overlap it with a new open on the same gateway.
+        if (dg_close_pending_ && !wait_or_cancel(dg_cv_, lk, 1200, cancelled,
+                [this] { return !dg_close_pending_ || !connected_.load(); })) {
+            if (cancelled && cancelled()) return false;
+            lk.unlock();
+            LOGW(kTag, "Gateway close not acknowledged, retiring stale session");
+            disconnect();
+            return false;
+        }
+        if (!connected_.load()) return false;
         dg_open_done_ = false;
         dg_open_status_ = 0xffff;
         dg_handle_ = 0;
@@ -644,8 +657,6 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
         rx_queue_.clear();
         uipc_tx_blocked_ = false;
     }
-    rfcomm_eof_.store(false);
-
     bsa_abi::DgOpen p{};
     sym_->BSA_DgOpenInit(&p);
     std::memcpy(p.bd_addr, target.data(), 6);
@@ -676,7 +687,7 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
             LOGI(kTag, "BSA_DgOpen given up (%s)", cancelled && cancelled() ? "cancelled" : "no answer");
             return false;
         }
-        if (!connected_.load()) return false;
+        if (!connected_.load() || (dg_open_status_ == 0 && rfcomm_eof_.load())) return false;
         open_status = dg_open_status_;
         handle = dg_handle_;
         ch = uipc_channel_;
@@ -699,6 +710,7 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
 
     {
         std::lock_guard<std::mutex> lk(g_active_mu);
+        std::lock_guard<std::mutex> dg(dg_mu_);
         if (!connected_.load() || rfcomm_eof_.load()) return false;
         rfcomm_open_.store(true);
     }
@@ -731,6 +743,11 @@ void BsaClient::close_dg(uint16_t handle) {
     bsa_abi::DgClose cp{};
     sym_->BSA_DgCloseInit(&cp);
     cp.handle = handle;
+    {
+        std::lock_guard<std::mutex> lk(dg_mu_);
+        if (!connected_.load()) return;
+        dg_close_pending_ = true;
+    }
     int st = sym_->BSA_DgClose(&cp);
     LOGI(kTag, "BSA_DgClose(handle=%u) status=%d", handle, st);
 }
@@ -992,6 +1009,10 @@ void BsaClient::on_dg_evt(int evt, void* data) {
         LOGI(kTag, "BSA_DG_OPEN_EVT: status=%u handle=%u uipc_ch=%u",
              msg->status, msg->handle, msg->uipc_channel);
         std::lock_guard<std::mutex> lk(dg_mu_);
+        if (!connected_.load()) return;
+        // A successful OPEN starts a new channel lifetime. Any CLOSE
+        // received before this point belonged to the preceding connection.
+        if (msg->status == 0) rfcomm_eof_.store(false);
         dg_open_status_ = msg->status;
         dg_handle_ = msg->handle;
         uipc_channel_ = msg->uipc_channel;
@@ -999,6 +1020,9 @@ void BsaClient::on_dg_evt(int evt, void* data) {
         dg_cv_.notify_all();
     } else if (evt == bsa_abi::kDgCloseEvt) {
         LOGI(kTag, "BSA_DG_CLOSE_EVT");
+        std::lock_guard<std::mutex> lk(dg_mu_);
+        dg_close_pending_ = false;
+        dg_cv_.notify_all();
         rfcomm_open_.store(false);
         rfcomm_eof_.store(true);
         rx_cv_.notify_all();
@@ -1029,9 +1053,12 @@ void BsaClient::on_uipc_evt(bsa_abi::BtHdr* p_msg) {
         rx_cv_.notify_all();
     } else if (evt == bsa_abi::kUipcCloseEvt) {
         LOGI(kTag, "UIPC_CLOSE_EVT on ch=%u", ch);
-        rfcomm_open_.store(false);
-        rfcomm_eof_.store(true);
-        rx_cv_.notify_all();
+        std::lock_guard<std::mutex> lk(dg_mu_);
+        if (ch == uipc_channel_) {
+            rfcomm_open_.store(false);
+            rfcomm_eof_.store(true);
+            rx_cv_.notify_all();
+        }
     }
 
     // Verified in app_dg_uipc_cback (0xc4068): callback MUST free p_msg.
