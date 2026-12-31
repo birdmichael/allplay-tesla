@@ -80,3 +80,54 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+  release:
+    name: Publish Atom release
+    needs: build
+    if: github.repository == 'birdmichael/allplay-tesla' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: publish-atom
+      cancel-in-progress: false
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download and verify both packages from this run
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cd dist
+          for variant in full hosted; do
+            name="bm-carplay-atom-2026.2.11-$variant-$GITHUB_SHA"
+            gh run download "$GITHUB_RUN_ID" --name "$name" --dir .
+            test -s "$name.tar.gz"
+            sha256sum "$name.tar.gz" | cmp - "$name.tar.gz.sha256"
+          done
+
+      - name: Publish only the current main commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "main has advanced, skipping outdated build"
+            exit 0
+          fi
+          tag="atom-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:10}"
+          if gh release view "$tag" --json isDraft --jq '.isDraft' | grep -qx false; then
+            echo "$tag is already published"
+            exit 0
+          fi
+          files=()
+          for variant in full hosted; do
+            archive="dist/bm-carplay-atom-2026.2.11-$variant-$GITHUB_SHA.tar.gz"
+            files+=("$archive" "$archive.sha256")
+          done
+          gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" --latest \
+            --title "Bm Carplay · Atom 2026.2.11 · ${GITHUB_SHA:0:10}" \
+            --notes "Intel Atom MCU2 · 2026.2.11。full 为完整包，hosted 仅供已注册界面的宿主使用。两个包均不含 MFi 身份文件。请核对固件和 SHA-256，安全驻车后按 [安装说明](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md#安装) 操作。"

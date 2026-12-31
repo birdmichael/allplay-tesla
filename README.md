@@ -73,7 +73,9 @@ Bm Carplay 直接运行在车机上，无需额外的 CarPlay 盒子。首次配
 
 **两种自动构建的包均不含 MFi 身份文件**。工作流在安装时设置 `ALLPLAY_SKIP_IDENTITY=1`，并在上传前按各自的文件清单检查压缩包。请在本地保留合法授权的身份文件，无需上传至 GitHub。工作流不会部署到车机。
 
-推送或手动运行成功后，在该次运行的 **Artifacts** 中按标记和提交号下载所需的包，保留 14 天。PR 只验证构建和打包，不上传产物。解压外层 ZIP 后，在 Linux 中运行 `sha256sum -c *.tar.gz.sha256` 校验，再解压 `.tar.gz` 以保留执行权限。
+在 `main` 推送或手动构建后，两个变体全部通过测试和校验才会自动发布到 [最新 Release](https://github.com/birdmichael/allplay-tesla/releases/latest)。下载对应的 `.tar.gz` 和同名 `.tar.gz.sha256` 即可，无需登录 GitHub。在 Linux 中运行 `sha256sum -c *.tar.gz.sha256` 校验，再解压 `.tar.gz` 以保留执行权限。
+
+Actions 中的原始 ZIP 保留 14 天。PR 只验证构建和打包，不上传产物或发布 Release。已过时的提交不会替换新版本。
 
 以下步骤适用于 **`2026.2.11-full` 完整包**。已由宿主管理应用注册和启动的环境，请按[已注册界面的构建说明](DEVELOPMENT.md#2026211-已注册界面)操作。仓库里的 Shell 脚本可用 `bash` 调用。
 
