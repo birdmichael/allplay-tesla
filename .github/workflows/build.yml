@@ -16,12 +16,21 @@ concurrency:
 
 jobs:
   build:
-    name: Atom 2026.2.11 (hosted)
+    name: Atom 2026.2.11 (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: hosted
+            profile: '2026.2.11'
+          - variant: full
+            profile: '2026.2.11-full'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       ALLPLAY_BUILD_IMAGE: local/allplay-tesla:ci
-      PACKAGE: bm-carplay-atom-2026.2.11-hosted-${{ github.sha }}
+      PROFILE: ${{ matrix.profile }}
+      PACKAGE: bm-carplay-atom-2026.2.11-${{ matrix.variant }}-${{ github.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -44,25 +53,20 @@ jobs:
       - name: Build FFmpeg and run the release build with tests
         run: |
           bash scripts/build-ffmpeg.sh --docker
-          bash scripts/build.sh --docker --test --build-dir ci-atom \
-            -DALLPLAY_QTCAR_PROFILE=2026.2.11
+          bash scripts/build.sh --docker --test --build-dir "ci-$PROFILE" \
+            -DALLPLAY_QTCAR_PROFILE="$PROFILE"
 
-      - name: Package the registered app without vehicle identity
+      - name: Package and verify the archive without MFi identity
         run: |
           mkdir dist
           docker run --rm --platform linux/amd64 --network none \
             --user "$(id -u):$(id -g)" -e ALLPLAY_SKIP_IDENTITY=1 \
-            -v "$PWD:/src:ro" -v "$PWD/build/ci-atom:/build" -v "$PWD/dist:/dist" \
+            -v "$PWD:/src:ro" -v "$PWD/build/ci-$PROFILE:/build" -v "$PWD/dist:/dist" \
             "$ALLPLAY_BUILD_IMAGE" cmake --install /build --prefix /dist/allplay-tesla
           cd dist
-          for program in allplay-rootd allplay-usb allplay-btbridge carplay-allplay carplay-supervisor carplay-view; do
-            test -x "allplay-tesla/bin/$program"
-          done
-          test -x allplay-tesla/apps/AllPlayView/libAllPlayView.so
-          test -f allplay-tesla/compatibility/2026.2.11/qtcar.buildids
           test ! -e allplay-tesla/identity
-          test ! -e allplay-tesla/inject
           tar -czf "$PACKAGE.tar.gz" allplay-tesla
+          python3 ../tests/test_ci_package.py "${{ matrix.variant }}" "$PACKAGE.tar.gz"
           sha256sum "$PACKAGE.tar.gz" > "$PACKAGE.tar.gz.sha256"
 
       - name: Upload build and checksum

@@ -64,11 +64,16 @@ Bm Carplay 直接运行在车机上，无需额外的 CarPlay 盒子。首次配
 
 ### GitHub Actions 自动编译
 
-推送到 `main` 或向 `main` 提交 PR 时，[Build Atom](https://github.com/birdmichael/allplay-tesla/actions/workflows/build.yml) 会自动编译、运行测试并检查打包结果。也可以在该页面选择 **Run workflow** 手动构建。
+推送到 `main` 或向 `main` 提交 PR 时，[Build Atom](https://github.com/birdmichael/allplay-tesla/actions/workflows/build.yml) 会并行编译、测试和校验两个 Atom 2026.2.11 安装包。也可以选择 **Run workflow** 手动构建。
 
-推送和手动运行成功后，在该次运行的 **Artifacts** 下载带提交号的压缩包，保留 14 天。解压外层 ZIP 后，在 Linux 中运行 `sha256sum -c *.tar.gz.sha256` 校验，再解压 `.tar.gz` 以保留执行权限。
+| 产物名称中的标记 | 适用环境 |
+| --- | --- |
+| `-full-` | 完整安装包，含 AppBox 启动器、启动脚本及配套兼容性文件 |
+| `-hosted-` | [已注册界面包](DEVELOPMENT.md#2026211-已注册界面)，由宿主管理 AllPlayView 的注册和启动 |
 
-自动构建采用 [Atom 2026.2.11 已注册界面配置](DEVELOPMENT.md#2026211-已注册界面)，包含六个程序、Qt 界面插件及配套资源。仅适用于宿主已注册 AllPlayView 的环境，未包含启动器和 MFi 身份文件。工作流不会部署到车机。首次安装完整包请按下文操作。
+**两种自动构建的包均不含 MFi 身份文件**。工作流在安装时设置 `ALLPLAY_SKIP_IDENTITY=1`，并在上传前按各自的文件清单检查压缩包。请在本地保留合法授权的身份文件，无需上传至 GitHub。工作流不会部署到车机。
+
+推送或手动运行成功后，在该次运行的 **Artifacts** 中按标记和提交号下载所需的包，保留 14 天。PR 只验证构建和打包，不上传产物。解压外层 ZIP 后，在 Linux 中运行 `sha256sum -c *.tar.gz.sha256` 校验，再解压 `.tar.gz` 以保留执行权限。
 
 以下步骤适用于 **`2026.2.11-full` 完整包**。已由宿主管理应用注册和启动的环境，请按[已注册界面的构建说明](DEVELOPMENT.md#2026211-已注册界面)操作。仓库里的 Shell 脚本可用 `bash` 调用。
 
