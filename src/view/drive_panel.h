@@ -243,6 +243,11 @@ static void playback(Panel *p,int y) {
     cairo_t *c=p->c;
     bool playing=s->live.stage==2 && !s->live.paused;
     const DriveCards *d=&s->live.cards;
+    const char *status = !playing ? "未连接" :
+        s->live.music==DRIVE_MUSIC_PLAYING ? "CarPlay 正在播放" :
+        s->live.music==DRIVE_MUSIC_HELD ? "原车音源优先" :
+        s->live.music==DRIVE_MUSIC_MUTED ? "投屏已静音" :
+        s->live.music==DRIVE_MUSIC_ERROR ? "音频输出已暂停" : "暂无音乐输出";
     if (c) {
         panel_group(p,y-53,y+53);
         int x=p->left+9;
@@ -259,10 +264,13 @@ static void playback(Panel *p,int y) {
                 x+=88;
             }
             panel_text(c,d->title,x,y-15,p->right-x-327,24,INK);
-            panel_text(c,d->artist,x,y+18,p->right-x-327,19,SECONDARY);
+            char caption[180];
+            snprintf(caption,sizeof caption,"%s%s%s",status,d->artist[0]?" · ":"",d->artist);
+            panel_text(c,caption,x,y+18,p->right-x-327,19,SECONDARY);
         } else {
             panel_icon(c,x+25,y,PANEL_SOUND,playing?INK:MUTED);
-            label(c,"媒体控制",x+75,y,27,false,playing?INK:MUTED);
+            label(c,"媒体控制",x+75,y-15,25,false,playing?INK:MUTED);
+            label(c,status,x+75,y+18,19,false,SECONDARY);
         }
     }
     for (int i=0;i<3;i++) {

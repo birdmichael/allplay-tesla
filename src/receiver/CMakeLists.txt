@@ -5,9 +5,9 @@ add_library(vehicle_inputs STATIC vehicle_inputs.cpp ../common/vehicle_link.cpp 
 target_link_libraries(vehicle_inputs PUBLIC allplay_core PkgConfig::DBUS Threads::Threads OpenSSL::Crypto)
 target_compile_options(vehicle_inputs PRIVATE -Wall -Wextra -Wpedantic)
 
-add_library(allplay_audio STATIC audio_output.cpp media_route.cpp)
+add_library(allplay_audio STATIC audio_output.cpp media_route.cpp native_playback.cpp)
 target_compile_options(allplay_audio PRIVATE -Wall -Wextra)
-target_link_libraries(allplay_audio PUBLIC allplay_core PRIVATE adapter_address PkgConfig::MEDIA PkgConfig::PLAYBACK)
+target_link_libraries(allplay_audio PUBLIC allplay_core PRIVATE adapter_address PkgConfig::MEDIA PkgConfig::PLAYBACK PkgConfig::DBUS)
 
 pkg_check_modules(VIDEO_X11 REQUIRED IMPORTED_TARGET libva libva-x11 x11 xcb)
 # Only the build needs these headers. Load the optional drivers on demand.

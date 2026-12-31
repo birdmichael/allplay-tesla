@@ -43,6 +43,9 @@ class VehicleInputs {
 
     void clear();
 public:
+    bool canPauseMusic() const {
+        return phone.load() == PhoneState::None && !mediaDown && !voiceDown && !phoneDown && !parkKeyDown;
+    }
     int nightMode() const { return observedNight; }
     PromptActivity prompt;
     void configure(core::airplay::ReceiverConfig &config);

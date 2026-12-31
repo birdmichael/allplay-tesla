@@ -204,6 +204,7 @@ bool drive_tick(AllPlaySettings *s, bool hidden) {
             s->fps_known=true;
         }
         changed = s->quick && (next.stage!=s->live.stage || next.paused!=s->live.paused ||
+            next.music!=s->live.music ||
             !!next.stamp!=!!s->live.stamp ||
             (s->tab==PANEL_DIAGNOSTICS && (next.cpu!=s->live.cpu || next.path!=s->live.path ||
              next.rss!=s->live.rss || next.slow!=s->live.slow)) ||

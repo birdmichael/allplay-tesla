@@ -17,6 +17,9 @@
 #include <alsa/asoundlib.h>
 
 // Run the real PCM workers against a private daemon and null output only.
+// Never connect to a factory bus, even when this test is run on Atom.
+bool nativeMixerAvailable() { return false; }
+MediaRoute::Playback nativePlayback() { std::abort(); }
 static sockaddr_un endpoint{};
 static std::atomic<int> writes{0}, writeError{0};
 extern "C" int __real_connect(int, const sockaddr*, socklen_t);
@@ -194,6 +197,61 @@ void routeChanges(Daemon& daemon) {
     daemon.owner = nullptr;
 }
 
+void webPlayback(Daemon& daemon) {
+    using namespace std::chrono_literals;
+    using Playback = MediaRoute::Playback;
+    static std::atomic<Playback> player{Playback::paused};
+    auto sample = [] { return player.load(); };
+    const int starts = daemon.enables, stops = daemon.disables;
+    const char *missing = "mediaserver";
+    CHECK(!MediaRoute(endpoint.sun_path, sample, true).acquire(&missing));
+    daemon.flags = "a2dp_active: 0\nmusic_active: 1\nbt_headset_active:0\n";
+    daemon.extra = "stream: chromium-app\nowner: master-source-controller\n"
+                   "role: ROLE_MUSIC\nenabled: 1\npcm: chromium-app\nsink: SINK_CABIN\n"
+                   "sink_dev: SINK_DEV_MEDIA0\n";
+    for (auto state : {Playback::unknown, Playback::playing, Playback::otherSource}) {
+        player = state;
+        MediaRoute route(endpoint.sun_path, sample, true);
+        const char *pcm = "mediaserver";
+        CHECK(!route.acquire(&pcm) && route.blocked() && !route.takePause(7));
+    }
+    for (auto state : {Playback::playing, Playback::otherSource, Playback::unknown}) {
+        player = Playback::paused;
+        MediaRoute route(endpoint.sun_path, sample, true);
+        const char *pcm = "mediaserver";
+        CHECK(route.acquire(&pcm) && !std::strcmp(pcm,"chromium_app"));
+        CHECK(!route.acquire()); // caller must support the borrowed PCM
+        route.musicWritten(7);
+        player = state;
+        for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
+        CHECK(!route.valid() && route.blocked());
+        CHECK(route.takePause(7) == (state != Playback::unknown));
+        CHECK(!route.takePause(7));
+        route.release();
+    }
+    for (bool stale : {false,true}) {
+        player = Playback::paused;
+        MediaRoute route(endpoint.sun_path, sample, true);
+        const char *pcm = "mediaserver";
+        CHECK(route.acquire(&pcm));
+        if (stale) route.musicWritten(7);
+        player = Playback::otherSource;
+        for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
+        CHECK(!route.valid() && !route.takePause(8) && !route.takePause(7));
+        route.release();
+    }
+    player = Playback::paused;
+    for (auto flag : {"a2dp_active: 1\n", "a2dp_active: 0\ncall_active: 1\n",
+                      "a2dp_active: 0\necall_active: 1\n", "music_active: 1\n"}) {
+        daemon.flags = flag;
+        const char *pcm = "mediaserver";
+        CHECK(!MediaRoute(endpoint.sun_path,sample).acquire(&pcm));
+    }
+    CHECK(daemon.enables == starts && daemon.disables == stops);
+    daemon.extra = "";
+    daemon.flags = "a2dp_active: 0\n";
+}
+
 void playbackChanges(Daemon& daemon, const char* dir) {
     using namespace std::chrono_literals;
     auto audio = makeAudioOutput("mediaserver", "guidance", true);
@@ -301,6 +359,7 @@ int main() {
         CHECK(daemon.disables == 2 && !daemon.owner.load());
     }
     routeChanges(daemon);
+    webPlayback(daemon);
     playbackChanges(daemon, dir);
     shutdown(listener, SHUT_RDWR);
     server.join();

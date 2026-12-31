@@ -76,9 +76,10 @@ MediaRoute::Snapshot MediaRoute::status() const {
     if (!request("stream-dump\n", reply)) return {};
     std::istringstream lines(reply);
     Snapshot result{State::absent, {}, false};
-    std::string line, name, owner, sink, pcm, role;
+    std::string line, name, owner, sink, pcm, role, sinkDevice;
     int enabled = -1;
     bool list = false, state = false, nativeMusic = false, bluetooth = false;
+    bool web = false, otherMusic = false, priority = false;
     int musicActive = -1, bluetoothActive = -1;
     // The state block follows the stream list. Never return early on seeing
     // our name: a native call or Bluetooth source may now own cabin playback.
@@ -97,13 +98,19 @@ MediaRoute::Snapshot MediaRoute::status() const {
         } else if (enabled == 1 && sink == "SINK_CABIN") {
             if (name == "a2dp" || pcm == "a2dp") bluetooth = true;
             else if (owner == "master-source-controller" &&
-                     (role == "ROLE_MUSIC" || name == "chromium-app")) nativeMusic = true;
+                     (role == "ROLE_MUSIC" || name == "chromium-app")) {
+                nativeMusic = true;
+                if (name == "chromium-app" && pcm == name && role == "ROLE_MUSIC" &&
+                    sinkDevice == "SINK_DEV_MEDIA0" && !web) web = true;
+                else otherMusic = true;
+            }
         }
         name.clear();
         owner.clear();
         sink.clear();
         pcm.clear();
         role.clear();
+        sinkDevice.clear();
         enabled = -1;
     };
     while (std::getline(lines, line)) {
@@ -128,8 +135,22 @@ MediaRoute::Snapshot MediaRoute::status() const {
             finish();
             // A paired phone or an idle registered input alone is not an
             // active source. Older dumps may only have the stream list.
-            if ((nativeMusic && musicActive != 0) || (bluetooth && bluetoothActive != 0))
-                result.native = true;
+            result.takeover = !priority && (bluetoothActive == 1 ||
+                              (bluetooth && bluetoothActive != 0) || (otherMusic && musicActive == 1));
+            result.native = priority || result.takeover || (nativeMusic && musicActive != 0);
+            if (web && readPlayback) {
+                // Only borrow an existing named mixer. Never create a second
+                // mediaserver route alongside it or claim the native stream.
+                if (priority || bluetooth || otherMusic || result.state != State::absent ||
+                    bluetoothActive != 0) {
+                    result.native = true;
+                } else {
+                    const auto playback = readPlayback();
+                    result.native = playback != Playback::paused;
+                    result.takeover = playback == Playback::playing || playback == Playback::otherSource;
+                    if (!result.native) result.state = State::web;
+                }
+            }
             return result;
         } else if (key == "state:") {
             if (state) return {};
@@ -144,16 +165,15 @@ MediaRoute::Snapshot MediaRoute::status() const {
                 key == "soc_call_active:" || key == "bt_headset_active:") {
                 if (value != "0" && value != "1") return {};
                 if (key == "music_active:") musicActive = value == "1";
-                else {
-                    if (key == "a2dp_active:") bluetoothActive = value == "1";
-                    if (value == "1") result.native = true;
-                }
+                else if (key == "a2dp_active:") bluetoothActive = value == "1";
+                else if (value == "1") priority = true;
             }
         } else if (!name.empty()) {
             if (key == "owner:") owner = value;
             else if (key == "pcm:") pcm = value;
             else if (key == "sink:") sink = value;
             else if (key == "role:") role = value;
+            else if (key == "sink_dev:") sinkDevice = value;
             else if (key == "enabled:") {
                 if (value != "0" && value != "1") return {};
                 enabled = value == "1";
@@ -163,17 +183,26 @@ MediaRoute::Snapshot MediaRoute::status() const {
     return {};
 }
 
-bool MediaRoute::acquire() {
+bool MediaRoute::acquire(const char** device) {
     std::lock_guard<std::mutex> lock(mutex);
     if (fault.load()) return false;
     if (users) {
         if (!valid()) return false;
+        if (active.state == State::web) {
+            if (!device) return false;
+            *device = "chromium_app";
+        }
         ++users;
         return true;
     }
     if (Clock::now() < retryAfter) return false;
     auto route = status();
-    if (route.native || route.state == State::busy || route.state == State::error) {
+    // A disappearing factory stream is normal during a source transition.
+    // On the Atom mixer never treat that gap as permission to enable media.
+    if ((nativeMixerOnly && route.state != State::web) ||
+        route.native || route.state == State::busy || route.state == State::error ||
+        (route.state == State::web && !device)) {
+        held = true;
         retryAfter = Clock::now() + std::chrono::seconds(1);
         return false;
     }
@@ -202,29 +231,67 @@ bool MediaRoute::acquire() {
         }
     }
     active = route;
+    if (route.state == State::web) *device = "chromium_app";
+    held = false;
+    musicGeneration = 0;
     revoked = false;
     ++users;
     changed.notify_one();
-    std::fprintf(stderr, "audiod mediaserver cabin %s\n",
+    std::fprintf(stderr, "audiod %s cabin %s\n", active.state == State::web ? "chromium_app" : "mediaserver",
                  active.state == State::owned ? "acquired" : "shared");
     return true;
 }
 
-// A stream-dump can take longer than the entire audio buffer. Never run
-// periodic I/O on the PCM, RTP or display thread. One monitor per route
-// sleeps while idle, and publishes revocation to all current writers.
+static int64_t elapsedMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void MediaRoute::musicWritten(uint64_t generation) {
+    if (!generation || !valid()) return;
+    lastMusic = elapsedMs();
+    musicGeneration = generation;
+}
+
+bool MediaRoute::takePause(uint64_t generation) {
+    const auto pending = pauseGeneration.exchange(0);
+    return pending && pending == generation && elapsedMs() <= pauseDeadline.load();
+}
+
+void MediaRoute::revoke(bool takeover) {
+    revoked = true;
+    held = true;
+    const auto generation = musicGeneration.exchange(0);
+    const auto now = elapsedMs();
+    if (takeover && generation && now - lastMusic.load() < 1250) {
+        pauseDeadline = now + 1000;
+        pauseGeneration = generation;
+    }
+    retryAfter = Clock::now() + std::chrono::seconds(2);
+    std::fputs("audiod cabin route changed or unavailable, yielding PCM\n", stderr);
+}
+
+// One monitor checks the factory player while borrowing its mixer. Keep
+// full stream dumps to once a second and all polling off the PCM thread.
 void MediaRoute::watch() {
     std::unique_lock<std::mutex> lock(mutex);
+    Clock::time_point nextDump{};
     while (!stopping) {
         changed.wait(lock, [&] { return stopping || (users && valid()); });
         if (stopping) break;
-        if (changed.wait_for(lock, std::chrono::seconds(1)) != std::cv_status::timeout ||
+        const bool sharedWeb = active.state == State::web;
+        if (changed.wait_for(lock, std::chrono::milliseconds(sharedWeb ? 250 : 1000)) != std::cv_status::timeout ||
             !users || !valid()) continue;
+        if (sharedWeb && Clock::now() < nextDump) {
+            const auto playback = readPlayback();
+            if (playback != Playback::paused)
+                revoke(playback == Playback::playing || playback == Playback::otherSource);
+            continue;
+        }
         auto live = status();
+        nextDump = Clock::now() + std::chrono::seconds(1);
         if (!live.native && live.state == active.state && live.owner == active.owner) continue;
-        revoked = true;
-        retryAfter = Clock::now() + std::chrono::seconds(2);
-        std::fputs("audiod cabin route changed or unavailable, yielding PCM\n", stderr);
+        revoke(live.takeover);
     }
 }
 
@@ -263,5 +330,5 @@ void MediaRoute::release() {
 
 void MediaRoute::recover() {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!users) disableIfOwned();
+    if (!nativeMixerOnly && !users) disableIfOwned();
 }

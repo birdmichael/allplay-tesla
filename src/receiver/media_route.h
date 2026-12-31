@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -11,9 +12,16 @@
 // route until the last PCM closes. A route provided by another app is borrowed.
 class MediaRoute {
 public:
-    explicit MediaRoute(const char* socketPath) : path(socketPath) {}
+    enum class Playback { unknown, paused, playing, otherSource };
+    using ReadPlayback = Playback (*)();
+    explicit MediaRoute(const char* socketPath, ReadPlayback read = nullptr, bool mixerOnly = false)
+        : path(socketPath), readPlayback(read), nativeMixerOnly(mixerOnly) {}
     ~MediaRoute();
-    bool acquire();
+    bool acquire(const char** device = nullptr);
+    void musicWritten(uint64_t generation);
+    bool takePause(uint64_t generation);
+    bool blocked() const { return held.load(); }
+    bool failed() const { return fault.load(); }
     bool valid() const { return !revoked.load() && !fault.load(); }
     // A hard PCM failure affects all users of the cabin route. Only a
     // deliberate repair can rearm it, never a new audio packet or SETUP.
@@ -22,25 +30,35 @@ public:
     void release();
     void recover();
 private:
-    enum class State { error, absent, owned, shared, busy };
+    enum class State { error, absent, owned, shared, web, busy };
     struct Snapshot {
         State state = State::error;
         std::string owner;
         bool native = false;
+        bool takeover = false;
     };
     using Clock = std::chrono::steady_clock;
     const std::string path;
+    const ReadPlayback readPlayback;
+    const bool nativeMixerOnly;
     std::mutex mutex;
     unsigned users = 0;
     Snapshot active;
     Clock::time_point retryAfter{};
     std::atomic<bool> fault{false}, revoked{true};
+    std::atomic<bool> held{false};
+    std::atomic<uint64_t> musicGeneration{0}, pauseGeneration{0};
+    std::atomic<int64_t> lastMusic{0}, pauseDeadline{0};
     std::thread monitor;
     std::condition_variable changed;
     bool stopping = false;
 
     bool request(const char* command, std::string& reply) const;
     Snapshot status() const;
+    void revoke(bool takeover);
     void watch();
     void disableIfOwned();
 };
+
+bool nativeMixerAvailable();
+MediaRoute::Playback nativePlayback();

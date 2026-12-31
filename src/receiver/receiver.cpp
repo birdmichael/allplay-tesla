@@ -597,6 +597,7 @@ struct Pump {
             if (fscanf(f, "%*d %ld", &pages) == 1) info.rss = pages * sysconf(_SC_PAGESIZE)/1048576;
             fclose(f);
         }
+        info.music = stage == 2 ? musicOutputState() : DRIVE_MUSIC_IDLE;
         info.cards = stage == 2 ? allplay::sessionCards.read() : DriveCards{};
         std::vector<uint8_t> cover;
         if (allplay::sessionCards.takeCover(artRevision,cover)) {
@@ -770,6 +771,12 @@ struct Pump {
                 reconnect = {};
             }
             inputs.poll(rx);
+            const auto controls = rx.controlsGeneration();
+            if (takeMusicPause(controls) && inputs.canPauseMusic() && rx.sessionActive() &&
+                !info.paused && rx.sendMediaKey(core::MediaKey::Pause, true, controls)) {
+                const bool released = rx.sendMediaKey(core::MediaKey::Pause, false, controls);
+                std::fprintf(stderr, "media source takeover: pause requested released=%d\n", int(released));
+            }
 #ifdef ALLPLAY_PARK_VIDEO
             const bool parkedVideo = park.update();
 #endif

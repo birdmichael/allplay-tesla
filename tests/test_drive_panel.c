@@ -148,7 +148,11 @@ int main(void) {
     s.live.cards.remaining_s=540;
     strcpy(s.live.cards.title,"音乐标题示例");
     strcpy(s.live.cards.artist,"演出者示例");
+    s.live.music=DRIVE_MUSIC_PLAYING;
     render(&s,"navigation");
+    s.live.music=DRIVE_MUSIC_HELD;
+    render(&s,"native-media");
+    s.live.music=DRIVE_MUSIC_IDLE;
     s.live.cards=(DriveCards){0};
     s.devices_available = true;
     s.bluetooth.on = s.hotspot.on = true;
@@ -167,6 +171,8 @@ int main(void) {
         preview.restore_seconds=5;
         preview.prefs.phones[0].media=80;
         preview.prefs.phones[0].prompt=60;
+        preview.car_audio.state=1;
+        preview.live.music=DRIVE_MUSIC_PLAYING;
         for (int i=0;i<2;i++) {
             preview.dark=i;
             for (int tab=0;tab<PANEL_COUNT;tab++) {

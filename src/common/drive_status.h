@@ -10,6 +10,7 @@
 #define DRIVE_BYTES 32768
 #define DRIVE_ART 80
 #define DRIVE_FD "ALLPLAY_DRIVE_FD"
+enum { DRIVE_MUSIC_IDLE, DRIVE_MUSIC_PLAYING, DRIVE_MUSIC_HELD, DRIVE_MUSIC_MUTED, DRIVE_MUSIC_ERROR };
 typedef struct {
     char instruction[160], lane[96], title[128], artist[96];
     int next_m, remaining_m, remaining_s;
@@ -19,6 +20,7 @@ typedef struct {
     int stage, night, path, fps, slow, cpu, rss, paused, buffered, failure;
     DriveCards cards;
     unsigned art;
+    int music;
 } DriveStatus;
 
 static inline int drive_fd(void) {

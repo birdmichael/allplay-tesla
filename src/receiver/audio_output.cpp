@@ -2,6 +2,7 @@
 #include "park_audio.h"
 #include "media_route.h"
 #include "car_audio.h"
+#include "drive_status.h"
 
 #include <alsa/asoundlib.h>
 #include <opus/opus.h>
@@ -23,7 +24,16 @@ extern "C" {
 #include <vector>
 
 namespace {
-MediaRoute cabinRoute("/var/run/audiod/audiod.sock");
+// The Atom configuration routes chromium_app through ALSA's shared mixer.
+// Do not request a second mediaserver route on this system.
+const bool atomMixer = nativeMixerAvailable();
+MediaRoute cabinRoute("/var/run/audiod/audiod.sock", atomMixer ? nativePlayback : nullptr, atomMixer);
+std::atomic<uint64_t> controlGeneration{0};
+std::atomic<int64_t> lastOutput{0}, lastInput{0};
+int64_t audioNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 std::atomic<int> mixBits{100 << 8 | 100 << 16};
 std::atomic<unsigned> audioRevision{0};
 allplay::AudioMix currentMix() {
@@ -106,8 +116,10 @@ public:
         // the media PCM while its stream is not enabled makes audiod report
         // "awe_in_media: Broken pipe" and repump the audio graph, which can
         // stop the A2B clock and hang the UI.
-        if (sink.route && (!carAudioEnabled() || !sink.route->acquire())) return false;
+        if (sink.route && (!carAudioEnabled() || !sink.route->acquire(&device))) return false;
         int rc = snd_pcm_open(&handle, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
+        if (rc >= 0 && !std::strcmp(device, "chromium_app") &&
+            snd_pcm_type(handle) != SND_PCM_TYPE_DMIX) rc = -ENODEV;
         if (rc >= 0)
             rc = snd_pcm_set_params(handle, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
                                     sink.channels, rate, 1, 120000);
@@ -294,8 +306,14 @@ class Player {
                                  Clock::now().time_since_epoch()).count(),
                              alternate ? "alternate" : (music ? "aac" : "voice/pcm"), pcm.underruns);
             }
+            int blockPeak = 0;
             for (int i = 0; i < n * sink->channels; ++i)
-                peak = std::max(peak, std::abs(int(block[i])));
+                blockPeak = std::max(blockPeak, std::abs(int(block[i])));
+            peak = std::max(peak, blockPeak);
+            if (music && !alternate && sink->route && blockPeak > 8) {
+                lastOutput = audioNowMs();
+                sink->route->musicWritten(controlGeneration.load());
+            }
             if (n && Clock::now() >= report) {
                 std::fprintf(stderr, "playback device=%s frames_written=%llu underruns=%u stream=%s peak=%d\n",
                              sink->name.c_str(), (unsigned long long)written, pcm.underruns,
@@ -318,7 +336,9 @@ public:
         worker = std::thread([this] { run(); });
     }
     void enqueue(Block block) {
-        if (block.empty() || !worker.joinable() || !enabled() || !currentMix().gain(alternate, music, false)) return;
+        if (block.empty() || !worker.joinable()) return;
+        if (music && !alternate && outputs.media.route) lastInput = audioNowMs();
+        if (!enabled() || !currentMix().gain(alternate, music, false)) return;
         // Two AAC bursts fit even if the playback thread is descheduled.
         const size_t limit = rate * queueChannels * (music ? 900 : 250) / 1000;
         std::lock_guard<std::mutex> lock(mutex);
@@ -491,6 +511,25 @@ public:
     }
 };
 } // namespace
+
+bool takeMusicPause(uint64_t generation) {
+    if (controlGeneration.load() != generation) {
+        controlGeneration = generation;
+        lastOutput = lastInput = 0;
+    }
+    return cabinRoute.takePause(generation) && carAudioEnabled() &&
+           currentMix().gain(false, true, false);
+}
+
+int musicOutputState() {
+    if (!carAudioEnabled() || !currentMix().gain(false, true, false)) return DRIVE_MUSIC_MUTED;
+    if (cabinRoute.failed()) return DRIVE_MUSIC_ERROR;
+    const auto now = audioNowMs();
+    const auto output = lastOutput.load(), input = lastInput.load();
+    if (cabinRoute.valid() && output && now - output < 1250) return DRIVE_MUSIC_PLAYING;
+    if (cabinRoute.blocked() && input && now - input < 1250) return DRIVE_MUSIC_HELD;
+    return DRIVE_MUSIC_IDLE;
+}
 
 // A separate writer uses the normal cabin PCM. Its deadline is independent
 // of network I/O, demuxing and presentation. Only this worker touches ALSA.
