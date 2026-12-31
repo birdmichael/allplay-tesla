@@ -51,6 +51,11 @@ with tempfile.TemporaryDirectory() as home, sp.Popen(
         ui.wait_for(lambda: ui.pixel(target,115,210)==0xfefefe)
         ui.root_click(win,1064,680,left)
         ui.wait_for(lambda: ui.pixel(target,115,210)==0x606c78)
+        ui.root_click(win,87,408,left)
+        ui.wait_for(lambda: ui.pixel(target,115,408)==0x606c78)
+        ui.root_click(win,840,517,left)
+        ui.root_click(win,1022,517,left)
+        ui.root_click(win,658,517,left)
         ui.root_click(win,87,507,left)
         ui.wait_for(lambda: ui.pixel(target,115,507)==0x606c78)
         ui.root_click(win,907,197,left)
@@ -63,6 +68,7 @@ with tempfile.TemporaryDirectory() as home, sp.Popen(
             lines.append(line)
             if line==b"display 0 1": break
         assert b"display 1 0" in lines and b"theme 1 0" in lines and b"display 0 1" in lines, lines
+        assert all(f"wheel {i} 0".encode() in lines for i in (1,2,0)), lines
         assert not any(z.startswith((b"down ",b"up ")) for z in lines)
         # The receiver's full HD placeholder must not appear inside the
         # narrower viewport, even on row zero or after closing settings.

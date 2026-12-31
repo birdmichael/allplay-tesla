@@ -36,6 +36,8 @@ public:
     bool key(WheelAction action, bool down);
     uint64_t session() const { return generation; }
     bool ownsMedia() const { return captured; }
+    bool nativeMediaKeys() const { return nativeKeys; }
+    bool wheelRoutingSupported() const { return canRouteKeys; }
     bool promptPlaying() const { return prompt; }
     bool wantsLocation() const { return generation && location; }
     uint32_t requestedStatus() const { return generation ? fields : 0; }
@@ -45,7 +47,8 @@ public:
     // A previously connected phone can briefly lose its event socket
     // without ending projection. Never replay gestures across that gap.
     void request(uint64_t current, bool gps, bool projecting = false, uint32_t status = 0,
-                 bool playing = false, bool speed = false, PhoneState call = PhoneState::None);
+                 bool playing = false, bool speed = false, PhoneState call = PhoneState::None,
+                 bool carKeys = false);
     bool receive(VehicleMessage &message);
     bool linked() const { return epoch && bus && bus->epoch() == epoch; }
     bool ready() const { return confirmed && linked(); }
@@ -56,7 +59,7 @@ private:
     bool attach(bool gui);
     uint64_t generation = 0;
     bool location = false, captured = false, confirmed = false, prompt = false;
-    bool motion = false;
+    bool motion = false, nativeKeys = false, canRouteKeys = false;
     PhoneState phone = PhoneState::None;
     uint32_t fields = 0;
     int64_t lastSeen = 0, nextAttempt = 0;

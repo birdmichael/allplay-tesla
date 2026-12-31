@@ -1,4 +1,5 @@
 #include "vehicle_inputs.h"
+#include "drive_status.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -120,7 +121,12 @@ void VehicleInputs::clear() {
     mediaDown = voiceDown = false;
 }
 
-void VehicleInputs::poll(core::airplay::Receiver &rx) {
+int VehicleInputs::wheelTarget() const {
+    if (!link.ready() || !link.session() || !link.wheelRoutingSupported()) return 0;
+    return link.nativeMediaKeys() ? DRIVE_WHEEL_CAR : DRIVE_WHEEL_CARPLAY;
+}
+
+void VehicleInputs::poll(core::airplay::Receiver &rx, bool nativeKeys) {
     const auto current = rx.controlsGeneration();
     if (generation != current) {
         clear();
@@ -148,8 +154,11 @@ void VehicleInputs::poll(core::airplay::Receiver &rx) {
     const bool parkRequested = player && viewVisible && current &&
                                rx.sessionActive() && phone.load() == PhoneState::None;
     if (!parkRequested || (permit && clockMs() >= permit)) revokePark();
+    // Parked video owns transport keys only while it is actually active.
+    if (nativeKeys && parkRequested && permit && player->allowed() && player->state().active)
+        nativeKeys = false;
     link.request(current, wantFix, rx.sessionActive(), requestedFields, prompt.active(),
-                 wantMotion || parkRequested, phone.load());
+                 wantMotion || parkRequested, phone.load(), nativeKeys);
     VehicleMessage message;
     for (int i = 0; i < 32 && link.receive(message); ++i) {
         if (message.kind == VehicleMessage::State) {

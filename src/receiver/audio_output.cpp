@@ -29,7 +29,7 @@ namespace {
 // Do not request a second mediaserver route on this system.
 const bool atomMixer = nativeMixerAvailable();
 MediaRoute cabinRoute("/var/run/audiod/audiod.sock", atomMixer ? nativePlayback : nullptr, atomMixer,
-                      atomMixer ? pauseNativePlayback : nullptr);
+                      atomMixer ? pauseNativePlayback : nullptr, atomMixer ? nativePlayerRunning : nullptr);
 std::atomic<uint64_t> controlGeneration{0};
 std::atomic<int64_t> musicControlsUntil{0};
 std::atomic<int64_t> lastOutput{0}, lastInput{0};
@@ -576,6 +576,13 @@ bool takeMusicPause(uint64_t generation, bool controlsReady) {
     const bool allowed = controlsReady && carAudioEnabled() && currentMix().gain(false, true, false);
     if (!allowed) std::fputs("media source takeover: controls busy or output disabled\n", stderr);
     return allowed;
+}
+
+bool nativeMusicKeys(uint64_t generation) {
+    const bool native = cabinRoute.nativeWheel(generation);
+    if (!generation) return false;
+    return native || cabinRoute.failed() || (atomMixer &&
+        (!carAudioEnabled() || !currentMix().gain(false, true, false)));
 }
 
 int musicOutputState() {

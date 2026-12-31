@@ -16,10 +16,12 @@ public:
     enum class Playback { unknown, paused, playing, transitioning, otherSource };
     using ReadPlayback = Playback (*)();
     using PauseNative = bool (*)();
+    using IdlePlaying = bool (*)();
     using MusicStart = std::function<bool()>;
     explicit MediaRoute(const char* socketPath, ReadPlayback read = nullptr, bool mixerOnly = false,
-                        PauseNative pause = nullptr)
-        : path(socketPath), readPlayback(read), nativeMixerOnly(mixerOnly), pauseNative(pause) {}
+                        PauseNative pause = nullptr, IdlePlaying idle = nullptr)
+        : path(socketPath), readPlayback(read), nativeMixerOnly(mixerOnly), pauseNative(pause),
+          idlePlaying(idle) {}
     ~MediaRoute();
     bool acquire(const char** device = nullptr, const MusicStart& start = {});
     // Stream identity is independent of the phone connection. One phone
@@ -28,6 +30,9 @@ public:
     void endMusic(uint64_t stream);
     void musicWritten(uint64_t stream, uint64_t generation);
     bool takePause(uint64_t generation);
+    // Auto keeps the last confirmed player while paused. Reading the target
+    // never waits for a route query on the audio worker.
+    bool nativeWheel(uint64_t generation);
     bool blocked() const { return held.load(); }
     bool failed() const { return fault.load(); }
     bool valid() const { return !revoked.load() && !fault.load(); }
@@ -54,6 +59,7 @@ private:
     const ReadPlayback readPlayback;
     const bool nativeMixerOnly;
     const PauseNative pauseNative;
+    const IdlePlaying idlePlaying;
     std::mutex mutex;
     unsigned users = 0;
     Snapshot active;
@@ -64,6 +70,8 @@ private:
     std::mutex musicMutex;
     uint64_t sequence = 0, currentStream = 0, musicGeneration = 0, pauseGeneration = 0;
     uint64_t deferredGeneration = 0;
+    uint64_t wheelSession = 0;
+    bool wheelCar = false;
     std::thread monitor;
     std::condition_variable changed;
     bool stopping = false;
@@ -71,6 +79,7 @@ private:
     bool request(const char* command, std::string& reply) const;
     Snapshot status() const;
     void revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool recheck);
+    bool startMonitor();
     void watch();
     void disableIfOwned();
 };
@@ -78,3 +87,4 @@ private:
 bool nativeMixerAvailable();
 MediaRoute::Playback nativePlayback();
 bool pauseNativePlayback();
+bool nativePlayerRunning();

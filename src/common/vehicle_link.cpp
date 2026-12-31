@@ -33,13 +33,16 @@ struct Update {
     double speedMps = LocationFix::missing;
     int8_t charging = -1, warning = -1;
     char gear = 0;
-    uint8_t reserved[5]{};
+    // Older readers ignore these bytes. Never send new header bits until
+    // a host positively advertises support on the current connection.
+    uint8_t capabilities = 0, reserved[4]{};
 };
 constexpr unsigned isKey = 1, hasFix = 2;
 constexpr unsigned requestFix = 1, ownMedia = 2, navigationAudio = 4;
 constexpr unsigned motionBit = 1u << 7, ringingBit = 1u << 8, activeBit = 1u << 9;
+constexpr unsigned wheelCapability = 1, nativeKeyBit = 1u << 10;
 constexpr unsigned callBits = ringingBit | activeBit;
-constexpr unsigned controlBits = requestFix | ownMedia | navigationAudio | motionBit | callBits;
+constexpr unsigned controlBits = requestFix | ownMedia | navigationAudio | motionBit | callBits | nativeKeyBit;
 static_assert((statusFields & controlBits) == 0, "overlapping vehicle requests");
 
 static_assert(sizeof(Header) == 24 && sizeof(Update) == 160, "unexpected input packet ABI");
@@ -54,7 +57,7 @@ VehicleLink::~VehicleLink() = default;
 void VehicleLink::reset() {
     epoch = generation = 0;
     location = captured = confirmed = prompt = false;
-    motion = false;
+    motion = nativeKeys = canRouteKeys = false;
     phone = PhoneState::None;
     fields = 0;
     nextAttempt = lastSeen = 0;
@@ -84,7 +87,7 @@ bool VehicleLink::pollHost() {
         if (!result) break;
         if (result < 0 || !fresh(h) || (h.flags & ~(controlBits | statusFields)) ||
             (h.flags & callBits) == callBits ||
-            ((h.flags & navigationAudio) && (!h.generation || !(h.flags & ownMedia)))) {
+            ((h.flags & (navigationAudio | nativeKeyBit)) && (!h.generation || !(h.flags & ownMedia)))) {
             reset();
             return false;
         }
@@ -92,6 +95,7 @@ bool VehicleLink::pollHost() {
         generation = h.generation;
         location = h.flags & requestFix;
         captured = h.flags & ownMedia;
+        nativeKeys = h.flags & nativeKeyBit;
         prompt = h.flags & navigationAudio;
         fields = h.flags & statusFields;
         motion = h.flags & motionBit;
@@ -113,6 +117,7 @@ bool VehicleLink::transmit(const VehicleMessage &message) {
         u.action = uint8_t(message.action);
         u.down = message.down;
     } else {
+        u.capabilities = wheelCapability;
         u.rhd = message.state.rightHandDrive;
         u.night = message.state.night;
         const auto &status = message.state.status;
@@ -160,7 +165,7 @@ bool VehicleLink::key(WheelAction action, bool down) {
 }
 
 void VehicleLink::request(uint64_t current, bool gps, bool projecting, uint32_t status,
-                          bool playing, bool speed, PhoneState call) {
+                          bool playing, bool speed, PhoneState call, bool carKeys) {
     const auto t = now();
     gps = gps && current;
     status = current ? status & statusFields : 0;
@@ -177,18 +182,20 @@ void VehicleLink::request(uint64_t current, bool gps, bool projecting, uint32_t 
     speed = speed && current;
     if (!current) call = PhoneState::None;
     playing = playing && current && projecting;
+    carKeys = canRouteKeys && current && projecting && carKeys;
     if (generation == current && gps == location && captured == capture &&
-               status == fields && playing == prompt && motion == speed && phone == call &&
+               status == fields && playing == prompt && motion == speed && phone == call && nativeKeys == carKeys &&
                t < nextAttempt) return;
     Header h;
     h.generation = generation = current;
     location = gps;
     captured = capture;
+    nativeKeys = carKeys;
     prompt = playing;
     fields = status;
     motion = speed;
     phone = call;
-    h.flags = (gps ? requestFix : 0) | (capture ? ownMedia : 0) |
+    h.flags = (carKeys ? nativeKeyBit : 0) | (gps ? requestFix : 0) | (capture ? ownMedia : 0) |
               (playing ? navigationAudio : 0) | (speed ? motionBit : 0) | fields |
               (phone == PhoneState::Ringing ? ringingBit : phone == PhoneState::Active ? activeBit : 0);
     nextAttempt = t + 150;
@@ -211,6 +218,7 @@ bool VehicleLink::receive(VehicleMessage &message) {
             if (!generation || u.action > uint8_t(WheelAction::PhoneEnd) || u.down > 1) continue;
             message = {VehicleMessage::Key, WheelAction(u.action), u.down != 0, {}};
         } else {
+            canRouteKeys = u.capabilities & wheelCapability;
             if (!confirmed) {
                 confirmed = true;
                 std::fprintf(stderr,"AllPlay inputs receiver: two-way link ready\n");

@@ -204,6 +204,7 @@ void transport(const VehicleState &state) {
         CHECK(!host.wantsLocation() && !host.ownsMedia());
         CHECK(host.publish(state) && !host.key(WheelAction::Next, true));
         CHECK(read() && !message.state.fix.valid && message.state.rightHandDrive == 1);
+        CHECK(pump.wheelRoutingSupported());
         pump.request(11, false);
         CHECK(poll() && host.session() == 11);
         CHECK(host.publish(state) && read() && !message.state.fix.valid);
@@ -213,8 +214,11 @@ void transport(const VehicleState &state) {
         CHECK(host.publish(state) && read() && !message.state.fix.valid);
         CHECK(message.state.status.outsideC == -11.5 && std::isnan(message.state.status.insideC));
         CHECK(std::isnan(message.state.status.rangeKm));
-        pump.request(11, false, true, outsideField, true);
+        pump.request(11, false, true, outsideField, true, false, PhoneState::Ringing, true);
         CHECK(poll() && host.promptPlaying() && host.requestedStatus() == outsideField);
+        CHECK(host.nativeMediaKeys() && host.ownsMedia() && host.phoneState() == PhoneState::Ringing);
+        pump.request(11, false, true, outsideField, true, false, PhoneState::Ringing, false);
+        CHECK(poll() && !host.nativeMediaKeys() && host.promptPlaying());
         pump.request(11, false, true, outsideField, false);
         CHECK(poll() && !host.promptPlaying() && host.ownsMedia());
         pump.request(11, false, true, outsideField, true);

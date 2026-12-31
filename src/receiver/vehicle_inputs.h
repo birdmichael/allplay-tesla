@@ -49,7 +49,8 @@ public:
     int nightMode() const { return observedNight; }
     PromptActivity prompt;
     void configure(core::airplay::ReceiverConfig &config);
-    void poll(core::airplay::Receiver &receiver);
+    void poll(core::airplay::Receiver &receiver, bool nativeKeys = false);
+    int wheelTarget() const;
     void parkView(bool visible);
     uint64_t parkDeadline() const { return permit; }
     bool ready() const { return link.ready(); }

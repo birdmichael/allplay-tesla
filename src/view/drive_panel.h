@@ -405,20 +405,27 @@ static void volume_row(Panel *p, int y, const char *name, int value, SettingsAct
 static void sound_page(Panel *p) {
     const AllPlaySettings *s=p->s;
     const struct PhoneProfile *f=&s->prefs.phones[s->profile];
-    panel_group(p,99,459);
-    panel_group(p,480,711);
+    panel_group(p,99,406);
+    panel_group(p,424,727);
     toggle_row(p,154,"车机声音",s->car_audio.error,s->car_audio.state>0,car_audio_action(s));
     rule(p,208);
-    row_text(p,255,"播放模式",NULL);
+    row_text(p,242,"播放模式",NULL);
     static const char *const modes[]={"全部播放","提示优先","媒体优先","静音投屏","智能混音"};
-    choices(p,337,p->right-p->left-12,f->audio,5,modes,SETTINGS_MIX);
+    choices(p,310,p->right-p->left-12,f->audio,5,modes,SETTINGS_MIX);
     static const char *const notes[]={"播放媒体、导航提示和主路语音。","关闭媒体音乐，保留提示和主路语音。",
         "关闭独立提示音，保留媒体与主路语音。","保持投屏连接，关闭投屏声音。","导航提示响起时暂时降低媒体音量。"};
-    if (p->c) label(p->c,notes[f->audio],p->left+6,419,22,false,SECONDARY);
-    volume_row(p,535,"媒体音量",f->media,SETTINGS_MEDIA_DOWN);
-    rule(p,588);
-    volume_row(p,650,"提示音量",f->prompt,SETTINGS_PROMPT_DOWN);
-    playback(p,817);
+    if (p->c) label(p->c,notes[f->audio],p->left+6,375,22,false,SECONDARY);
+    const char *focus = s->live.stage != 2 ? "未连接时控制原车" :
+        s->live.wheel_target == DRIVE_WHEEL_CAR ? "当前控制原车" :
+        s->live.wheel_target == DRIVE_WHEEL_CARPLAY ? "当前控制 CarPlay" : "等待方向盘连接";
+    row_text(p,477,"方向盘媒体键",focus);
+    choices(p,477,546,s->wheel_mode,DRIVE_WHEEL_COUNT,
+            (const char*[]){"自动跟随","始终原车","始终 CarPlay"},SETTINGS_WHEEL);
+    rule(p,531);
+    volume_row(p,579,"媒体音量",f->media,SETTINGS_MEDIA_DOWN);
+    rule(p,627);
+    volume_row(p,677,"提示音量",f->prompt,SETTINGS_PROMPT_DOWN);
+    playback(p,803);
 }
 
 static void display_page(Panel *p) {

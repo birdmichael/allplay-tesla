@@ -3,6 +3,7 @@
 #include "qtcar_inputs.h"
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QObject>
+#include <QtCore/QMetaMethod>
 #include <QtCore/QPointer>
 #include <QtCore/QVariant>
 #include <cstddef>
@@ -79,7 +80,7 @@ const MediaBinding media[] = {
     {Middle, SIGNAL(released()), SLOT(mediaPlayPause()),   WheelAction::PlayPause}
 };
 constexpr int mediaCount = sizeof(media) / sizeof(media[0]);
-enum ExtraEvent { VoicePress = mediaCount, VoiceHeld, VoiceRelease, TopPress, BottomPress, EventCount };
+enum ExtraEvent { VoicePress = mediaCount, VoiceHeld, VoiceRelease, TopPress, BottomPress, MiddlePress, EventCount };
 
 bool zeroMode(const char *name, const char *label) {
     const QVariant v = readQtCarValue(name);
@@ -99,6 +100,10 @@ class SteeringControls final : public QObject {
     enum class Hold { Ignore, Media, Phone };
     Hold hold[2] = {Hold::Ignore, Hold::Ignore};
     bool phoneButtons = false;
+    bool nativeKeys = false;
+    // Keep a gesture on its initial target even if playback changes mid-press.
+    enum class Target { Unset, Native, Projection };
+    Target pressed[3]{};
     enum class VoiceGesture { Idle, Pending, Siri, Native };
     VoiceGesture gesture = VoiceGesture::Idle;
     enum class State { Idle, Waiting, MediaOnly, Ready };
@@ -152,6 +157,7 @@ class SteeringControls final : public QObject {
         // the button before the call arrived. Keep media if observation fails.
         phoneButtons = observe(Top, "pressed()", TopPress) &&
                        observe(Bottom, "pressed()", BottomPress);
+        observe(Middle, "pressed()", MiddlePress);
         if (!phoneButtons)
             std::fputs("AllPlay: steering call gestures unavailable\n", stderr);
         return true;
@@ -224,6 +230,7 @@ class SteeringControls final : public QObject {
 
     void restore(bool notify) {
         phoneButtons = false;
+        for (auto &target : pressed) target = Target::Unset;
         phone = PhoneState::None;
         hold[Top] = hold[Bottom] = Hold::Ignore;
         restoreVolume();
@@ -248,14 +255,22 @@ class SteeringControls final : public QObject {
     void handle(int id) {
         if (id == VoiceRelease) { releaseVoice(true); return; }
         if (id == VoiceHeld) { holdVoice(); return; }
-        if (id == TopPress || id == BottomPress) {
-            const Button button = id == TopPress ? Top : Bottom;
+        if (id == TopPress || id == BottomPress || id == MiddlePress) {
+            const Button button = id == TopPress ? Top : id == BottomPress ? Bottom : Middle;
+            pressed[button] = nativeKeys ? Target::Native : Target::Projection;
+            if (button == Middle) return;
             hold[button] = Hold::Ignore;
             if (!phoneButtons || !manager || !zeroMode("GUI_steeringWheelControlsMode", "Normal"))
                 return;
             if (!phoneKey(button)) hold[button] = Hold::Media;
             else if (zeroMode("GUI_messageDisplayState", "None")) hold[button] = Hold::Phone;
             return;
+        }
+        bool useNative = nativeKeys;
+        if (id < mediaCount) {
+            auto &target = pressed[media[id].button];
+            if (target != Target::Unset) useNative = target == Target::Native;
+            target = Target::Unset;
         }
         if (id < mediaCount && media[id].button != Middle && phoneButtons) {
             const auto button = media[id].button;
@@ -294,6 +309,14 @@ class SteeringControls final : public QObject {
             }
             if (readQtCarValue("GUI_fartOnSteeringButton").toBool()) return;
         }
+        if (useNative) {
+            // Dispatch the same Qt slot we captured, including native holds.
+            // Do not disconnect and reconnect buttons during music handoffs.
+            const auto *meta = manager->metaObject();
+            const int slot = meta->indexOfSlot(media[id].nativeSlot + 1);
+            if (slot >= 0) meta->method(slot).invoke(manager.data(), Qt::DirectConnection);
+            return;
+        }
         // Never fall through to native music on a transient transport failure.
         if (send(opaque, action, true)) send(opaque, action, false);
     }
@@ -312,6 +335,8 @@ public:
         lastAttempt.invalidate();
     }
     ~SteeringControls() override { restore(false); }
+
+    void setNativeKeys(bool enabled) { nativeKeys = enabled; }
 
     void setPhone(PhoneState next) {
         if (next == phone) return;
@@ -393,9 +418,10 @@ QObject *installSteeringControls(QObject *parent, WheelSend send, void *opaque) 
     return parent && send ? new SteeringControls(parent, send, opaque) : nullptr;
 }
 
-void setSteeringConnected(QObject *controls, bool connected, bool promptPlaying, PhoneState phone) {
+void setSteeringConnected(QObject *controls, bool connected, bool promptPlaying, PhoneState phone, bool nativeKeys) {
     if (!controls) return;
     auto *wheel = static_cast<SteeringControls *>(controls);
+    wheel->setNativeKeys(connected && nativeKeys);
     wheel->setConnected(connected);
     if (connected) {
         wheel->setPhone(phone);

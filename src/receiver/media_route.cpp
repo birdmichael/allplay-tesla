@@ -223,6 +223,7 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start) {
     // sending any audiod command. Only the original stream can own this pause.
     if (nativeMixerOnly) {
         std::lock_guard<std::mutex> guard(musicMutex);
+        if (route.bluetoothPlaying || route.canPause) wheelCar = true;
         if (deferredGeneration && (route.bluetoothPlaying || route.canPause) && !fault.load()) {
             pauseGeneration = deferredGeneration;
             deferredGeneration = 0;
@@ -260,14 +261,9 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start) {
         retryAfter = Clock::now() + std::chrono::seconds(1);
         return false;
     }
-    if (!monitor.joinable()) {
-        try {
-            monitor = std::thread(&MediaRoute::watch, this);
-        } catch (const std::system_error&) {
-            fail();
-            std::fputs("audiod monitor unavailable, withholding PCM\n", stderr);
-            return false;
-        }
+    if (!startMonitor()) {
+        fail();
+        return false;
     }
     if (route.state == State::absent) {
         std::string reply;
@@ -312,7 +308,19 @@ void MediaRoute::endMusic(uint64_t stream) {
 
 void MediaRoute::musicWritten(uint64_t stream, uint64_t generation) {
     std::lock_guard<std::mutex> guard(musicMutex);
-    if (stream && stream == currentStream && generation && valid()) musicGeneration = generation;
+    if (stream && stream == currentStream && generation && valid()) {
+        musicGeneration = generation;
+        if (generation == wheelSession) wheelCar = false;
+    }
+}
+
+bool MediaRoute::nativeWheel(uint64_t generation) {
+    std::lock_guard<std::mutex> guard(musicMutex);
+    if (wheelSession != generation) {
+        wheelSession = generation;
+        wheelCar = false;
+    }
+    return generation && wheelCar;
 }
 
 bool MediaRoute::takePause(uint64_t generation) {
@@ -331,6 +339,7 @@ void MediaRoute::revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool 
         generation = musicGeneration;
         musicGeneration = 0;
         deferredGeneration = recheck && !takeover ? generation : 0;
+        if (takeover && (!generation || generation == wheelSession)) wheelCar = true;
         if (takeover && generation && !fault.load()) pauseGeneration = generation;
     }
     held = true;
@@ -354,10 +363,24 @@ void MediaRoute::revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool 
     std::lock_guard<std::mutex> guard(musicMutex);
     if (stream == currentStream && deferredGeneration == generation && (takeover || priority)) {
         deferredGeneration = 0;
-        if (takeover && !fault.load() && !valid()) pauseGeneration = generation;
+        if (takeover && !fault.load() && !valid()) {
+            if (generation == wheelSession) wheelCar = true;
+            pauseGeneration = generation;
+        }
     }
     std::fprintf(stderr, "native media recheck takeover=%d current=%d\n",
                  int(takeover), int(stream == currentStream));
+}
+
+bool MediaRoute::startMonitor() {
+    if (monitor.joinable()) return true;
+    try {
+        monitor = std::thread(&MediaRoute::watch, this);
+        return true;
+    } catch (const std::system_error&) {
+        std::fputs("audiod monitor unavailable\n", stderr);
+        return false;
+    }
 }
 
 // One monitor checks the factory player while borrowing its mixer. In
@@ -366,7 +389,27 @@ void MediaRoute::watch() {
     std::unique_lock<std::mutex> lock(mutex);
     Clock::time_point nextDump{};
     while (!stopping) {
-        changed.wait(lock, [&] { return stopping || (users && valid()); });
+        const auto activeRoute = [&] { return stopping || (users && valid()); };
+        if (!idlePlaying) {
+            changed.wait(lock, activeRoute);
+        } else if (!changed.wait_for(lock, std::chrono::milliseconds(400), activeRoute)) {
+            // No extra D-Bus calls during playback, after native takeover,
+            // or while disconnected. Do not block PCM acquisition on a read.
+            if (users) continue;
+            uint64_t session, serial;
+            {
+                std::lock_guard<std::mutex> guard(musicMutex);
+                if (!wheelSession || wheelCar) continue;
+                session = wheelSession;
+                serial = sequence;
+            }
+            lock.unlock();
+            const bool playing = idlePlaying();
+            lock.lock();
+            std::lock_guard<std::mutex> guard(musicMutex);
+            if (playing && !users && session == wheelSession && serial == sequence) wheelCar = true;
+            continue;
+        }
         if (stopping) break;
         const bool sharedWeb = active.state == State::web;
         if (changed.wait_for(lock, std::chrono::milliseconds(sharedWeb ? 250 : 1000)) != std::cv_status::timeout ||
@@ -420,4 +463,5 @@ void MediaRoute::release() {
 void MediaRoute::recover() {
     std::lock_guard<std::mutex> lock(mutex);
     if (!nativeMixerOnly && !users) disableIfOwned();
+    if (idlePlaying) startMonitor();
 }

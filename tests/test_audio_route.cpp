@@ -19,6 +19,7 @@
 
 // Run the real PCM workers against a private daemon and null output only.
 // Never connect to a factory bus, even when this test is run on Atom.
+bool nativePlayerRunning() { std::abort(); }
 bool pauseNativePlayback() { std::abort(); }
 bool nativeMixerAvailable() { return false; }
 MediaRoute::Playback nativePlayback() { std::abort(); }
@@ -269,6 +270,36 @@ void webPlayback(Daemon& daemon) {
         const char *pcm = "mediaserver";
         CHECK(!MediaRoute(endpoint.sun_path,sample).acquire(&pcm));
     }
+    // Native music can start before the first AAC SETUP. The last player
+    // retains the buttons on pause, never across a phone session change.
+    {
+        static std::atomic<bool> nativeRunning{false};
+        MediaRoute route(endpoint.sun_path, sample, true, nullptr, [] {return nativeRunning.load();});
+        route.recover();
+        CHECK(!route.nativeWheel(20));
+        nativeRunning = true;
+        for (int i=0; i<150 && !route.nativeWheel(20); ++i) std::this_thread::sleep_for(10ms);
+        CHECK(route.nativeWheel(20));
+        nativeRunning = false;
+        player = Playback::paused;
+        daemon.flags = "a2dp_active:0\nmusic_active:1\n";
+        const char *device = "mediaserver";
+        CHECK(route.acquire(&device));
+        CHECK(route.nativeWheel(20)); // open or a prompt alone never takes the keys
+        const auto stream = route.beginMusic();
+        route.musicWritten(stream, 20);
+        CHECK(!route.nativeWheel(20));
+        route.endMusic(stream);
+        route.release();
+        CHECK(!route.nativeWheel(20));
+        CHECK(route.acquire(&device));
+        route.musicWritten(route.beginMusic(), 20);
+        player = Playback::playing;
+        for (int i=0; i<120 && !route.nativeWheel(20); ++i) std::this_thread::sleep_for(10ms);
+        CHECK(route.nativeWheel(20) && route.takePause(20));
+        route.release();
+        CHECK(route.nativeWheel(20) && !route.nativeWheel(21) && !route.nativeWheel(0));
+    }
     static int pauses = 0;
     static Playback afterPause = Playback::paused;
     auto pause = [] { ++pauses; player = afterPause; return true; };
@@ -286,6 +317,7 @@ void webPlayback(Daemon& daemon) {
         MediaRoute route(endpoint.sun_path, sample, true, pause);
         CHECK(route.acquire(&pcm));
         const auto stream = route.beginMusic();
+        CHECK(!route.nativeWheel(16));
         route.musicWritten(stream, 16);
         player = Playback::unknown;
         for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
@@ -302,6 +334,7 @@ void webPlayback(Daemon& daemon) {
             "music_active:1\na2dp_active:1\ncall_active:0\necall_active:0\nsoc_call_active:0\nbt_headset_active:0\n";
         CHECK(!route.acquire(&pcm));
         CHECK(route.takePause(16) == (mode == 0));
+        CHECK(route.nativeWheel(16) == (mode != 3));
         CHECK(!route.acquire(&pcm, start) && !route.takePause(16) && !pauses);
     }
     daemon.extra = web;

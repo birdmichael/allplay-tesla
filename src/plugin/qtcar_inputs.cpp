@@ -121,7 +121,8 @@ class QtCarInputs final : public QObject {
             captured = host.ownsMedia();
         }
         // Recheck late QtCar bindings only while the link owns media.
-        if (captured) setSteeringConnected(steering, true, host.promptPlaying(), host.phoneState());
+        if (captured) setSteeringConnected(steering, true, host.promptPlaying(), host.phoneState(),
+                                           host.nativeMediaKeys());
     }
 public:
     explicit QtCarInputs(QObject *parent)

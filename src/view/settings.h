@@ -36,7 +36,7 @@ typedef enum {
     SETTINGS_IDLE_SHARE, SETTINGS_RECONNECT, SETTINGS_PAUSE, SETTINGS_RESUME,
     SETTINGS_PREV_TRACK, SETTINGS_PLAY, SETTINGS_NEXT_TRACK, SETTINGS_REPAIR_FRAME,
     SETTINGS_REPAIR_AUDIO, SETTINGS_REPORT, SETTINGS_SHOW_QR,
-    SETTINGS_PRIMARY, SETTINGS_PRIMARY_END = SETTINGS_PRIMARY + SETTINGS_ROWS,
+    SETTINGS_WHEEL, SETTINGS_PRIMARY = SETTINGS_WHEEL + DRIVE_WHEEL_COUNT, SETTINGS_PRIMARY_END = SETTINGS_PRIMARY + SETTINGS_ROWS,
     // Each row has its own press/release target.
     SETTINGS_CONNECT, SETTINGS_FORGET = SETTINGS_CONNECT + SETTINGS_ROWS,
     SETTINGS_DISCOVER = SETTINGS_FORGET + SETTINGS_ROWS, SETTINGS_CANCEL_SEARCH, SETTINGS_PAIR
@@ -61,6 +61,7 @@ typedef struct {
     PanelPage tab;
     int drive, last_display, profile, restore_width;
     int last_fps;
+    unsigned char wheel_mode;
     bool fps_known;
     long long next_devices, next_usage, no_clients, next_primary;
     unsigned long long session_bytes, last_bytes;

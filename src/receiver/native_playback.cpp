@@ -52,6 +52,14 @@ struct Reader {
 thread_local Reader reader;
 }
 
+// While the phone has no PCM open, the factory player may start on its
+// own. Its GUI status covers both web players and the selected native radio.
+// This observation only routes buttons. It never grants audio output.
+bool nativePlayerRunning() {
+    std::string gui;
+    return reader.get("GUI_mediaPlaybackStatus", gui) && !strcasecmp(gui.c_str(), "playing");
+}
+
 MediaRoute::Playback nativePlayback() {
     using Playback = MediaRoute::Playback;
     std::string source, music, gui;

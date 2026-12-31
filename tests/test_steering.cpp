@@ -373,6 +373,48 @@ static void checkPhone(QObject *controls, SteeringWheelControlsManager &m) {
     setSteeringConnected(controls, false);
 }
 
+static void checkMediaTargets(SteeringWheelControlsManager &m, VoiceControlHandler &v) {
+    QObject owner;
+    auto *controls = installSteeringControls(&owner, sendEdge, &edges);
+    auto route = [&](bool native, PhoneState phone = PhoneState::None) {
+        setSteeringConnected(controls, true, false, phone, native);
+    };
+    int count = m.native;
+    route(true);
+    m.next.click(); m.prev.click(); m.middle.click(); m.prev.hold(); m.next.hold();
+    count += 5;
+    assert(m.native == count && edges.empty());
+    m.middle.press();
+    route(false);
+    m.middle.release();
+    ++count;
+    assert(m.native == count && edges.empty());
+    m.next.press();
+    route(true);
+    m.next.release();
+    expectClick(WheelAction::Next);
+    const int taps = v.taps;
+    m.voice.click();
+    assert(v.taps == taps + 1);
+    m.voice.press(); m.voice.reachHold(); route(false); m.voice.releaseHold();
+    expectClick(WheelAction::Voice);
+    route(true, PhoneState::Ringing);
+    m.prev.hold(); expectClick(WheelAction::PhoneAccept);
+    route(true, PhoneState::Active);
+    m.next.hold(); expectClick(WheelAction::PhoneEnd);
+    route(true);
+    mode = 1; m.middle.click(); m.prev.click(); mode = 0;
+    assert(m.native == count && edges.empty());
+    for (int i = 0; i < 10; ++i) {
+        route(false); m.middle.click(); expectClick(WheelAction::PlayPause);
+        route(true); m.middle.click(); ++count;
+        assert(m.native == count && edges.empty());
+    }
+    setSteeringConnected(controls, false);
+    m.middle.click();
+    assert(m.native == count + 1 && edges.empty());
+}
+
 // Drive the actual GUI timer and socket, including a break in the event
 // channel while the same projection is still displayed.
 static void checkBridge(SteeringWheelControlsManager &m, VoiceControlHandler &v) {
@@ -389,13 +431,13 @@ static void checkBridge(SteeringWheelControlsManager &m, VoiceControlHandler &v)
         }
         return true;
     };
-    auto sync = [&](uint64_t generation, bool projecting, bool prompt = false) {
-        receiver.request(generation, false, projecting, 0, prompt);
+    auto sync = [&](uint64_t generation, bool projecting, bool prompt = false, bool native = false) {
+        receiver.request(generation, false, projecting, 0, prompt, false, PhoneState::None, native);
         QElapsedTimer timer;
         timer.start();
         while (!receiver.receive(message)) {
             assert(timer.elapsed() < 2500);
-            receiver.request(generation, false, projecting, 0, prompt);
+            receiver.request(generation, false, projecting, 0, prompt, false, PhoneState::None, native);
             QCoreApplication::processEvents();
             usleep(5000);
         }
@@ -456,14 +498,21 @@ static void checkBridge(SteeringWheelControlsManager &m, VoiceControlHandler &v)
     sync(0, false);
     m.middle.click();
     assert(m.native == before + 2 && !receiver.receive(message));
-    sync(3, true, true);
+    sync(3, true, true, true);
+    assert(host.nativeMediaKeys() && volume.source == 1);
+    m.middle.click();
+    assert(m.native == before + 3 && !receiver.receive(message));
+    sync(3, true, true, false);
+    m.middle.click();
+    assert(readEvent() && message.action == WheelAction::PlayPause && message.down);
+    assert(readEvent() && !message.down && m.native == before + 3);
     assert(volume.source == 1);
     usleep(800000);
     QCoreApplication::processEvents();
     assert(!host.session() && !host.ownsMedia());
     assert(!volume.source && volume.level == &GUI_audioVolume);
     m.next.click();
-    assert(m.native == before + 3);
+    assert(m.native == before + 4);
 }
 
 int main(int argc, char **argv) {
@@ -527,6 +576,7 @@ int main(int argc, char **argv) {
     m.next.click(); m.middle.click();
     assert(m.native == 20 && edges.empty());
     checkRecovery(m, v);
+    checkMediaTargets(m, v);
     checkBridge(m, v);
     std::puts("PASS QtCar steering routing, tap=QtCar hold=Siri, messages, fallback and restoration");
 }

@@ -30,21 +30,27 @@ void drive_save(AllPlaySettings *s) {
     }
 }
 
+static bool drive_read(const char *name, void *data, size_t size) {
+    char path[PATH_MAX];
+    if (!drive_path(path,sizeof path,name)) return false;
+    int fd = open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    bool ok = !fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+        st.st_size == (off_t)size && read(fd,data,size) == (ssize_t)size;
+    close(fd);
+    return ok;
+}
+
 void drive_init(AllPlaySettings *s) {
     s->drive = drive_fd();
     s->last_display = -1;
     s->neighbors = -1;
-    char path[PATH_MAX];
-    if (s->drive >= 0 && drive_path(path,sizeof path,"preferences-v1")) {
-        int fd = open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
-        if (fd >= 0) {
-            struct stat st;
-            bool ok = !fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-                st.st_size == sizeof s->prefs && read(fd,&s->prefs,sizeof s->prefs) == sizeof s->prefs;
-            close(fd);
-            if (!ok) s->prefs.version = 0;
-        }
-    }
+    // Keep the byte layout of every existing phone profile intact.
+    if (s->drive < 0 || !drive_read("wheel-v1",&s->wheel_mode,sizeof s->wheel_mode) ||
+        s->wheel_mode >= DRIVE_WHEEL_COUNT) s->wheel_mode = DRIVE_WHEEL_AUTO;
+    if (s->drive < 0 || !drive_read("preferences-v1",&s->prefs,sizeof s->prefs))
+        s->prefs.version = 0;
     bool ok = s->prefs.version == 1 && (unsigned)s->prefs.theme <= 2 &&
         (unsigned)s->prefs.cards <= 1 && (unsigned)s->prefs.idle_share <= 1 &&
         (unsigned)s->prefs.auto_open <= 1;
@@ -67,6 +73,7 @@ static void drive_apply(AllPlaySettings *s) {
     s->dark = s->prefs.theme == 2 || (!s->prefs.theme && s->live.night == 1);
     if (s->drive < 0) return;
     printf("mix %d %d\ntheme %d 0\ncards %d 0\n",p->audio,p->media*101+p->prompt,s->dark,s->prefs.cards);
+    printf("wheel %d 0\n",s->wheel_mode);
     s->last_display = -1;
 }
 
@@ -204,7 +211,7 @@ bool drive_tick(AllPlaySettings *s, bool hidden) {
             s->fps_known=true;
         }
         changed = s->quick && (next.stage!=s->live.stage || next.paused!=s->live.paused ||
-            next.music!=s->live.music ||
+            next.music!=s->live.music || next.wheel_target!=s->live.wheel_target ||
             !!next.stamp!=!!s->live.stamp ||
             (s->tab==PANEL_DIAGNOSTICS && (next.cpu!=s->live.cpu || next.path!=s->live.path ||
              next.rss!=s->live.rss || next.slow!=s->live.slow)) ||
@@ -256,6 +263,17 @@ static bool switching_possible(const AllPlaySettings *s, const PairedDevice *d) 
 
 static void drive_action(AllPlaySettings *s, SettingsAction action) {
     struct PhoneProfile *p = &s->prefs.phones[s->profile];
+    if (action >= SETTINGS_WHEEL && action < SETTINGS_PRIMARY) {
+        s->wheel_mode = action - SETTINGS_WHEEL;
+        if (s->drive >= 0) {
+            if (!drive_write("wheel-v1",&s->wheel_mode,sizeof s->wheel_mode)) {
+                s->notice = "方向盘偏好保存失败，本次仍生效";
+                s->notice_until = now_ms()+3500;
+            }
+            printf("wheel %d 0\n",s->wheel_mode);
+        }
+        return;
+    }
     if (action < SETTINGS_PERFORMANCE) s->prefs.theme=action-SETTINGS_THEME;
     else if (action < SETTINGS_WIDTH) p->performance=action-SETTINGS_PERFORMANCE;
     else if (action < SETTINGS_MIX) p->width=action-SETTINGS_WIDTH;

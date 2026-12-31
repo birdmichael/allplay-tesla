@@ -567,6 +567,7 @@ struct Pump {
     unsigned artRevision = 0;
     allplay::DisplayPolicy display{};
     allplay::AudioMix mix{};
+    int wheelMode = DRIVE_WHEEL_AUTO;
     DriveStatus info{};
     Clock::time_point nextReport{}, reconnect{}, keyframe{}, warmDeadline{};
     int64_t count = 0, longFrames = 0;
@@ -597,6 +598,7 @@ struct Pump {
             if (fscanf(f, "%*d %ld", &pages) == 1) info.rss = pages * sysconf(_SC_PAGESIZE)/1048576;
             fclose(f);
         }
+        info.wheel_target = stage == 2 ? inputs.wheelTarget() : 0;
         info.music = stage == 2 ? musicOutputState() : DRIVE_MUSIC_IDLE;
         info.cards = stage == 2 ? allplay::sessionCards.read() : DriveCards{};
         std::vector<uint8_t> cover;
@@ -695,6 +697,8 @@ struct Pump {
         } else if (action == "mix" && a >= 0 && a <= 4 && b >= 0 && b / 101 <= 100) {
             mix = {a, b / 101, b % 101};
             updateAudioMix(mix, false);
+        } else if (action == "wheel" && a >= DRIVE_WHEEL_AUTO && a < DRIVE_WHEEL_COUNT && !b) {
+            wheelMode = a;
         } else if (action == "theme" && darkPage != bool(a)) {
             darkPage = a;
             if (rendered != Page::Video) ++layout;
@@ -770,8 +774,9 @@ struct Pump {
                 rx.pauseConnections(false);
                 reconnect = {};
             }
-            inputs.poll(rx);
             const auto controls = rx.controlsGeneration();
+            const bool native = nativeMusicKeys(controls);
+            inputs.poll(rx, wheelMode == DRIVE_WHEEL_CAR || (wheelMode == DRIVE_WHEEL_AUTO && native));
             const bool musicControls = inputs.canPauseMusic() && rx.sessionActive() && !info.paused;
             if (takeMusicPause(controls, musicControls)) {
                 const bool pressed = rx.sendMediaKey(core::MediaKey::Pause, true, controls);

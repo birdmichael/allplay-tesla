@@ -112,6 +112,9 @@ static void test_home(int fd) {
 }
 
 int main(void) {
+    // Fontconfig may create a cache when the preview uses external CJK fonts.
+    // Keep the temporary HOME restricted to the preferences under test.
+    assert(!setenv("XDG_CACHE_HOME","/tmp",0));
     char tmp[]="/tmp/drive-panel-XXXXXX";
     assert(mkdtemp(tmp) && !chdir(tmp) && !setenv("HOME",tmp,1));
     assert(!setenv("ALLPLAY_ROOTD_CAR_AUDIO","car-audio",1));
@@ -122,7 +125,7 @@ int main(void) {
     setenv(DRIVE_FD,env,1);
     AllPlaySettings s={.native=true,.layout_flags=ALLPLAY_CONTROLS|ALLPLAY_CAN_EXPAND};
     drive_init(&s);
-    assert(s.drive==fd);
+    assert(s.drive==fd && s.wheel_mode==DRIVE_WHEEL_AUTO);
     test_home(fd);
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC,&t);
@@ -173,6 +176,7 @@ int main(void) {
         preview.prefs.phones[0].prompt=60;
         preview.car_audio.state=1;
         preview.live.music=DRIVE_MUSIC_PLAYING;
+        preview.live.wheel_target=DRIVE_WHEEL_CARPLAY;
         for (int i=0;i<2;i++) {
             preview.dark=i;
             for (int tab=0;tab<PANEL_COUNT;tab++) {
@@ -225,7 +229,13 @@ int main(void) {
     settings_activate(&s,SETTINGS_KEEP);
     settings_activate(&s,settings_hit(&s,1180,1020,87,408));
     assert(s.tab==PANEL_SOUND);
-    settings_activate(&s,settings_hit(&s,1180,1020,710,525+offset));
+    for (int mode=0; mode<DRIVE_WHEEL_COUNT; ++mode) {
+        SettingsAction choice=settings_hit(&s,1180,1020,658+182*mode,477+offset);
+        assert((int)choice==SETTINGS_WHEEL+mode);
+        settings_activate(&s,choice);
+        assert(s.wheel_mode==mode && s.prefs.phones[0].audio==0);
+    }
+    settings_activate(&s,settings_hit(&s,1180,1020,710,579+offset));
     assert(s.prefs.phones[0].media==90);
     settings_activate(&s,SETTINGS_PROMPT_UP);
     assert(s.prefs.phones[0].prompt==100);
@@ -257,7 +267,13 @@ int main(void) {
     AllPlaySettings next={0};
     drive_init(&next);
     assert(next.prefs.theme==1 && next.prefs.phones[0].media==90);
+    assert(next.wheel_mode==DRIVE_WHEEL_CARPLAY);
+    FILE *bad=fopen(".allplay-wheel-v1","wb");
+    assert(bad && fputc(255,bad)==255 && !fclose(bad));
+    drive_init(&next);
+    assert(next.wheel_mode==DRIVE_WHEEL_AUTO && next.prefs.phones[0].media==90);
     close(fd);
+    unlink(".allplay-wheel-v1");
     unlink(".bm-carplay-diagnostic.txt");
     unlink(".allplay-preferences-v1");
     assert(!chdir("/") && !rmdir(tmp));
