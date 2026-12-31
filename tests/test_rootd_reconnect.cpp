@@ -470,13 +470,12 @@ int main(int argc, char **argv) {
         Reconnect b;
         b.start(fixture, true);
         rootd_reconnect_ready(true);
-        for (int i = 0; i < 3; ++i) {
-            rootd_iap2_receiver(RX_IDLE);
-            rootd_reconnect_station(true);
-            b.wait(3s, true);
-            if (!i) CHECK(!b.attemptsToConnect);
-            if (b.peer >= 0) break;
-        }
+        rootd_iap2_receiver(RX_IDLE);
+        rootd_reconnect_station(true);
+        b.wait(200ms);
+        CHECK(!b.attemptsToConnect);
+        rootd_reconnect_station(true);
+        b.wait(1100ms, true);
         CHECK(b.attemptsToConnect == 1 && b.peer >= 0);
         rootd_iap2_receiver(RX_ACTIVE);
         rootd_reconnect_station(true);
@@ -484,6 +483,39 @@ int main(int argc, char **argv) {
         CHECK(b.attemptsToConnect == 1);
         b.stop();
         std::puts("PASS repeated hotspot samples do not starve automatic reconnect");
+    }
+    {
+        Reconnect b;
+        b.start(fixture, true);
+        b.outOfRange = true;
+        rootd_iap2_receiver(RX_IDLE);
+        rootd_reconnect_ready(true);
+        b.wait(1500ms);
+        CHECK(b.attemptsToConnect == 1);
+        // First association interrupts the four-second backoff, but an
+        // unchanged neighbour must not create a tight loop.
+        rootd_reconnect_station(true);
+        auto expectAttempt = [&](std::chrono::milliseconds delay) {
+            const auto before = b.attemptsToConnect;
+            const auto start = std::chrono::steady_clock::now();
+            while (b.attemptsToConnect == before) {
+                CHECK(std::chrono::steady_clock::now() - start < delay + 1s);
+                b.pump();
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            CHECK(elapsed >= delay - 50ms && b.attemptsToConnect == before + 1);
+            std::printf("Automatic retry after %lld ms\n", (long long)elapsed.count());
+            rootd_iap2_receiver(RX_IDLE);
+            rootd_reconnect_station(true);
+        };
+        expectAttempt(500ms);
+        expectAttempt(1s);
+        expectAttempt(3s);
+        expectAttempt(6s);
+        b.wait(1600ms);
+        CHECK(b.attemptsToConnect == 5);
+        b.stop();
     }
     timeoutBlock();
     hotspotHandoff(fixture);
@@ -579,7 +611,7 @@ int main(int argc, char **argv) {
         rootd_iap2_receiver(RX_IDLE);
         rootd_reconnect_station(true);
         rootd_reconnect_ready(true);
-        b.wait(4500ms);
+        b.wait(200ms);
         CHECK(!b.attemptsToConnect);
         rootd_reconnect_ready(false);
         rootd_iap2_clear_config();

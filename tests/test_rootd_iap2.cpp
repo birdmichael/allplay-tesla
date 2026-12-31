@@ -78,13 +78,14 @@ struct Link {
         CHECK(!std::memcmp(bytes, "\xff\x55\x02\x00\xee\x10", 6));
     }
     void identify(const char *expected, const std::vector<uint8_t> &expectedMac,
-                  const RootdMfiIdentity* identity, const char* expectedIp, uint8_t channel) const {
+                  const RootdMfiIdentity* identity, const char* expectedIp, uint8_t channel,
+                  bool lateStation = false) const {
         using namespace core::iap2;
         LinkConfig config;
         config.maxAcknowledgements = 1;
         LinkEngine phone(config);
         CsmFramer framer;
-        const auto deadline = Clock::now() + 6s;
+        const auto deadline = Clock::now() + (lateStation ? 16s : 6s);
         auto flush = [&] {
             std::vector<uint8_t> out;
             if (phone.takeOutput(&out))
@@ -97,7 +98,7 @@ struct Link {
         auto receive = [&] {
             CHECK(Clock::now() < deadline);
             pollfd p{fd[1], POLLIN, 0};
-            CHECK(poll(&p, 1, 3000) == 1);
+            CHECK(poll(&p, 1, lateStation ? 4500 : 3000) == 1);
             uint8_t buf[4096];
             auto n = recv(fd[1], buf, sizeof buf, MSG_DONTWAIT);
             CHECK(n > 0);
@@ -198,6 +199,28 @@ struct Link {
         CHECK(ip && paramString(*ip) == expectedIp);
         const auto* startSecurity = findParam(fields, 4);
         CHECK(startSecurity && startSecurity->payload == security->payload);
+        if (lateStation) {
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                rootd_iap2_receiver(RX_IDLE);
+                next(id);
+                CHECK(id == 0x5703);
+                next(id);
+                CHECK(id == 0x4301);
+            }
+            rootd_iap2_receiver(RX_IDLE);
+            CHECK(!rootd_iap2_endpoint_retry("retry", true));
+            const auto retry = next(id);
+            const auto* retryPort = findParam(retry, 2);
+            CHECK(id == 0x4301 && retryPort && paramU32(*retryPort) == 7000);
+            const auto stamp = rootd_iap2_endpoint_retry("retry", true);
+            CHECK(stamp && !rootd_iap2_endpoint_retry("unrelated", true));
+            std::this_thread::sleep_for(1200ms);
+            CHECK(stamp == rootd_iap2_endpoint_retry("retry", true));
+            pollfd queued{fd[1], POLLIN, 0};
+            if (poll(&queued, 1, 0) == 1) receive();
+            std::vector<uint8_t> extra;
+            CHECK(!framer.next(&id, &extra) && !phone.nextControl(&extra));
+        }
     }
 };
 
@@ -257,6 +280,13 @@ int main() {
     CHECK(fcntl(d.fd[0], F_GETFD) >= 0);
     CHECK(shutdown(d.fd[1], SHUT_RDWR) == 0);
     d.awaitReap();
+
+    Link late(iap, "retry");
+    rootd_iap2_receiver(RX_IDLE);
+    late.identify("new", {0x06,0xab,0xcd,0xef,0,0x12}, fixture.identity.get(), "192.168.247.1", 149, true);
+    rootd_iap2_disconnect(nullptr, "retry");
+    late.closed();
+    CHECK(!rootd_iap2_endpoint_retry("retry", true));
 
     // Concurrent hotspot refresh and repeated enable/stop must leave neither
     // blocked workers nor stale descriptor owners.

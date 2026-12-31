@@ -81,6 +81,8 @@ struct WirelessTriggerConfig {
     /// With this callback, run() can resend 0x5703+0x4301 when no connection appears within kAirPlayRetryMs,
     /// nudging it to retry via messages so the user does not have to touch Wi-Fi. Pass null = no nudge (old behavior).
     std::function<bool()> phoneConnected;
+    // Optional one-shot retry requested by the Wi-Fi handoff owner.
+    std::function<bool()> takeEndpointRetry;
 
     int timeoutMs = 60000;
 

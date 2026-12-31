@@ -16,7 +16,9 @@
 #define LOG "allplay-rootd: reconnect "
 #define HANDOFF_MS 90000 // allow the full initial iAP2 timeout plus Wi-Fi setup
 #define STATION_LATCH_MS 12000 // debounce brief ARP/TCP gaps
-#define DIRECT_GRACE_MS 6000 // one opportunity for direct AirPlay per association
+#define DIRECT_GRACE_MS 500 // allow an immediate direct AirPlay connection
+#define ENDPOINT_GRACE_MS 3000 // after the last, station-aware start request
+#define REDIAL_MS 750
 typedef char DevicePath[DEVICE_PATH_SIZE];
 
 // The dispatcher alone touches the D-Bus connection and iAP2 sessions.
@@ -36,7 +38,8 @@ static struct {
     long long station_until, direct_until;
     DevicePath manual, removing, error;
     long long error_until;
-    DevicePath target, last_attempt, link, preferred, primary;
+    DevicePath target, last_attempt, link, preferred, primary, retry_device;
+    bool fast_retry_used;
     DevicePath disconnected;
     FrontBlock block;
     long long retry_after;
@@ -106,6 +109,8 @@ void rootd_reconnect_hotspot_changed(void) {
     pthread_mutex_lock(&lock);
     rootd_iap2_hotspot_changed();
     state.hotspot_changed = true;
+    state.fast_retry_used = false;
+    state.retry_device[0] = 0;
     state.station_until = state.direct_until = 0;
     pthread_mutex_unlock(&lock);
 }
@@ -118,7 +123,17 @@ void rootd_reconnect_station(bool present) {
     pthread_mutex_lock(&lock);
     if (present) {
         const long long now = now_ms();
-        if (state.station_until <= now) state.direct_until = now + DIRECT_GRACE_MS;
+        if (state.station_until <= now) {
+            state.direct_until = now + DIRECT_GRACE_MS;
+            // A new arrival supersedes a long out-of-range backoff. A
+            // repeated sample must neither postpone nor accelerate retries.
+            if (state.phase == WAIT && !state.link[0] && !state.manual[0] &&
+                !state.removing[0] && !state.refused && !state.handoff) {
+                state.failures = 0;
+                state.last_attempt[0] = 0;
+                state.due = state.direct_until;
+            }
+        }
         state.station_until = now + STATION_LATCH_MS;
     }
     pthread_mutex_unlock(&lock);
@@ -163,10 +178,17 @@ static void manual_failed(void) {
 }
 
 static void failed(void) {
-    manual_failed();
+    // Only shorten a failed automatic page. A cached neighbour is a hint,
+    // so keep the normal long-term rate if the phone never answers.
     static const int backoff[] = {4000, 8000, 16000, 30000, 60000, 120000};
+    static const int nearby[] = {1000, 3000, 6000};
     const unsigned max_stage = (unsigned)(sizeof backoff / sizeof backoff[0] - 1);
-    wait_ms(backoff[state.failures]);
+    const bool quick = state.phase == DIAL && !state.manual[0] &&
+                       state.station_until > now_ms() &&
+                       state.failures < sizeof nearby / sizeof nearby[0];
+    state.retry_device[0] = 0;
+    manual_failed();
+    wait_ms(quick ? nearby[state.failures] : backoff[state.failures]);
     if (state.failures < max_stage) ++state.failures;
 }
 
@@ -239,7 +261,7 @@ static void choose(DBusMessage *m) {
     if (!devices_parse(m, &phones, &state.adapter)) { failed(); return; }
     // A fresh station can arrive while the inventory call is in flight.
     if (!state.manual[0] && waiting_for_direct(now_ms())) {
-        wait_ms(2000);
+        wait_ms(DIRECT_GRACE_MS);
         return;
     }
     DevicePath best = {0};
@@ -253,7 +275,8 @@ static void choose(DBusMessage *m) {
         if (state.manual[0] && strcmp(state.manual, path)) continue;
         // First prefer the selected bond, then live ACL and last success. After
         // an unanswered page walk all candidates in stable path order.
-        int rank = state.last_attempt[0] ? (strcmp(path, state.last_attempt) > 0) :
+        int rank = !strcmp(path, state.retry_device) ? 8 :
+            state.last_attempt[0] ? (strcmp(path, state.last_attempt) > 0) :
             4 * !strcmp(path, state.primary) + 2 * !!(phone->flags & DEVICE_CONNECTED) + !strcmp(path, state.preferred);
         if (rank > score) {
             strcpy(best, path);
@@ -318,6 +341,7 @@ bool rootd_reconnect_manual(const char *id, const AllplayAdapter *adapter) {
     if (ok) {
         cancel_block();
         path_for(state.manual, adapter, id);
+        state.retry_device[0] = 0;
         state.error[0] = 0;
         // An explicit selection overrides a scheduled automatic attempt.
         // Keep an existing page to that same phone, discard other replies.
@@ -392,6 +416,10 @@ static void sync_receiver(int rx) {
         state.link[0] = 0;
         state.handoff = 0;
     }
+    if (rx == RX_ACTIVE) {
+        state.fast_retry_used = false;
+        state.retry_device[0] = 0;
+    }
     // After an established session ends the sender may reconnect directly.
     // Repeated RX_IDLE heartbeats never restart this grace period.
     if (state.receiver == RX_ACTIVE && rx == RX_IDLE) {
@@ -399,7 +427,7 @@ static void sync_receiver(int rx) {
         if (state.station_until > now) state.direct_until = now + DIRECT_GRACE_MS;
     }
     state.receiver = rx;
-    wait_ms(2000);
+    wait_ms(rx == RX_IDLE ? DIRECT_GRACE_MS : 2000);
 }
 
 static bool accept_connection(const char *device, bool client) {
@@ -433,12 +461,14 @@ void rootd_reconnect_link(const char *device) {
     if (state.manual[0] && strcmp(state.manual, device)) manual_failed();
     wait_ms(0);
     strcpy(state.link, device);
+    state.retry_device[0] = 0;
     cancel_block();
     state.handoff = now_ms() + HANDOFF_MS;
     pthread_mutex_unlock(&lock);
 }
 
 static void invalidate(const char *path) {
+    if (!strcmp(path, state.retry_device)) state.retry_device[0] = 0;
     if (!strcmp(path, state.manual)) manual_failed();
     if (!strcmp(path, state.primary)) state.primary[0] = 0;
     if (!strcmp(path, state.preferred)) state.preferred[0] = 0;
@@ -538,7 +568,8 @@ static void handle_event(DBusMessage *m) {
             (p.paired == 1 || p.connected == 1 || p.iap || p.bonded == 1 || p.blocked == 0)) {
             state.failures = 0;
             state.last_attempt[0] = 0;
-            wait_ms(2000);
+            const long long soon = now_ms() + DIRECT_GRACE_MS;
+            if (!state.due || state.due > soon) state.due = soon;
         }
     }
 }
@@ -548,13 +579,16 @@ static void tick(void) {
     const int rx = rootd_iap2_receiver_state();
     long long t = now_ms();
     const bool on = atomic_load(&enabled);
-    if (state.station_until && t >= state.station_until)
+    if (state.station_until && t >= state.station_until) {
         state.station_until = state.direct_until = 0;
+        state.fast_retry_used = false;
+        state.retry_device[0] = 0;
+    }
     if (on != state.was_enabled) {
         state.was_enabled = on;
         state.failures = 0;
         state.last_attempt[0] = 0;
-        wait_ms(2000);
+        wait_ms(on ? DIRECT_GRACE_MS : 2000);
     }
     if (state.removing[0] && !strcmp(state.removing, state.link)) invalidate(state.removing);
     sync_receiver(rx);
@@ -564,7 +598,31 @@ static void tick(void) {
         fprintf(stderr, LOG "direct grace=%s station=%d rx=%d mono_ms=%lld\n",
                 wait_direct ? "start" : "end", state.station_until > t, rx, t);
     }
-    if (state.handoff && t >= state.handoff && rx != RX_ACTIVE) {
+    if (state.handoff) {
+        const bool eligible = on && rx == RX_IDLE && state.client && !state.refused &&
+            !state.removing[0] && !state.hotspot_changed && state.station_until > t;
+        const long long retry = rootd_iap2_endpoint_retry(state.link, eligible);
+        // Presence alone can be a stale neighbour. Require a real start
+        // request on this link, its post-Wi-Fi retry and a still-idle receiver.
+        if (eligible && !state.fast_retry_used && retry && t - retry >= ENDPOINT_GRACE_MS &&
+            rootd_iap2_receiver_state() == RX_IDLE && atomic_load(&enabled)) {
+            fprintf(stderr, LOG "handoff stalled after endpoint retry elapsed_ms=%lld mono_ms=%lld\n",
+                    t - (state.handoff - HANDOFF_MS), t);
+            state.fast_retry_used = true;
+            strcpy(state.retry_device, state.link);
+            rootd_iap2_disconnect(NULL, state.link);
+            state.link[0] = 0;
+            state.handoff = 0;
+            state.failures = 0;
+            // The station-aware start request already gave this association
+            // a chance to connect. Do not add the initial grace a second time.
+            state.direct_until = 0;
+            wait_ms(REDIAL_MS);
+            return;
+        }
+    }
+    if (state.handoff && t >= state.handoff && rx == RX_IDLE &&
+        rootd_iap2_receiver_state() == RX_IDLE) {
         rootd_iap2_disconnect(NULL, state.link);
         state.link[0] = 0;
         state.handoff = 0;

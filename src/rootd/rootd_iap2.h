@@ -33,6 +33,9 @@ enum { RX_STALE = -2, RX_STOPPED, RX_IDLE, RX_CONNECTING, RX_ACTIVE, RX_PAUSED }
 void rootd_iap2_receiver(int state);
 int rootd_iap2_receiver_state(void);
 bool rootd_iap2_busy(void); // dispatcher only
+// Dispatcher only. Arm a single post-association endpoint retry. Returns
+// the monotonic time it was sent on this link, or zero while pending.
+long long rootd_iap2_endpoint_retry(const char *device, bool station);
 // The profile dispatcher serializes connect, disconnect and reap.
 // Takes ownership of fd on both success and failure.
 bool rootd_iap2_connect(const char *profile, const char *device, int fd);

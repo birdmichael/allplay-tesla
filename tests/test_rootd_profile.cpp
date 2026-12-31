@@ -1,7 +1,11 @@
 #include "test_rootd_bluez.h"
+#include "rootd_reconnect.h"
 
 namespace {
 unsigned disconnects = 0;
+int receiver = RX_STOPPED;
+unsigned retired = 0;
+long long retried = 0;
 enum class FrontStack { Default, Bcm, DirectQca };
 
 struct ProfileTest : Bluez {
@@ -118,9 +122,12 @@ void exerciseFd(Bluez &b, DBusConnection *from, const char *path, bool malformed
 } // namespace
 
 extern "C" bool rootd_iap2_busy() { return false; }
+extern "C" long long rootd_iap2_endpoint_retry(const char *peer, bool station) {
+    return station && !std::strcmp(peer, device) ? retried : 0;
+}
 extern "C" void rootd_iap2_hotspot_changed() {}
 extern "C" bool rootd_iap2_keep_current_hotspot(const char *) { return false; }
-extern "C" int rootd_iap2_receiver_state() { return RX_STOPPED; }
+extern "C" int rootd_iap2_receiver_state() { return receiver; }
 extern "C" bool rootd_iap2_connect(const char *path, const char *peer, int fd) {
     CHECK(path && peer && !std::strcmp(peer, device) && fd >= 0);
     ++handedOff;
@@ -131,12 +138,53 @@ extern "C" bool rootd_iap2_connect(const char *path, const char *peer, int fd) {
 }
 
 extern "C" void rootd_iap2_disconnect(const char *path, const char *peer) {
+    if (!path && peer && !std::strcmp(peer, device)) ++retired;
     if (!path && !peer) ++disconnects;
     if (path && peer && !std::strcmp(peer, device)) disconnected = path;
 }
 
 int main(int argc, char **argv) {
     if (!usePrivateBus(argc, argv)) return 2;
+    {
+        ProfileTest b;
+        rootd_reconnect_start(b.bus, dbus_bus_get_unique_name(b.bus), true, &testAdapter);
+        rootd_reconnect_ready(true);
+        receiver = RX_IDLE;
+        rootd_reconnect_tick();
+        rootd_reconnect_link(device);
+        auto now = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        retried = now() - 4000;
+        rootd_reconnect_tick(); // No station.
+        rootd_reconnect_station(true);
+        retried = 0;
+        rootd_reconnect_tick(); // No actual start retry.
+        retried = now();
+        rootd_reconnect_tick(); // Still in the post-retry grace period.
+        retried -= 4000;
+        for (int rx : {RX_CONNECTING, RX_STALE, RX_PAUSED, RX_STOPPED}) {
+            receiver = rx;
+            rootd_reconnect_tick();
+            CHECK(!retired);
+        }
+        receiver = RX_IDLE;
+        rootd_reconnect_ready(false);
+        rootd_reconnect_tick();
+        CHECK(!retired);
+        rootd_reconnect_ready(true);
+        rootd_reconnect_tick();
+        CHECK(retired == 1 && !rootd_reconnect_blocker());
+        rootd_reconnect_link(device);
+        rootd_reconnect_tick();
+        CHECK(retired == 1); // No rapid redial loop.
+        receiver = RX_ACTIVE;
+        rootd_reconnect_tick();
+        rootd_reconnect_tick();
+        CHECK(retired == 1);
+        rootd_reconnect_stop();
+        receiver = RX_STOPPED;
+        retried = 0;
+    }
     {
         ProfileTest b;
         auto stale = testAdapter;

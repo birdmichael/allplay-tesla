@@ -564,6 +564,9 @@ bool WirelessTrigger::run()
     postTransportSends_ = 0;
     transportSeen_ = false;
     startSessionSent_ = false;
+    phoneSeen_ = false;
+    phoneRetries_ = 0;
+    bool retriedEndpoint = false;
 
     // Identity sources: host-supplied identity > mfiDir > empty certificate
     ownedMfi_.reset();
@@ -625,6 +628,13 @@ bool WirelessTrigger::run()
                 sendWifiConfiguration();
                 log("Phone did not connect to AirPlay within 3 seconds; resending 0x5703 + 0x4301 (attempt " +
                     std::to_string(phoneRetries_) + ")");
+                sendStartSession();
+            } else if (phoneRetries_ == kAirPlayRetryMax && !retriedEndpoint &&
+                       cfg_.takeEndpointRetry && nowMs() - startSessionAtMs_ >= 1000 &&
+                       cfg_.takeEndpointRetry()) {
+                // Wi-Fi may have come up after both original nudges. Do not
+                // reconfigure it while the phone is already on the hotspot.
+                retriedEndpoint = true;
                 sendStartSession();
             }
         }

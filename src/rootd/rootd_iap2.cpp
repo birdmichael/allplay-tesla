@@ -21,6 +21,7 @@ namespace {
 using namespace std::chrono_literals;
 std::atomic<int> receiver{RX_STOPPED};
 std::atomic<uint64_t> hotspot{0};
+long long elapsedMs();
 
 // The snapshot identifies the hotspot even when an update arrives between
 // NewConnection taking the snapshot and the dispatcher recording the link.
@@ -35,6 +36,8 @@ class Session final : public core::IByteStream {
     const int fd_;
     const uint64_t generation_;
     std::atomic<bool> cancelled_{false}, finished_{false};
+    std::atomic<bool> station_{false};
+    std::atomic<long long> retriedAt_{0};
     std::thread worker_;
 
     int read(uint8_t *buf, size_t size, int timeoutMs) override {
@@ -91,6 +94,11 @@ public:
     bool finished() const { return finished_.load(); }
     bool currentHotspot() const { return generation_ == hotspot.load(); }
 
+    long long endpointRetry(bool station) {
+        station_.store(station);
+        return retriedAt_.load();
+    }
+
     void start(Config config) {
         config.cancel = &cancelled_;
         worker_ = std::thread([this, cfg = std::move(config)]() mutable {
@@ -99,16 +107,29 @@ public:
                 const auto port = cfg.airPlayPort;
                 const auto ip = cfg.ipAddresses.front();
                 const auto security = cfg.securityType;
+                bool resending = false;
+                cfg.takeEndpointRetry = [this, &resending] {
+                    resending = station_.load() && !cancelled_ && currentHotspot() &&
+                                rootd_iap2_receiver_state() == RX_IDLE;
+                    return resending;
+                };
                 core::iap2::WirelessTrigger trigger(this, std::move(cfg));
-                trigger.setStageCb([channel, port, ip, security](core::iap2::TriggerStage stage) {
+                trigger.setStageCb([this, &resending, channel, port, ip, security](core::iap2::TriggerStage stage) {
                     std::fprintf(stderr, "allplay-rootd: iAP2 stage=%d%s\n", int(stage),
                         stage == core::iap2::TriggerStage::Authenticated ? " MFi accepted by phone" : "");
                     if (stage == core::iap2::TriggerStage::WifiConfigSent)
                         std::fprintf(stderr, "allplay-rootd: iAP2 0x5703 channel=%d security=%d\n",
                                      channel, security);
-                    if (stage == core::iap2::TriggerStage::StartSessionSent)
+                    if (stage == core::iap2::TriggerStage::StartSessionSent) {
+                        if (resending) {
+                            resending = false;
+                            const auto now = elapsedMs();
+                            retriedAt_.store(now);
+                            std::fprintf(stderr, "allplay-rootd: reconnect endpoint retry mono_ms=%lld\n", now);
+                        }
                         std::fprintf(stderr, "allplay-rootd: iAP2 0x4301 endpoint=%s:%u channel=%d security=%d\n",
                                      ip.c_str(), unsigned(port), channel, security);
+                    }
                 });
                 if (!trigger.run() && !cancelled_)
                     std::fputs("allplay-rootd: iAP2 ended before handoff\n", stderr);
@@ -216,6 +237,20 @@ bool rootd_iap2_busy() {
     for (const auto &slot : sessions)
         if (slot && !slot->finished()) return true;
     return false;
+}
+
+long long rootd_iap2_endpoint_retry(const char *device, bool station) {
+    long long sent = 0;
+    bool waiting = false;
+    for (const auto& session : sessions) {
+        if (!session || session->finished() || !session->currentHotspot() ||
+            !session->matches(nullptr, device)) continue;
+        const auto stamp = session->endpointRetry(station);
+        if (!stamp) waiting = true;
+        if (stamp > sent) sent = stamp;
+    }
+    // A second profile still negotiating must not be cut short.
+    return waiting ? 0 : sent;
 }
 
 void rootd_iap2_clear_config() {
