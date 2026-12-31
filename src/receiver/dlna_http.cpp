@@ -452,6 +452,13 @@ bool DlnaHttp::start(const std::string& localIPv4, const std::string& pairedPhon
     return true;
 }
 
+int DlnaHttp::idleListener() const {
+    if (!impl_ || !impl_->clients.empty()) return -1;
+    for (const auto& s : impl_->subscriptions)
+        if (s.socket.fd >= 0) return -1;
+    return impl_->listener.fd;
+}
+
 void DlnaHttp::poll() { if (impl_) impl_->step(); }
 void DlnaHttp::stop() { impl_.reset(); }
 uint16_t DlnaHttp::port() const { return impl_ ? impl_->port : 0; }

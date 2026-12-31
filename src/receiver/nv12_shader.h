@@ -1,0 +1,123 @@
+#pragma once
+
+#include <GLES3/gl3.h>
+#include <dlfcn.h>
+
+namespace allplay {
+// One program per private ES3 context. No texture filtering or intermediate
+// RGB565 quantization, even on the edges of the phone's split viewport.
+class Nv12Shader {
+    void* library = nullptr;
+    GLint levels = -1, matrix = -1;
+#define ALLPLAY_GL_FUNCTIONS(X) \
+    X(glCreateProgram) X(glCreateShader) X(glShaderSource) X(glCompileShader) \
+    X(glAttachShader) X(glDeleteShader) X(glLinkProgram) X(glGetProgramiv) X(glUseProgram) \
+    X(glGetUniformLocation) X(glUniform1i) X(glUniform3f) X(glUniform4f) \
+    X(glGenTextures) X(glBindTexture) X(glTexParameteri) X(glDeleteTextures) \
+    X(glGenFramebuffers) X(glBindFramebuffer) X(glFramebufferTexture2D) \
+    X(glCheckFramebufferStatus) X(glGetError) X(glGetString) X(glDisable) \
+    X(glActiveTexture) X(glViewport) X(glDrawArrays) X(glFenceSync) X(glFlush) \
+    X(glClientWaitSync) X(glDeleteSync)
+#define DECLARE(fn) decltype(&::fn) fn = nullptr;
+    ALLPLAY_GL_FUNCTIONS(DECLARE)
+#undef DECLARE
+
+public:
+    Nv12Shader() = default;
+    Nv12Shader(const Nv12Shader&) = delete;
+    ~Nv12Shader() { if (library) dlclose(library); }
+
+    bool load() {
+        library = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);
+        if (!library) return false;
+#define LOAD(fn) if (!(fn = reinterpret_cast<decltype(fn)>(dlsym(library, #fn)))) return false;
+        ALLPLAY_GL_FUNCTIONS(LOAD)
+#undef LOAD
+#undef ALLPLAY_GL_FUNCTIONS
+        return true;
+    }
+    const char* renderer() const {
+        return reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    }
+    bool setup() {
+        const GLuint program = glCreateProgram();
+        auto attach = [&](GLenum type, const char* source) {
+            GLuint shader = glCreateShader(type);
+            glShaderSource(shader, 1, &source, nullptr);
+            glCompileShader(shader);
+            glAttachShader(program, shader);
+            glDeleteShader(shader);
+        };
+        attach(GL_VERTEX_SHADER, R"(#version 300 es
+            void main() {
+                vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+                gl_Position = vec4(2.0 * p - 1.0, 0.0, 1.0);
+            })");
+        attach(GL_FRAGMENT_SHADER, R"(#version 300 es
+            precision highp float;
+            uniform highp sampler2D luma, chroma;
+            uniform vec3 levels;
+            uniform vec4 coeff;
+            out vec4 color;
+            void main() {
+                ivec2 p = ivec2(gl_FragCoord.xy);
+                float y = (texelFetch(luma, p, 0).r - levels.x) * levels.y;
+                vec2 uv = (texelFetch(chroma, p / 2, 0).rg - 128.0 / 255.0) * levels.z;
+                color = vec4(y + coeff.x * uv.y, y + dot(coeff.yz, uv), y + coeff.w * uv.x, 1.0);
+            })");
+        glLinkProgram(program);
+        GLint linked = 0;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        if (!linked) return false;
+        glUseProgram(program);
+        glDisable(GL_DITHER);
+        glUniform1i(glGetUniformLocation(program, "luma"), 0);
+        glUniform1i(glGetUniformLocation(program, "chroma"), 1);
+        levels = glGetUniformLocation(program, "levels");
+        matrix = glGetUniformLocation(program, "coeff");
+        return levels >= 0 && matrix >= 0 && glGetError() == GL_NO_ERROR;
+    }
+
+    template<class Bind>
+    bool texture(GLuint& id, Bind bind) {
+        glGenTextures(1, &id);
+        glBindTexture(GL_TEXTURE_2D, id);
+        bind();
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        return glGetError() == GL_NO_ERROR;
+    }
+    void release(const GLuint planes[2]) { glDeleteTextures(2, planes); }
+
+    bool target(GLuint texture) {
+        GLuint fbo;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+               glGetError() == GL_NO_ERROR;
+    }
+
+    GLsync draw(const GLuint planes[2], int w, int h, bool hd, bool full) {
+        if (full) glUniform3f(levels, 0, 1, 1);
+        else glUniform3f(levels, 16.f/255, 255.f/219, 255.f/224);
+        if (hd) glUniform4f(matrix, 1.5748f, -.187324f, -.468124f, 1.8556f);
+        else glUniform4f(matrix, 1.402f, -.344136f, -.714136f, 1.772f);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, planes[0]);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, planes[1]);
+        glViewport(0, 0, w, h);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
+        return glGetError() == GL_NO_ERROR ? fence : nullptr;
+    }
+    bool complete(GLsync fence, GLuint64 timeoutNs) {
+        if (!fence) return false;
+        auto result = glClientWaitSync(fence, 0, timeoutNs);
+        glDeleteSync(fence);
+        return result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED;
+    }
+};
+} // namespace allplay

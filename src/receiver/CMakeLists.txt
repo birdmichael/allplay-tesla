@@ -9,14 +9,16 @@ add_library(allplay_audio STATIC audio_output.cpp media_route.cpp)
 target_compile_options(allplay_audio PRIVATE -Wall -Wextra)
 target_link_libraries(allplay_audio PUBLIC allplay_core PRIVATE adapter_address PkgConfig::MEDIA PkgConfig::PLAYBACK)
 
-pkg_check_modules(VIDEO_X11 REQUIRED IMPORTED_TARGET libva libva-x11 x11)
+pkg_check_modules(VIDEO_X11 REQUIRED IMPORTED_TARGET libva libva-x11 x11 xcb)
+# Only the build needs these headers. Load the optional drivers on demand.
+pkg_check_modules(DRI_HEADERS REQUIRED egl glesv2 xcb-dri3>=1.13)
 pkg_check_modules(PARK_MEDIA REQUIRED IMPORTED_TARGET libavformat>=60 libavformat<61)
 pkg_check_modules(PARK_CURL REQUIRED IMPORTED_TARGET libcurl>=7.85)
 option(ALLPLAY_USE_SYSTEM_MEDIA "Use host libavformat and curl for local testing only" OFF)
-add_library(native_video STATIC native_video.cpp nv12_rgb565.cpp "${host}/media/ffmpeg_decoder.cpp")
-target_include_directories(native_video PUBLIC "${host}")
+add_library(native_video STATIC native_video.cpp dri3_video.cpp nv12_rgb565.cpp nv12_bgr0.cpp "${host}/media/ffmpeg_decoder.cpp")
+target_include_directories(native_video PUBLIC "${host}" PRIVATE ${DRI_HEADERS_INCLUDE_DIRS})
 target_compile_options(native_video PRIVATE -Wall -Wextra)
-target_link_libraries(native_video PUBLIC allplay_core PkgConfig::MEDIA PkgConfig::VIDEO_X11)
+target_link_libraries(native_video PUBLIC allplay_core PkgConfig::MEDIA PkgConfig::VIDEO_X11 PRIVATE ${CMAKE_DL_LIBS})
 
 # Status page icon, scaled from the full-size artwork.
 add_executable(app_icon_gen app_icon_gen.c)

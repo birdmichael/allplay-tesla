@@ -15,6 +15,7 @@ class NativeVideo {
     std::unique_ptr<State> state;
 public:
     struct Timings {
+        bool dri3 = false;
         int64_t vaSyncUs = 0, vaPutUs = 0, xSyncUs = 0, notifyUs = 0;
     };
     // Negotiated phone image size, independent of the current QtCar window.
@@ -26,11 +27,13 @@ public:
     _XDisplay* parkConnection();
     static unsigned xErrorCount();
     void detach();
+    void releaseSession();
     bool attach(unsigned long window, unsigned long pixmap);
     bool present(const AVFrame* frame, bool fresh, bool split,
                  int64_t arrivalUs = 0, Timings* timings = nullptr,
                  CarplayCodec codec = CARPLAY_CODEC_UNKNOWN);
-    static std::shared_ptr<AVFrame> download(const AVFrame* frame, int cropW = 0, int cropH = 0);
-    static bool convertCropRGB565(const AVFrame* frame, int cropW, int cropH,
-                                  uint8_t* dst, int dstStride);
+    static std::shared_ptr<AVFrame> download(const AVFrame* frame);
+    // The returned planes are borrowed until the next readback or release.
+    bool readback(const AVFrame* frame, int width, int height, AVFrame& nv12);
+    void releaseReadback();
 };

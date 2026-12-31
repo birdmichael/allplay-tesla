@@ -6,7 +6,9 @@
 // pairing and the BlueZ Profile1 NewConnection handshake backed by BSA RFCOMM,
 // so the unmodified rootd settings/reconnect logic can use it on Atom cars.
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "bsa_client.h"
 #include "log.h"
 
@@ -217,12 +219,6 @@ std::string normalize_mac(const std::string &text) {
     return out;
 }
 
-std::string mac_id(const std::string &mac) {
-    std::string out;
-    for (char c : mac) if (c != ':') out.push_back(c);
-    return out;
-}
-
 std::string mac_compact(const std::string &mac) {
     std::string out;
     for (char c : mac) if (c != ':') out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
@@ -280,7 +276,6 @@ std::string g_adapter_name = "Tesla Model 3";
 bool g_adapter_ready = false;
 bool g_powered = true, g_pairable = true, g_discoverable = true;
 std::atomic<bool> g_discovering{false};
-bool g_discovering_emitted = false;
 
 std::map<std::string, std::string> g_profiles;  // uuid(lower) -> path
 std::string g_phone_profile;
@@ -290,7 +285,8 @@ BsaClient g_bsa;
 std::mutex g_bsa_mu;
 std::atomic<bool> g_bsa_busy{false};  // scan/pair/dial owns the controller
 std::atomic<bool> g_scan_wanted{false};
-std::atomic<bool> g_scan_running{false};
+std::mutex g_scan_mu;
+std::condition_variable g_scan_ready;
 std::atomic<bool> g_shutdown{false};
 std::thread g_scan_thread;
 std::atomic<bool> g_pairing{false};
@@ -337,7 +333,7 @@ struct Event {
     std::array<uint8_t, 16> link_key{};
     uint8_t key_type = 0;
     std::string name;
-    int rootd_fd = -1;
+    int rootd_fd = -1, pump_fd = -1;
 };
 
 void push_event(Event ev) {
@@ -490,6 +486,23 @@ Dev &ensure_dev(const std::string &mac) {
     return d;
 }
 
+Props device_changes(const PubState &old, const PubState &now) {
+    Props changed;
+    if (old.paired != now.paired) {
+        for (auto key : {"Paired", "Bonded", "Trusted"})
+            changed.emplace_back(key, Value::Bool(now.paired));
+        changed.emplace_back("UUIDs", now.paired ? Value::StrArray({kPhoneIapUuid}) : Value::StrArray({}));
+    }
+    if (old.connected != now.connected)
+        changed.emplace_back("Connected", Value::Bool(now.connected));
+    if (old.name != now.name) {
+        auto name = Value::Str(now.name.empty() ? "Phone" : now.name);
+        changed.emplace_back("Name", name);
+        changed.emplace_back("Alias", name);
+    }
+    return changed;
+}
+
 void publish_sync() {
     if (!g_adapter_ready) return;
     std::map<std::string, Dev *> want;
@@ -506,9 +519,11 @@ void publish_sync() {
         auto it = g_last_pub.find(kv.first);
         if (it == g_last_pub.end()) {
             emit_interfaces_added(kv.first, kDeviceIface, device_props(d));
-        } else if (it->second.paired != ns.paired || it->second.connected != ns.connected ||
-                   it->second.name != ns.name) {
-            emit_properties_changed(kv.first, kDeviceIface, device_props(d));
+        } else {
+            // A full inventory on disconnect looks like a fresh pairing to
+            // rootd and resets its retry timer. Signal only actual changes.
+            auto delta = device_changes(it->second, ns);
+            if (!delta.empty()) emit_properties_changed(kv.first, kDeviceIface, delta);
         }
         new_last[kv.first] = ns;
     }
@@ -751,11 +766,22 @@ bool ensure_bsa_connected_locked(int attempts) {
     return false;
 }
 
+void controller_idle() {
+    {
+        std::lock_guard<std::mutex> guard(g_scan_mu);
+        g_bsa_busy.store(false);
+    }
+    g_scan_ready.notify_one();
+}
+
 void scan_loop() {
-    while (!g_shutdown.load()) {
-        if (!g_scan_wanted.load() || g_bsa_busy.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(80));
-            continue;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> guard(g_scan_mu);
+            g_scan_ready.wait(guard, [] {
+                return g_shutdown.load() || (g_scan_wanted.load() && !g_bsa_busy.load());
+            });
+            if (g_shutdown.load()) return;
         }
         std::vector<DiscoveredBtDevice> found;
         {
@@ -775,14 +801,15 @@ void scan_loop() {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
     }
-    g_scan_running.store(false);
 }
 
 void start_scan_thread() {
-    g_scan_wanted.store(true);
-    if (g_scan_running.exchange(true)) return;
-    if (g_scan_thread.joinable()) g_scan_thread.join();
-    g_scan_thread = std::thread(scan_loop);
+    {
+        std::lock_guard<std::mutex> guard(g_scan_mu);
+        g_scan_wanted.store(true);
+    }
+    if (!g_scan_thread.joinable()) g_scan_thread = std::thread(scan_loop);
+    g_scan_ready.notify_one();
 }
 
 void stop_scan_thread_flag() { g_scan_wanted.store(false); }
@@ -1043,7 +1070,7 @@ void begin_dial(const std::string &mac, const std::string &path, const std::stri
                 ev.ok = false;
                 ev.err = "socketpair failed";
             } else {
-                start_pump_thread(mac, dial_path, dial_sender, fds[1]);
+                ev.pump_fd = fds[1];
                 ev.rootd_fd = fds[0];
             }
         }
@@ -1116,13 +1143,31 @@ void finish_dial_reply(bool ok, const char *why) {
 
 void handle_dial_done(Event &ev) {
     if (ev.rootd_fd < 0 || !ev.ok) {
-        close(ev.rootd_fd);
-        g_bsa_busy.store(false);
+        if (ev.rootd_fd >= 0) close(ev.rootd_fd);
+        controller_idle();
         LOGE(kTag, "dial %s failed: %s", ev.mac.c_str(), ev.err.c_str());
         finish_dial_reply(false, ev.err.c_str());
         return;
     }
     int fd = ev.rootd_fd;
+    // The main thread must consume DIAL_DONE before a fast hang-up can
+    // enqueue LINK_CLOSED. Keep the controller busy until that event runs.
+    try {
+        start_pump_thread(ev.mac, ev.path, ev.sender, ev.pump_fd);
+    } catch (...) {
+        close(fd);
+        std::lock_guard<std::mutex> lk(g_bsa_mu);
+        g_bsa.close_rfcomm();
+        controller_idle();
+        finish_dial_reply(false, "cannot start RFCOMM pump");
+        return;
+    }
+    if (g_dial_cancel.load() || g_phone_profile.empty()) {
+        g_pump_stop.store(true);
+        close(fd);
+        finish_dial_reply(false, "connection cancelled");
+        return;
+    }
     DBusMessage *nc = dbus_message_new_method_call(
         ev.sender.c_str(), g_phone_profile.c_str(), "org.bluez.Profile1", "NewConnection");
     bool accepted = false;
@@ -1150,7 +1195,6 @@ void handle_dial_done(Event &ev) {
     }
     close(fd);
     if (!accepted) {
-        g_bsa_busy.store(false);
         g_pump_stop.store(true);
         finish_dial_reply(false, "rootd rejected connection");
         return;
@@ -1197,7 +1241,7 @@ void handle_scan_result(Event &ev) {
 
 void handle_pair_done(Event &ev) {
     g_pairing.store(false);
-    g_bsa_busy.store(false);
+    controller_idle();
     Dev &d = ensure_dev(ev.mac);
     d.keep = false;
     if (ev.ok) {
@@ -1243,7 +1287,7 @@ void handle_link_closed(Event &ev) {
             }
         }
     }
-    g_bsa_busy.store(false);
+    controller_idle();
     LOGI(kTag, "RFCOMM link closed for %s", ev.mac.c_str());
 }
 
@@ -1284,17 +1328,6 @@ const Props *props_for_path(const std::string &path, const char *iface, Props &s
         }
     }
     return nullptr;
-}
-
-const char *type_name(int t) {
-    switch (t) {
-        case DBUS_TYPE_BOOLEAN: return "b";
-        case DBUS_TYPE_UINT32: return "u";
-        case DBUS_TYPE_STRING: return "s";
-        case DBUS_TYPE_OBJECT_PATH: return "o";
-        case DBUS_TYPE_ARRAY: return "as";
-        default: return "s";
-    }
 }
 
 void handle_properties_get(DBusMessage *m, const std::string &path) {
@@ -1708,23 +1741,25 @@ int main() {
             next_native = now + (g_adapter_ready ? std::chrono::seconds(3) : std::chrono::milliseconds(800));
             poll_native_adapter();
         }
+        const bool refreshDevices = now >= next_xml || now >= next_connected;
         if (now >= next_xml) {
             next_xml = now + std::chrono::seconds(5);
             load_native_xml();
-            if (g_adapter_ready && !g_discovering.load()) poll_native_connected();
         }
-        if (now >= next_connected) {
-            next_connected = now + std::chrono::seconds(3);
-            if (g_adapter_ready && !g_discovering.load()) poll_native_connected();
-        }
+        if (now >= next_connected) next_connected = now + std::chrono::seconds(3);
+        if (refreshDevices && g_adapter_ready && !g_discovering.load()) poll_native_connected();
         if (!dbus_connection_get_is_connected(g_bus)) {
             LOGE(kTag, "lost system bus");
             break;
         }
     }
     stop_old_pump();
-    g_shutdown.store(true);
-    stop_scan_thread_flag();
+    {
+        std::lock_guard<std::mutex> guard(g_scan_mu);
+        g_shutdown.store(true);
+        stop_scan_thread_flag();
+    }
+    g_scan_ready.notify_one();
     if (g_scan_thread.joinable()) g_scan_thread.join();
     g_bsa.disconnect();
     ::unlink(kReadyMarker);

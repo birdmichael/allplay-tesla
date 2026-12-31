@@ -175,7 +175,7 @@ void RtspServer::stop()
     if (listener_) listener_->stop();
     {
         std::lock_guard<std::mutex> lk(mu_);
-        for (auto& s : connStreams_) s->close();   // wake connection threads blocked in read
+        for (auto& s : connStreams_) s->interruptIo();   // release after the worker returns
     }
     if (acceptThread_.joinable()) acceptThread_.join();
     for (auto& t : connThreads_)

@@ -138,18 +138,25 @@ void AudioStream::deliver(const uint8_t* payload, size_t len, uint32_t sample, u
     }
     if (lastExt_ < nextSeq_) return;   // arrived too late (already played), drop
 
-    pending_[lastExt_] = Pkt{std::vector<uint8_t>(payload, payload + len), sample};
+    // In-order audio goes straight to the decoder. Only a gap requires a
+    // retained payload and a map node. Drain buffered successors as before.
+    auto emit = [&](const uint8_t* data, size_t size, uint32_t stamp) {
+        if (output_) output_->feed(data, size, stamp);
+        std::lock_guard<std::mutex> lock(timingMutex_);
+        timing_ = {stamp, std::chrono::system_clock::now()};
+    };
+    if (lastExt_ == nextSeq_) {
+        emit(payload, len, sample);
+        ++nextSeq_;
+    } else {
+        pending_[lastExt_] = Pkt{std::vector<uint8_t>(payload, payload + len), sample};
+    }
 
     // Skip a gap only when the jitter buffer fills, then drain consecutive packets.
     constexpr size_t kMaxJitter = 8;   // ~170ms (21.3ms per packet for 48kHz AAC)
     while (!pending_.empty() && (pending_.begin()->first == nextSeq_ || pending_.size() > kMaxJitter)) {
         auto it = pending_.begin();
-        if (output_) output_->feed(it->second.payload.data(), it->second.payload.size(), it->second.sample);
-        // Pair the RTP sample and wall time at delivery, not at the next /feedback poll.
-        {
-            std::lock_guard<std::mutex> lock(timingMutex_);
-            timing_ = {it->second.sample, std::chrono::system_clock::now()};
-        }
+        emit(it->second.payload.data(), it->second.payload.size(), it->second.sample);
         nextSeq_ = it->first + 1;
         pending_.erase(it);
     }

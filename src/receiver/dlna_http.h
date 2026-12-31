@@ -19,6 +19,7 @@ public:
     bool start(const std::string& localIPv4, const std::string& pairedPhoneIPv4,
                const std::string& uuid, DlnaRenderer& renderer);
     void poll();
+    int idleListener() const;
     void stop();
     uint16_t port() const;
 

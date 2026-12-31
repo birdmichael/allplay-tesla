@@ -17,7 +17,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include "carplay_controls.h"
+#include "frame_transport.h"
+#include <sys/syscall.h>
+#include <linux/memfd.h>
 #include "carplay_log.h"
 
 static volatile sig_atomic_t stopping;
@@ -45,7 +47,22 @@ static void report(pid_t source, pid_t view, unsigned generation) {
     if (pwrite(STDOUT_FILENO, line, n, 0) != n) perror("write worker status");
 }
 
-static pid_t spawn(char *const argv[], int input, int output, int heartbeat) {
+// Anonymous storage belongs to this receiver generation. On kernels without
+// memfd or space for both frames, workers keep the ordinary byte stream.
+static int frame_storage(void) {
+#ifdef SYS_memfd_create
+    const char *mode = getenv("ALLPLAY_SHARED_FRAMES");
+    if (mode && !strcmp(mode, "0")) return -1;
+    int fd = syscall(SYS_memfd_create, "allplay-frames", MFD_CLOEXEC);
+    if (fd >= 0) {
+        if (!posix_fallocate(fd, 0, CARPLAY_SHARED_BYTES)) return fd;
+        close(fd);
+    }
+#endif
+    return -1;
+}
+
+static pid_t spawn(char *const argv[], int input, int output, int heartbeat, int frames) {
     const pid_t parent = getpid();
     pid_t pid = fork();
     if (pid < 0) perror("fork");
@@ -68,6 +85,11 @@ static pid_t spawn(char *const argv[], int input, int output, int heartbeat) {
         perror("heartbeat fd");
         _exit(126);
     }
+    if (frames >= 0) {
+        char number[16];
+        snprintf(number, sizeof number, "%d", frames);
+        if (!fcntl(frames, F_SETFD, 0)) setenv(CARPLAY_FRAME_FD, number, 1);
+    }
     execv(argv[0], argv);
     perror(argv[0]);
     _exit(127);
@@ -88,9 +110,11 @@ static void release(int *fd) {
     *fd = -1;
 }
 
+enum { DRAIN_BYTES = 65536 };
+
 typedef struct {
     pid_t pid;
-    int video, events;
+    int video, events, frames;
     bool loopback;
     enum { QEMU_VIEW, PREVIEW, HIDDEN_PREVIEW, QTCAR_NATIVE } mode;
     // The demo goes directly to the viewer. For AllPlay keep a complete
@@ -110,7 +134,9 @@ static int start_source(Source *s) {
         (s->frame && fcntl(video[0], F_SETFL, O_NONBLOCK))) {
         perror("source pipes");
     } else {
-        s->pid = spawn(s->frame ? allplay : demo, events[0], video[1], -1);
+        const char *rgb = getenv("ALLPLAY_PIXEL_565");
+        if (native && rgb && !strcmp(rgb, "1")) s->frames = frame_storage();
+        s->pid = spawn(s->frame ? allplay : demo, events[0], video[1], -1, s->frames);
     }
     release(&video[1]);
     release(&events[0]);
@@ -140,8 +166,17 @@ static pid_t start_view(Source *s, int *output, int *heartbeat) {
                           s->mode == HIDDEN_PREVIEW ? "--offscreen" :
                           native ? "--qtcar-native" :
                           s->frame && !preview ? "--allplay" : NULL, NULL};
-        pid = spawn(viewer, s->frame ? video[0] : s->video, s->events, pulse[1]);
+        if (s->frames >= 0) {
+            static unsigned epoch;
+            char value[16];
+            snprintf(value, sizeof value, "%u", epoch++ % CARPLAY_EPOCHS);
+            setenv("ALLPLAY_VIEW_EPOCH", value, 1);
+            setenv("ALLPLAY_FRAME_VERSION", "2", 1);
+        }
+        pid = spawn(viewer, s->frame ? video[0] : s->video, s->events, pulse[1], s->frames);
     }
+    unsetenv("ALLPLAY_VIEW_EPOCH");
+    unsetenv("ALLPLAY_FRAME_VERSION");
     release(&pulse[1]);
     release(&video[0]);
     if (!s->frame) {
@@ -160,7 +195,7 @@ enum { HEALTHY, SOURCE_LOST, VIEW_LOST };
 static int relay(Source *s, int output) {
     const long long deadline = millis() + 100;
     while (!stopping && millis() < deadline) {
-        if (s->size == 4) {
+        if (s->size == 4 && s->used < 4) {
             ssize_t n = read(s->video, s->frame + s->used, 4 - s->used);
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && errno == EAGAIN) {
@@ -175,6 +210,9 @@ static int relay(Source *s, int output) {
             const unsigned flags = s->frame[2] | ((unsigned)s->frame[3] << 8);
             if (s->mode == QTCAR_NATIVE && !s->loopback)
                 width &= ~(carplay_raw_decoder(width) | carplay_frame_codec(width));
+            const bool shared = s->frames >= 0 && (carplay_shared_tag(width) || carplay_color_tag(width));
+            if (shared)
+                width = CARPLAY_WIDE; // Forward only the tag. Leave used == 4.
             const bool native = s->mode == QTCAR_NATIVE && width == CARPLAY_WIDE;
             const bool timed = native && !s->loopback &&
                                (flags & (CARPLAY_TIMED_FRAME >> 16));
@@ -187,13 +225,12 @@ static int relay(Source *s, int output) {
             const char *pixel_565 = getenv("ALLPLAY_PIXEL_565");
             const bool status = timed && !(flags & (CARPLAY_FRESH_FRAME >> 16)) &&
                                 flags == (CARPLAY_STATUS_FRAME >> 16);
-            const bool crop = compact_pipe && !strcmp(compact_pipe, "1") &&
-                              native && (flags & (CARPLAY_SPLIT_FRAME >> 16));
-            const size_t pixel_bytes = (pixel_565 && !strcmp(pixel_565, "1") && !status) ? 2 : 4;
-            s->size = 4 + (crop
-                ? (size_t)CARPLAY_NARROW * CARPLAY_HEIGHT * pixel_bytes
-                : (size_t)width * carplay_frame_height(width, s->mode == QTCAR_NATIVE) * pixel_bytes);
-            s->used = 0;
+            if (!shared) {
+                s->size = 4 + carplay_payload_bytes(width, s->mode == QTCAR_NATIVE,
+                    compact_pipe && !strcmp(compact_pipe, "1"), flags & (CARPLAY_SPLIT_FRAME >> 16),
+                    pixel_565 && !strcmp(pixel_565, "1"), status);
+                s->used = 0;
+            }
             s->sent = 0;
             continue;
         }
@@ -207,6 +244,7 @@ static int relay(Source *s, int output) {
             }
             if (n <= 0) return VIEW_LOST;
             s->sent += (size_t)n;
+            if (s->size == 4 && s->sent == 4) s->used = s->sent = 0;
             continue;
         }
         const size_t remaining = s->size - s->sent;
@@ -230,6 +268,13 @@ static int relay(Source *s, int output) {
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             struct pollfd fd[2] = {{s->video, POLLIN, 0}, {output, POLLOUT, 0}};
+            // poll returns when *either* side is ready. Waiting again on
+            // the ready end spins for a whole core when the other stalls.
+            if (poll(fd, 2, 0) < 0) break;
+            if (fd[1].revents & (POLLERR | POLLHUP | POLLNVAL)) return VIEW_LOST;
+            if (fd[0].revents & POLLIN) fd[0].fd = -1;
+            if (fd[1].revents & POLLOUT) fd[1].fd = -1;
+            if (fd[0].fd < 0 && fd[1].fd < 0) continue;
             if (poll(fd, 2, 100) <= 0) break;
             continue;
         }
@@ -247,7 +292,7 @@ static bool reset_view(Source *s) {
         const long long deadline = millis() + 500;
         while (remaining) {
             if (millis() >= deadline) return false;
-            ssize_t n = read(s->video, s->frame, remaining);
+            ssize_t n = read(s->video, s->frame, remaining > DRAIN_BYTES ? DRAIN_BYTES : remaining);
             if (n > 0) {
                 remaining -= (size_t)n;
                 continue;
@@ -264,6 +309,8 @@ static bool reset_view(Source *s) {
         s->used = 0;
         s->sent = 0;
     }
+    // A shared notification is atomic and has no payload to drain.
+    if (s->used == 4) s->used = s->sent = 0;
     const char cancel[] = "cancel 0 0\n";
     return !fcntl(s->events, F_SETFL, O_NONBLOCK) &&
            write(s->events, cancel, sizeof cancel - 1) == sizeof cancel - 1 &&
@@ -309,7 +356,8 @@ static void stop_pair(pid_t source, pid_t view) {
 }
 
 int main(int argc, char **argv) {
-    Source source = {.video = -1, .events = -1, .mode = QEMU_VIEW};
+    unsetenv(CARPLAY_FRAME_FD);
+    Source source = {.frames = -1, .video = -1, .events = -1, .mode = QEMU_VIEW};
     bool allplay = false, native = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--allplay")) allplay = true;
@@ -372,8 +420,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const off_t log_limit = native ? CARPLAY_LOG_LIMIT : CARPLAY_LAB_LOG_LIMIT;
-    size_t pixels = CARPLAY_WIDE * carplay_frame_height(CARPLAY_WIDE, native);
-    if (allplay && !(source.frame = malloc(4 + pixels * 4))) {
+    if (allplay && !(source.frame = malloc(DRAIN_BYTES))) {
         perror("AllPlay frame");
         return 1;
     }
@@ -385,6 +432,7 @@ int main(int argc, char **argv) {
         const long long start = millis();
         carplay_limit_log(log_limit);
         if (source.pid > 0 && !alive(&source.pid)) {
+            release(&source.frames);
             release(&source.video);
             release(&source.events);
         }
@@ -435,6 +483,7 @@ int main(int argc, char **argv) {
         if (!retained) {
             stop_pair(source.pid, view);
             source.pid = 0;
+            release(&source.frames);
             release(&source.video);
             release(&source.events);
         }
@@ -446,6 +495,7 @@ int main(int argc, char **argv) {
         if (backoff < 16) backoff *= 2;
     }
     stop_pair(source.pid, 0);
+    release(&source.frames);
     release(&source.video);
     release(&source.events);
     free(source.frame);

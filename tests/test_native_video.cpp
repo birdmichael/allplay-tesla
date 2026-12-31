@@ -145,23 +145,24 @@ struct Target {
         return recordSample(pixels);
     }
 
-    bool sample() {
+    bool sample(bool cropped) {
         constexpr int rows = 4;
+        const int visible = cropped ? CARPLAY_NARROW : width;
         auto* image = XGetImage(x, pixmap, 0, (height - rows) / 2,
-                                width, rows, AllPlanes, ZPixmap);
+                                visible, rows, AllPlanes, ZPixmap);
         if (!image) return false;
         std::vector<unsigned long> pixels;
-        pixels.reserve(width * rows);
+        pixels.reserve(visible * rows);
         int bright = 0;
         for (int y = 0; y < rows; ++y) {
-            for (int col = 0; col < width; ++col) {
+            for (int col = 0; col < visible; ++col) {
                 auto rgb = XGetPixel(image, col, y) & 0xffffffUL;
                 if (rgb & 0xe0e0e0UL) ++bright;
                 pixels.push_back(rgb);
             }
         }
         XDestroyImage(image);
-        if (bright < width * rows / 4) return false;
+        if (bright < visible * rows / 4) return false;
         // A hard-coded 1180x1020 blit could pass the center-strip test but
         // leave the wide test pattern's bottom-right color bar untouched.
         if (previous.empty()) {
@@ -169,7 +170,9 @@ struct Target {
             if (!corner) return false;
             const bool painted = (XGetPixel(corner, 0, 0) & 0xffffffUL) != 0;
             XDestroyImage(corner);
-            if (!painted) return false;
+            // A new viewer starts black. DRI3 must leave the invisible
+            // corner black in split mode and paint it again in wide mode.
+            if (painted == cropped) return false;
         }
         return recordSample(pixels);
     }
@@ -189,16 +192,18 @@ int fail(const char* message) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const auto* usage = "usage: test-native-video [--wide] [--hevc] video-test.bin";
-    bool wide = false, hevc = false;
+    const auto* usage = "usage: test-native-video [--wide] [--hevc] [--require-dri3] video-test.bin";
+    bool wide = false, hevc = false, requireDri = false;
     for (int i = 1; i < argc - 1; ++i) {
         if (!wide && !std::strcmp(argv[i], "--wide")) wide = true;
         else if (!hevc && !std::strcmp(argv[i], "--hevc")) hevc = true;
+        else if (!requireDri && !std::strcmp(argv[i], "--require-dri3")) requireDri = true;
         else return fail(usage);
     }
     if (argc < 2 || argv[argc - 1][0] == '-') return fail(usage);
     const char* mode = std::getenv("ALLPLAY_RENDER");
     const bool downloadOnly = mode && !std::strcmp(mode, "download");
+    if (downloadOnly && requireDri) return fail(usage);
     const auto codec = hevc ? core::VideoCodec::HEVC : core::VideoCodec::H264;
     const auto tag = hevc ? CARPLAY_CODEC_HEVC : CARPLAY_CODEC_H264;
     const int width = wide ? 1920 : 1180, height = wide ? 1080 : 1020;
@@ -227,7 +232,7 @@ int main(int argc, char** argv) {
         ++downloads;
         return true;
     };
-    int decoded = 0, presented = 0, notified = 0, previousChanges = 0;
+    int decoded = 0, presented = 0, notified = 0, previousChanges = 0, driFrames = 0;
     std::vector<double> decodeMs, presentMs, totalMs;
     auto start = Clock::now();
     for (int i = 0; i < frames; ++i) {
@@ -245,10 +250,13 @@ int main(int argc, char** argv) {
         auto ready = Clock::now();
         if (!ok || outputs != 1 || decoded != i+1) break;
         const bool split = wide && i >= viewerFrames && i < 2 * viewerFrames;
+        NativeVideo::Timings timing{};
         if (downloadOnly) {
             if (!download()) break;
         } else {
-            if (!video.present(last.get(), true, split, 0, nullptr, tag)) break;
+            if (!video.present(last.get(), true, split, 0, &timing, tag)) break;
+            if (timing.dri3) ++driFrames;
+            else if (requireDri) return fail("DRI3 inactive or fell back");
             ++presented;
         }
         auto shown = Clock::now();
@@ -261,7 +269,7 @@ int main(int argc, char** argv) {
         presentMs.push_back(Ms(shown-ready).count());
         totalMs.push_back(Ms(Clock::now()-before).count());
         if ((i+1) % sampleInterval == 0 &&
-            !(downloadOnly ? target.sampleDownload(*copy) : target.sample())) break;
+            !(downloadOnly ? target.sampleDownload(*copy) : target.sample(split && timing.dri3))) break;
         if ((i+1) % viewerFrames == 0) {
             const int changes = target.changed - previousChanges;
             std::printf("viewer frames=%d-%d changes=%d\n", i+2-viewerFrames, i+1, changes);
@@ -276,10 +284,10 @@ int main(int argc, char** argv) {
     if (!downloadOnly && last->hw_frames_ctx) download();
     const bool downloaded = downloads == (downloadOnly ? frames : 1);
     std::printf("va_frames=%d direct=%d notified=%d samples=%d changed=%d download=%s %dx%d "
-                "codec=%s downloads=%d\n",
+                "codec=%s downloads=%d dri3_frames=%d\n",
                 decoded, presented, notified, target.samples, target.changed,
                 downloaded ? "ok" : "failed", copy ? copy->width : 0, copy ? copy->height : 0,
-                hevc ? "hevc" : "h264", downloads);
+                hevc ? "hevc" : "h264", downloads, driFrames);
     report("decode", decodeMs);
     report(downloadOnly ? "download" : "present", presentMs);
     report(downloadOnly ? "decode_to_download" : "decode_to_notification", totalMs);

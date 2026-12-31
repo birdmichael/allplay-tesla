@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -313,6 +314,14 @@ bool DlnaSsdp::start(const std::string& localIPv4, unsigned ifindex,
 
 void DlnaSsdp::poll() {
     if (state_) state_->poll();
+}
+
+void DlnaSsdp::waitForActivity(int listener, int timeoutMs) const {
+    if (!state_ || listener < 0) return;
+    // The next renderer tick bounds the delay of asynchronous announcements.
+    pollfd fds[] = {{listener, POLLIN, 0}, {state_->localSocket, POLLIN, 0},
+                    {state_->groupSocket, POLLIN, 0}};
+    ::poll(fds, 3, timeoutMs);
 }
 
 void DlnaSsdp::stop() {

@@ -123,7 +123,7 @@ cmake --install build/hosted-2026.2.11 --prefix "$PWD/build/hosted-2026.2.11/pac
 
 目标平台为 Linux x86-64，参考固件为 QtCar 2026.26.200.11。
 
-- **macOS** 默认使用 Docker。首次运行时会按 [Dockerfile](Dockerfile) 构建 Ubuntu 24.04 工具链镜像 `local/allplay-tesla:native`，需要联网。之后以只读方式挂载源码和 Qt 头文件，在断网容器内编译。
+- **macOS** 默认使用 Docker。首次运行时会按 [Dockerfile](Dockerfile) 构建 Ubuntu 24.04 工具链镜像 `local/allplay-tesla:native`，需要联网。旧缓存缺少图形开发包时，构建脚本会单独使用 `local/allplay-tesla:native-dri3`，保留旧镜像。之后以只读方式挂载源码和 Qt 头文件，在断网容器内编译。
 - **Linux x86-64** 默认使用本机工具链，依赖包见 [Dockerfile](Dockerfile)。
 
 所有构建目录都在项目的 `build/` 下。切换 `--docker` 和 `--native` 时请分开使用缓存，例如 `--build-dir host` 对应 `build/host/`。
@@ -532,10 +532,10 @@ SSDP 组播仅开放目的地址 `239.255.255.250` 的 UDP 1900，出站源端�
 
 直显失败时先回读硬解帧。H.264 硬解失败后可用原有参数和关键帧恢复软解。HEVC 硬解失败后，接收器在下一次 `/feedback` 回应后关闭一次控制连接，让手机重新协商 H.264。重连会中断当前音视频，是否自动重连取决于手机。收到新的 `avcC` 前不会把 HEVC 数据送入 H.264 解码器。普通投屏的软解状态持续到接收器进程重启。驻车播放器保留独立的 VA-API 引用，仍要求硬解。
 
-在 Linux 测试构建中可单独运行以下三项 CTest 检查，无需 GPU。生成样片需要带 libx265 的 FFmpeg 命令行工具。
+在 Linux 测试构建中可单独运行以下 CTest 检查，无需 GPU。`nv12-shader` 使用 Mesa 软件渲染器核对实际着色器的颜色和裁切。生成样片需要带 libx265 的 FFmpeg 命令行工具。
 
 ```sh
-ctest --test-dir build/tests -R '^(vaapi-device|screen-negotiation|screen-decoder)$' --output-on-failure
+ctest --test-dir build/tests -R '^(nv12-shader|vaapi-device|screen-negotiation|screen-decoder)$' --output-on-failure
 cmake --build build/tests --target test-native-video
 python3 tests/test_allplay_gpu.py --wide --hevc build/tests/hevc.bin
 ```
@@ -544,14 +544,17 @@ python3 tests/test_allplay_gpu.py --wide --hevc build/tests/hevc.bin
 
 ```sh
 ./test-native-video --wide --hevc hevc.bin
+./test-native-video --wide --hevc --require-dri3 hevc.bin
 ALLPLAY_RENDER=download ./test-native-video --wide --hevc hevc.bin
 ```
+
+加上 `--require-dri3` 后，180 帧中任何一帧未走 DRI3 都会报错。测试会重建两次显示端并检查半屏裁切。离屏测试只验证解码、像素和通知。实车流畅度还需要在投屏时结合显示端的延迟、长帧和跳帧统计判断。
 
 ### 全屏、设置按钮和调试框同步闪烁
 
 QtCar 通过 XDamage 监听 AllPlay 窗口。旧版逐次把视频、按钮和调试框画到窗口，宿主在第一次更新后取图就会看到三者同时消失。只检查绘制结束后的截图容易漏掉这个中间状态。
 
-[carplay-view](src/view/carplay_view.c) 在 X 服务器上复用一张与窗口同尺寸的 RGB Pixmap，尺寸变化时重建。直显和管道视频都先在这里合成画面、留白、按钮和调试框，再用一次 `PictOpSrc` 写入窗口。代价是每帧多一次服务器端复制。静止画面下，调试框每次刷新都从缓存的干净底图合成，只提交右上角区域。直显模式下单独更新视频下方的按钮时，只提交新旧按钮覆盖的区域。这两种局部刷新都不读取接收器可能正在改写的共享视频。
+[carplay-view](src/view/carplay_view.c) 在普通 32 位管道模式下复用一张与窗口同尺寸的 RGB Pixmap，在上面合成画面、留白、按钮和调试框，再用一次 `PictOpSrc` 写入窗口。静止画面下，调试框从缓存的底图合成，只提交右上角区域。Atom 的 `ALLPLAY_PIXEL_565=1` 模式支持自适应色深，直接绘制到窗口，省去整窗合成缓存及其复制。该模式下的调试框与按钮可以独立产生窗口更新。
 
 在装有 `libxdamage1` 的 Linux 测试环境运行以下命令。[显示测试](tests/test_carplay_view.py) 使用 `XDamageReportRawRectangles` 检查模拟直显帧和静止时的调试框刷新各触发一次窗口更新，并确认提前改写共享视频不会改变调试框底图。缺少该库时会跳过这项检查。
 
@@ -559,9 +562,32 @@ QtCar 通过 XDamage 监听 AllPlay 窗口。旧版逐次把视频、按钮和�
 xvfb-run -a -s '-screen 0 1920x1200x24' python3 tests/test_carplay_view.py build/tests/bin/carplay-view
 ```
 
+### Atom 视频色深、传输和资源用量
+
+默认保留 1920×1080 画布、1180×1020 可见半屏区域和最高 60 FPS。i915 + i965 上的 8 位 NV12 帧优先尝试 [DRI3 直显](src/receiver/dri3_video.cpp)。它需要 DRI3 1.2、Intel 硬件 GLES 3 和支持 DMA-BUF 修饰符的 EGL。图形库按需加载。使用 [着色器](src/receiver/nv12_shader.h) 按帧选择 BT.601 或 BT.709 以及视频或全范围。半屏只绘制左上方可见区域，不缩放文字。日志 `path=dri3-egl` 表示已成功提交。
+
+GPU 路径复用一张 BGRA 输出图，1920×1080 在先前的 i965 离屏测试中占约 7.97 MiB。该数值只包含输出缓冲，驱动、上下文和显示端另计。固定解码池最多缓存 8 组纹理视图，换池时清空。每次只提交一帧。提交 GPU 绘制后立即向 X11 排队复制到显示端 Pixmap，利用 i915 的 DMA-BUF 隐式同步保证读写顺序。随后等待 GPU 同步对象最多 45 ms，复制请求和同步都成功后才通知显示端。同步、导入或复制失败时当帧回退。预热后连续三帧绘制和复制超过 33.33 ms 时，从下一帧起回退。同一显示端不重复初始化。该阈值用于防止连续长帧，不能保证 60 FPS。
+
+未采用 DRI3 时尝试原有 VAAPI 直显。i965 首次绑定先使用显示端的 Pixmap。重新绑定时使用接收器自己的 Pixmap，按需分配，失败时释放。日志 `stage=sync/put/notify` 分别表示等待解码表面、提交图像和通知显示端。直显失败仍可保留硬解。
+
+回读路径复用一块 NV12 图像。全屏与半屏尺寸切换、会话结束或恢复直显时释放旧映射。接收器和显示端共用一个匿名 memfd，合计 7.91 MiB。它可以容纳两个 RGB565 帧，或一个具有 24 位有效颜色的 BGR0 帧。只有显示端确认 X11 已读完数据，接收器才会复用相应的空间。重启查看器后，上一代的通知和确认失效。
+
+| 启动环境变量 | 默认值 | 行为 |
+|---|---|---|
+| `ALLPLAY_DRI3` | `auto` | 默认与 `1` 均要求 i965 和完整硬件能力。设为 `0` 跳过 DRI3。`ALLPLAY_COLOR=565` 也会跳过 DRI3。 |
+| `ALLPLAY_SHARED_FRAMES` | `1` | 设为 `0` 仅使用普通管道，便于比较或回退。 |
+| `ALLPLAY_XSHM` | `1` | 本地 X11 支持 MIT-SHM 1.2、文件描述符传递和相应客户端库时，直接从已有缓冲区上传。设为 `0` 使用 XPutImage。 |
+| `ALLPLAY_COLOR` | `auto` | 协商成功后，优先使用每通道 8 位颜色。设为 `565` 保持原有的抖动 RGB565 回读。 |
+
+回读路径的自动色深模式会观察回读或颜色转换开始到查看器确认的时间。单帧超过 50 ms，或连续三帧超过 16.67 ms 时，会切回双缓冲 RGB565，10 秒后再试。快速帧会抵消偶发超时。共享区忙、旧组件未协商或 MIT-SHM 不可用时，保持原分辨率的兼容路径。切换不改变编码器帧率上限。共享帧调度最多主动等待 2 ms，触摸会提前唤醒。应用 CPU、X Server CPU 和 GPU 负载应分别观察。
+
+排查时查看 `supervisor.log` 中的 `upload`、`color`、`shared_frames` 与 `color_frames`。共享模式的 `pipe_ms` 仅测量通知提交。观察显示延迟还要看查看器的 `local_ms_p50/p95/max`，其中不含手机编码和面板扫描。对比同一视频时，记录三个进程的 CPU 时间与 PSS，避免按 RSS 重复计算共享页。
+
+运行 `ctest -R '^(frame-relay|frame-display.*|nv12-.*|vaapi-device|video_pacing|event-controls)$' --output-on-failure`。显示测试需要 Xvfb 和 xdotool。高色深用例会在不支持 AttachFd 的服务器上跳过，需单独确认该项执行成功。
+
 ### 版本配套
 
-升级时请一起更新 `restart_media.sh`、`allplay-usb`、`allplay-rootd`、`carplay-allplay`、`carplay-supervisor` 和 `carplay-view`。原生模式下，接收器通过帧头或 X11 消息传递视频编码和解码方式。旧版 supervisor 不支持转发新的帧头标记。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。
+升级时请一起更新 `restart_media.sh`、`allplay-usb`、`allplay-btbridge`、`allplay-rootd`、`carplay-allplay`、`carplay-supervisor` 和 `carplay-view`。原生模式下，接收器通过帧头或 X11 消息传递视频编码和解码方式。旧版 supervisor 不支持转发新的帧头标记。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。
 
 ## 代码结构
 

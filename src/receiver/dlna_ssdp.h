@@ -19,6 +19,7 @@ public:
                const std::string& pairedPhoneIPv4, const std::string& uuid,
                uint16_t httpPort);
     void poll();
+    void waitForActivity(int listener, int timeoutMs) const;
     void stop();
 
 private:

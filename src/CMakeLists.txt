@@ -18,7 +18,7 @@ add_executable(carplay-view view/carplay_view.c view/settings.c rootd/rootd_devi
 target_include_directories(carplay-view PRIVATE common rootd)
 target_compile_definitions(carplay-view PRIVATE DEVICES_VIEW_ONLY ALLPLAY_PRESENT_CLOCK
     ALLPLAY_VERSION="${PROJECT_VERSION}")
-target_link_libraries(carplay-view PRIVATE adapter_address PkgConfig::XRENDER PkgConfig::XCB PkgConfig::CAIRO)
+target_link_libraries(carplay-view PRIVATE ${CMAKE_DL_LIBS} adapter_address PkgConfig::XRENDER PkgConfig::XCB PkgConfig::CAIRO)
 
 set(programs allplay-rootd allplay-usb allplay-btbridge carplay-allplay carplay-supervisor carplay-view)
 foreach(program IN LISTS programs)

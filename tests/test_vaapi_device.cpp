@@ -1,11 +1,14 @@
 // Exercise the production device and display selection without a GPU or X server.
 #include "native_video.h"
+#include "dri3_video.h"
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <unistd.h>
 extern "C" {
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
 #include <va/va_x11.h>
 }
 
@@ -17,6 +20,11 @@ constexpr auto i965 = "Intel i965 driver for Intel(R) Broxton - 2.4.1";
 constexpr auto iHD = "Intel iHD driver for Intel(R) Gen Graphics - 23.4.3";
 const char *driver = nullptr, *vendor = nullptr;
 int opened = 0, active = 0, presents = 0;
+int copies = 0, notices = 0;
+int buffers = 0, maps = 0, backingCount = 0;
+bool mapFailed = false, downloadFailed = false;
+alignas(64) unsigned char planes[4096];
+bool acceptViewer = false, acceptBacking = false;
 enum class Hevc { Absent, EncodeOnly, Decode };
 Hevc hevc = Hevc::Absent;
 }
@@ -41,10 +49,11 @@ int XCloseDisplay(Display *) { return 0; }
 XErrorHandler XSetErrorHandler(XErrorHandler) { return nullptr; }
 Atom XInternAtom(Display *, const char *, Bool) { return 1; }
 int XSync(Display *, Bool) { return 1; }
-// attach() allocates its own backing pixmap even for the first viewer.
+// The first i965 target should not need a second pixmap.
 // Keep the fake Display out of Xlib during both setup and teardown.
 Pixmap XCreatePixmap(Display *, Drawable root, unsigned width, unsigned height, unsigned depth) {
     assert(root == 1 && width == 1920 && height == 1080 && depth == 24);
+    ++backingCount;
     return 4;
 }
 GC XCreateGC(Display *, Drawable drawable, unsigned long mask, XGCValues *values) {
@@ -57,6 +66,7 @@ int XFreeGC(Display *, GC gc) {
 }
 int XFreePixmap(Display *, Pixmap pixmap) {
     assert(pixmap == 4);
+    --backingCount;
     return 1;
 }
 Status XGetWindowAttributes(Display *, Window, XWindowAttributes *attr) {
@@ -94,16 +104,87 @@ VAStatus vaQueryConfigEntrypoints(VADisplay, VAProfile profile, VAEntrypoint *en
     *n = hevc == Hevc::Decode ? 2 : 1;
     return VA_STATUS_SUCCESS;
 }
+VAStatus vaCreateImage(VADisplay, VAImageFormat *fmt, int w, int h, VAImage *image) {
+    assert(!buffers && !maps && fmt->fourcc == VA_FOURCC_NV12);
+    ++buffers;
+    image->format = *fmt;
+    image->num_planes = 2;
+    image->width = w;
+    image->height = h;
+    image->pitches[0] = image->pitches[1] = 64;
+    image->offsets[0] = 64;
+    image->offsets[1] = 64 + h * 64;
+    image->data_size = sizeof planes;
+    return VA_STATUS_SUCCESS;
+}
+VAStatus vaDestroyImage(VADisplay, VAImageID) {
+    assert(!maps && buffers == 1);
+    --buffers;
+    return VA_STATUS_SUCCESS;
+}
+VAStatus vaMapBuffer(VADisplay, VABufferID, void **data) {
+    if (mapFailed) return VA_STATUS_ERROR_OPERATION_FAILED;
+    assert(!maps && buffers == 1);
+    ++maps;
+    *data = planes;
+    return VA_STATUS_SUCCESS;
+}
+VAStatus vaUnmapBuffer(VADisplay, VABufferID) {
+    assert(maps == 1);
+    --maps;
+    return VA_STATUS_SUCCESS;
+}
+VAStatus vaGetImage(VADisplay, VASurfaceID, int, int, unsigned, unsigned, VAImageID) {
+    return downloadFailed ? VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
+}
 VAStatus vaSyncSurface(VADisplay, VASurfaceID) { return VA_STATUS_SUCCESS; }
-VAStatus vaPutSurface(VADisplay, VASurfaceID, Drawable, short, short, unsigned short,
+VAStatus vaPutSurface(VADisplay, VASurfaceID, Drawable target, short, short, unsigned short,
                       unsigned short, short, short, unsigned short, unsigned short,
                       VARectangle *, unsigned, unsigned) {
     ++presents;
-    return VA_STATUS_ERROR_UNIMPLEMENTED;
+    if (target == 3) return acceptViewer ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_UNKNOWN;
+    assert(target == 4);
+    return acceptBacking ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_UNIMPLEMENTED;
+}
+int XCopyArea(Display *, Drawable src, Drawable dst, GC, int, int, unsigned, unsigned, int, int) {
+    assert(src == 4 && dst == 3);
+    ++copies;
+    return 1;
+}
+Status XSendEvent(Display *, Window win, Bool, long, XEvent *event) {
+    assert(win == 2 && event->xclient.data.l[0] == 3);
+    ++notices;
+    return 1;
+}
+}
+
+// Replace only the GPU backend. Exercise real selection, notification,
+// geometry, teardown and same-frame fallback on the mocked VA device.
+static int sessions, openedDri, draws, drawWidth, drawHeight;
+static bool canOpen = true, canDraw = true, fenceLost = false, slow = false;
+namespace allplay {
+struct Dri3Video::State {};
+Dri3Video::Dri3Video() { ++sessions; }
+Dri3Video::~Dri3Video() { --sessions; }
+bool Dri3Video::open(Display*, VADisplay, unsigned long root, int w, int h) {
+    assert(root == 1 && w == 1920 && h == 1080);
+    ++openedDri;
+    return canOpen;
+}
+Dri3Video::Result Dri3Video::present(const AVFrame& f, unsigned long target, int w, int h) {
+    assert(target == 3 && f.width >= w && f.height >= h);
+    ++draws;
+    drawWidth = w;
+    drawHeight = h;
+    if (fenceLost) return Result::FenceFailed;
+    if (slow) usleep(35000);
+    return canDraw ? Result::Presented : Result::ImportFailed;
 }
 }
 
 int main() {
+    unsetenv("ALLPLAY_COLOR");
+    unsetenv("ALLPLAY_DRI3");
     auto probe = [](const char *drm, const char *va, bool usable) {
         driver = drm;
         vendor = va;
@@ -145,6 +226,104 @@ int main() {
     assert(!output.present(&frame, true, false));
     assert(!output.present(&frame, true, false));
     assert(presents == 1 && output.device() && output.supportsHevc());
+    assert(backingCount == 0);
+    AVHWFramesContext context{};
+    context.sw_format = AV_PIX_FMT_NV12;
+    context.device_ctx = reinterpret_cast<AVHWDeviceContext*>(output.device()->data);
+    frames.data = reinterpret_cast<uint8_t*>(&context);
+    AVFrame raw{};
+    frame.colorspace = AVCOL_SPC_BT709;
+    assert(output.readback(&frame, 32, 16, raw));
+    assert(raw.data[0] == planes + 64 && raw.data[1] == planes + 17 * 64);
+    assert(raw.colorspace == AVCOL_SPC_BT709 && raw.linesize[0] == 64);
+    assert(output.readback(&frame, 32, 16, raw) && maps == 1);
+    assert(output.readback(&frame, 16, 8, raw) && raw.width == 16);
+    mapFailed = true;
+    assert(!output.readback(&frame, 32, 16, raw) && !maps && !buffers);
+    mapFailed = false;
+    downloadFailed = true;
+    assert(!output.readback(&frame, 32, 16, raw) && !maps && !buffers);
+    downloadFailed = false;
+    assert(output.readback(&frame, 32, 16, raw));
+    output.releaseReadback();
+    assert(!maps && !buffers);
+    vendor = i965;
+    acceptViewer = acceptBacking = true;
+    NativeVideo direct(1920, 1080);
+    assert(direct.attach(2, 3) && direct.present(&frame, true, false));
+    assert(presents == 2 && !copies && notices == 1 && !backingCount);
+    // A restarted viewer may get the original XIDs. Use the backing drawable.
+    assert(direct.attach(2, 3) && direct.present(&frame, true, false));
+    assert(presents == 3 && copies == 1 && notices == 2);
+    acceptViewer = false;
+    NativeVideo fallback(1920, 1080);
+    assert(fallback.attach(2, 3) && fallback.present(&frame, true, false));
+    assert(presents == 5 && copies == 2 && notices == 3);
+    assert(fallback.present(&frame, true, false) && presents == 6 && copies == 3);
+    assert(!openedDri); // Other VA devices must not enter the import path.
+    acceptViewer = true;
+    NativeVideo gpu(1920, 1080);
+    context.device_ctx = reinterpret_cast<AVHWDeviceContext*>(gpu.device()->data);
+    NativeVideo::Timings time{};
+    const int submitted = notices;
+    assert(gpu.attach(2, 3) && gpu.present(&frame, true, false, 0, &time));
+    assert(time.dri3 && sessions == 1 && openedDri == 1 && draws == 1 && presents == 6);
+    assert(drawWidth == 1920 && drawHeight == 1080 && notices == submitted + 1);
+    assert(gpu.present(&frame, true, true));
+    assert(drawWidth == 1180 && drawHeight == 1020);
+    frame.width = 1188;
+    frame.height = 1028;
+    assert(gpu.present(&frame, true, true));
+    assert(drawWidth == 1180 && drawHeight == 1020 && draws == 3 && openedDri == 1);
+    gpu.releaseSession();
+    assert(!sessions);
+    frame.width = 1920;
+    frame.height = 1080;
+    canDraw = false;
+    assert(gpu.present(&frame, true, false, 0, &time));
+    assert(!time.dri3 && openedDri == 2 && draws == 4 && !sessions && presents == 7);
+    assert(notices == submitted + 4);
+    assert(gpu.present(&frame, true, false) && openedDri == 2 && presents == 8);
+    canOpen = false;
+    assert(gpu.attach(2, 3) && gpu.present(&frame, true, false));
+    assert(!sessions && openedDri == 3 && draws == 4 && presents == 9);
+    canDraw = canOpen = true;
+    setenv("ALLPLAY_DRI3", "0", 1);
+    assert(gpu.attach(2, 3) && gpu.present(&frame, true, false));
+    unsetenv("ALLPLAY_DRI3");
+    setenv("ALLPLAY_COLOR", "565", 1);
+    assert(gpu.attach(2, 3) && gpu.present(&frame, true, false));
+    unsetenv("ALLPLAY_COLOR");
+    assert(openedDri == 3 && presents == 11);
+    assert(gpu.attach(2, 3) && gpu.present(&frame, true, false) && sessions == 1);
+    // Simulate a fence timeout with an actual refcounted FFmpeg frame.
+    AVFrame* pending = av_frame_alloc();
+    assert(pending);
+    pending->format = frame.format;
+    pending->width = frame.width;
+    pending->height = frame.height;
+    pending->hw_frames_ctx = av_buffer_alloc(sizeof context);
+    pending->buf[0] = av_buffer_alloc(1);
+    assert(pending->hw_frames_ctx && pending->buf[0]);
+    std::memcpy(pending->hw_frames_ctx->data, &context, sizeof context);
+    fenceLost = true;
+    assert(gpu.present(pending, true, false) && !sessions);
+    assert(av_buffer_get_ref_count(pending->buf[0]) == 2);
+    gpu.detach();
+    assert(av_buffer_get_ref_count(pending->buf[0]) == 2);
+    gpu.releaseSession();
+    assert(av_buffer_get_ref_count(pending->buf[0]) == 1);
+    av_frame_free(&pending);
+    assert(!sessions);
+    // Three consecutive slow submissions switch the *next* frame. A fast
+    // submission in between must cancel the previous streak.
+    fenceLost = false;
+    assert(gpu.attach(2, 3) && gpu.present(&frame, true, false));
+    for (bool late : {true, true, false, true, true, true}) {
+        slow = late;
+        assert(gpu.present(&frame, true, false, 0, &time) && time.dri3);
+    }
+    assert(!sessions && gpu.present(&frame, true, false, 0, &time) && !time.dri3);
     setenv("ALLPLAY_RENDER", "download", 1);
     NativeVideo download(1920, 1080);
     assert(download.device() && download.supportsHevc() && !download.attach(2, 3));

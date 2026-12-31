@@ -75,7 +75,8 @@ void DlnaService::run(const core::airplay::Receiver& rx, ParkPlayer& player, Par
         nextLog = Clock::now() + 30s;
     };
     while (!closing) {
-        std::this_thread::sleep_for(50ms);
+        std::this_thread::sleep_for(150ms);
+        if (closing) break;
         const auto permission = player.permissionGeneration();
         const auto connection = rx.controlsGeneration();
         if (!permission || !connection || Clock::now() < retry) continue;
@@ -116,7 +117,12 @@ void DlnaService::run(const core::airplay::Receiver& rx, ParkPlayer& player, Par
             }
             ssdp.poll();
             http.poll();
-            std::this_thread::sleep_for(10ms);
+            const int listener = http.idleListener();
+            if (listener < 0) std::this_thread::sleep_for(10ms);
+            else {
+                const auto ms = std::chrono::ceil<std::chrono::milliseconds>(tick - Clock::now());
+                if (ms.count() > 0) ssdp.waitForActivity(listener, int(ms.count()));
+            }
         }
         // Also discard SetAVTransportURI, queued tracks and subscriptions
         // across even a brief permission loss or peer change.

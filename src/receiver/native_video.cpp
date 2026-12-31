@@ -1,5 +1,5 @@
 #include "native_video.h"
-#include "nv12_rgb565.h"
+#include "dri3_video.h"
 
 extern "C" {
 #include <libavutil/hwcontext.h>
@@ -9,6 +9,7 @@ extern "C" {
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -48,8 +49,13 @@ void flushCpuCache(void* data, size_t bytes) {
     auto start = reinterpret_cast<uintptr_t>(data) & ~uintptr_t(63);
     auto end = reinterpret_cast<uintptr_t>(data) + bytes;
 #if defined(__x86_64__) || defined(__i386__)
-    for (auto p = start; p < end; p += 64)
-        __asm__ __volatile__("clflushopt (%0)" :: "r"(p) : "memory");
+    if (__builtin_cpu_supports("clflushopt")) {
+        for (auto p = start; p < end; p += 64)
+            __asm__ __volatile__("clflushopt (%0)" :: "r"(p) : "memory");
+    } else {
+        for (auto p = start; p < end; p += 64)
+            __asm__ __volatile__("clflush (%0)" :: "r"(p) : "memory");
+    }
     __asm__ __volatile__("mfence" ::: "memory");
 #else
     (void)start;
@@ -98,18 +104,44 @@ struct NativeVideo::State {
     Window window = None;
     Pixmap pixmap = None;
     // A replacement X client can get the exact XID of the previous viewer.
-    // VA may still associate that ID with the old drawable. Keep the first
-    // binding zero-copy, then give VA a destination owned by this connection.
-    bool usedViewerDrawable = false;
+    // Only the first binding may target the viewer drawable directly.
+    bool firstBinding = true;
+    bool viewerTarget = false;
     Pixmap backing = None;
     GC copy = nullptr;
+    std::unique_ptr<allplay::Dri3Video> dri;
+    AVFrame* stalled = nullptr;
+    bool tryDri = false;
+    unsigned slowFrames = 0;
+    VAImage readImage{};
+    void* mapped = nullptr;
+    void releaseBacking() {
+        if (copy) XFreeGC(x, copy);
+        if (backing) XFreePixmap(x, backing);
+        copy = nullptr;
+        backing = None;
+    }
+    bool ensureBacking(Window root) {
+        if (backing) return true;
+        const unsigned errors = xErrors.load();
+        backing = XCreatePixmap(x, root, width, height, 24);
+        XGCValues values{};
+        values.graphics_exposures = False;
+        if (backing) copy = XCreateGC(x, backing, GCGraphicsExposures, &values);
+        XSync(x, False);
+        if (backing && copy && errors == xErrors.load()) return true;
+        releaseBacking();
+        return false;
+    }
+    Window root = None;
     bool reported = false;
     XErrorHandler previous = nullptr;
     ~State() {
+        dri.reset();
+        av_frame_free(&stalled);
         av_buffer_unref(&ref);
         if (x) {
-            if (copy) XFreeGC(x, copy);
-            if (backing) XFreePixmap(x, backing);
+            releaseBacking();
             XCloseDisplay(x);
             XSetErrorHandler(previous);
         }
@@ -137,7 +169,7 @@ NativeVideo::NativeVideo(int width, int height) : state(new State(width, height)
         s.notify = XInternAtom(s.x, "_ALLPLAY_FRAME_V1", False);
 }
 
-NativeVideo::~NativeVideo() = default;
+NativeVideo::~NativeVideo() { releaseReadback(); }
 AVBufferRef* NativeVideo::device() const { return state->ref; }
 unsigned NativeVideo::xErrorCount() { return xErrors.load(); }
 
@@ -164,10 +196,22 @@ Display* NativeVideo::parkConnection() {
     return state->x;
 }
 
+void NativeVideo::releaseSession() {
+    releaseReadback();
+    state->dri.reset();
+    av_frame_free(&state->stalled);
+    state->slowFrames = 0;
+}
+
 void NativeVideo::detach() {
+    // Viewer restarts may occur before the decoder session has ended.
+    state->dri.reset();
+    state->slowFrames = 0;
+    state->tryDri = false;
     state->window = None;
     state->pixmap = None;
     state->reported = false;
+    state->releaseBacking();
 }
 
 bool NativeVideo::attach(unsigned long window, unsigned long pixmap) {
@@ -187,23 +231,17 @@ bool NativeVideo::attach(unsigned long window, unsigned long pixmap) {
         root != attributes.root || depth != 24 ||
         width != unsigned(s.width) || height != unsigned(s.height))
         return false;
-    if (!s.backing) {
-        s.usedViewerDrawable = true;
-        const unsigned errors = xErrors.load();
-        Pixmap backing = XCreatePixmap(s.x, root, width, height, depth);
-        XGCValues values{};
-        values.graphics_exposures = False;
-        GC copy = XCreateGC(s.x, backing, GCGraphicsExposures, &values);
-        XSync(s.x, False);
-        if (!backing || !copy || errors != xErrors.load()) {
-            if (copy) XFreeGC(s.x, copy);
-            if (backing) XFreePixmap(s.x, backing);
-            std::fputs("AllPlay VAAPI rebind failed, using raw output\n", stderr);
-            return false;
-        }
-        s.backing = backing;
-        s.copy = copy;
-    }
+    s.root = root;
+    // i965 can reject a backing drawable even though decoding succeeded.
+    // Try the original viewer pixmap once, then use our own on replacement.
+    const char *vendor = vaQueryVendorString(s.va);
+    const bool i965 = vendor && !std::strncmp(vendor, "Intel i965 driver", 17);
+    s.viewerTarget = s.firstBinding && i965;
+    const auto* mode = std::getenv("ALLPLAY_DRI3");
+    const auto* color = std::getenv("ALLPLAY_COLOR");
+    s.tryDri = i965 && (!mode || !std::strcmp(mode, "auto") || !std::strcmp(mode, "1")) &&
+               (!color || std::strcmp(color, "565"));
+    s.firstBinding = false;
     s.window = window;
     s.pixmap = pixmap;
     return true;
@@ -236,26 +274,71 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
         return elapsed.count();
     };
     auto status = vaSyncSurface(s.va, id);
-    if (timings) timings->vaSyncUs = elapsedUs();
-    if (status == VA_STATUS_SUCCESS) {
-        status = vaPutSurface(s.va, id, s.backing ? s.backing : s.pixmap,
-                              0, 0, frame->width, frame->height,
-                              0, 0, width, height, nullptr, 0, flags);
-        if (status == 18 && s.backing) {
-            // iHD can briefly report the decoded surface or target as busy.
-            for (int attempt = 0; attempt < 4 && status == 18; ++attempt) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                status = vaPutSurface(s.va, id, s.backing,
-                                      0, 0, frame->width, frame->height,
-                                      0, 0, width, height, nullptr, 0, flags);
-            }
+    if (timings) {
+        timings->dri3 = false;
+        timings->vaSyncUs = elapsedUs();
+    }
+    const bool synced = status == VA_STATUS_SUCCESS;
+    bool drew = false;
+    const auto* pool = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
+    if (synced && s.tryDri && !s.stalled && pool && pool->sw_format == AV_PIX_FMT_NV12 &&
+        pool->device_ctx == reinterpret_cast<AVHWDeviceContext*>(s.ref->data) &&
+        width == frame->width && height == frame->height) {
+        const bool cold = !s.dri;
+        if (cold) {
+            s.releaseBacking();
+            s.dri = std::make_unique<allplay::Dri3Video>();
+            if (!s.dri->open(s.x, s.va, s.root, s.width, s.height)) s.dri.reset();
         }
-        if (status == VA_STATUS_SUCCESS && s.backing)
+        // Both phone layouts start at (0,0). Don't shade the invisible
+        // margins, even if the decoder continues sending full-HD frames.
+        const int w = split ? CARPLAY_NARROW : width;
+        const int h = split ? CARPLAY_HEIGHT : height;
+        const auto before = Clock::now();
+        using Result = allplay::Dri3Video::Result;
+        const auto result = s.dri ? s.dri->present(*frame, s.pixmap, w, h) : Result::ImportFailed;
+        drew = result == Result::Presented;
+        if (timings) timings->dri3 = drew;
+        if (drew && !cold && Clock::now() - before > std::chrono::microseconds(33333))
+            ++s.slowFrames;
+        else
+            s.slowFrames = 0;
+        if (!drew || s.slowFrames >= 3) {
+            // On a lost fence the decoder must not recycle a surface that
+            // the GPU may still be sampling. At most one until session end.
+            if (result == Result::FenceFailed) s.stalled = av_frame_clone(frame);
+            const char* reason = !s.dri ? "unavailable" : drew ? "over budget" :
+                                 result == Result::FenceFailed ? "fence failed" :
+                                 result == Result::CopyFailed ? "copy failed" : "NV12 import failed";
+            std::fprintf(stderr, "AllPlay DRI3 %s, reverting to VAAPI for this viewer\n", reason);
+            s.dri.reset();
+            s.tryDri = false;
+            s.reported = false;
+        }
+    }
+    if (synced && !drew) {
+        s.dri.reset();
+        auto put = [&]() -> VAStatus {
+            if (!s.viewerTarget && !s.ensureBacking(s.root)) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+            return vaPutSurface(s.va, id, s.viewerTarget ? s.pixmap : s.backing,
+                                0, 0, frame->width, frame->height,
+                                0, 0, width, height, nullptr, 0, flags);
+        };
+        status = put();
+        if (s.viewerTarget && status != VA_STATUS_SUCCESS && status != VA_STATUS_ERROR_UNIMPLEMENTED) {
+            s.viewerTarget = false;
+            status = put();
+        }
+        for (int attempt = 0; attempt < 4 && status == VA_STATUS_ERROR_SURFACE_BUSY; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            status = put();
+        }
+        if (status == VA_STATUS_SUCCESS && !s.viewerTarget)
             XCopyArea(s.x, s.backing, s.pixmap, s.copy, 0, 0, width, height, 0, 0);
     }
     if (timings) timings->vaPutUs = elapsedUs();
     // Finish the pixmap update before the other client's XRenderComposite.
-    XSync(s.x, False);
+    if (!drew) XSync(s.x, False); // DRI3 copy was already checked on its own connection.
     if (timings) timings->xSyncUs = elapsedUs();
     XEvent event{};
     auto& msg = event.xclient;
@@ -273,136 +356,82 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
     XSync(s.x, False);
     if (timings) timings->notifyUs = elapsedUs();
     if (!sent || errors != xErrors.load()) {
-        std::fprintf(stderr, "AllPlay VAAPI pixmap unavailable (status=%d), using raw output\n", status);
+        std::fprintf(stderr, "AllPlay VAAPI pixmap unavailable (stage=%s status=%d), using raw output\n",
+                     !synced ? "sync" : status != VA_STATUS_SUCCESS ? "put" : "notify", status);
         detach();
         return false;
     }
-    if (!s.reported) {
+    releaseReadback();
+    if (!drew && !s.reported) {
         std::fprintf(stderr, "AllPlay VAAPI direct source=%dx%d content=%dx%d pixmap=%lu backing=%lu\n",
-                     frame->width, frame->height, width, height, s.pixmap, s.backing);
+                     frame->width, frame->height, width, height, s.pixmap, s.viewerTarget ? None : s.backing);
         s.reported = true;
     }
     return true;
 }
 
-bool NativeVideo::convertCropRGB565(const AVFrame* frame, int cropW, int cropH,
-                                    uint8_t* dst, int dstStride) {
-    if (!dst || cropW <= 0 || cropH <= 0 || !frame ||
-        frame->format != AV_PIX_FMT_VAAPI || !frame->hw_frames_ctx ||
-        cropW > frame->width || cropH > frame->height ||
-        (cropW & 1) || (cropH & 1)) return false;
-    auto* frames = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
-    auto* device = frames->device_ctx;
-    auto* hw = static_cast<AVVAAPIDeviceContext*>(device->hwctx);
-    struct VaImageCache {
-        VADisplay display = nullptr;
-        VAImage image{};
-        int width = 0, height = 0;
-        void* mapped = nullptr;
-    };
-    static thread_local VaImageCache cache;
-    if (cache.display != hw->display || cache.width != cropW || cache.height != cropH) {
-        if (cache.display) {
-            if (cache.mapped) vaUnmapBuffer(cache.display, cache.image.buf);
-            vaDestroyImage(cache.display, cache.image.image_id);
-        }
+void NativeVideo::releaseReadback() {
+    auto& s = *state;
+    if (!s.mapped) return;
+    vaUnmapBuffer(s.va, s.readImage.buf);
+    vaDestroyImage(s.va, s.readImage.image_id);
+    s.mapped = nullptr;
+    s.readImage = {};
+}
+
+bool NativeVideo::readback(const AVFrame* frame, int width, int height, AVFrame& nv12) {
+    auto& s = *state;
+    if (!s.va || !frame || frame->format != AV_PIX_FMT_VAAPI ||
+        !frame->hw_frames_ctx || !frame->hw_frames_ctx->data ||
+        width <= 0 || height <= 0 || width > frame->width || height > frame->height ||
+        (width & 1) || (height & 1)) return false;
+    const auto* frames = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
+    if (!frames->device_ctx || !frames->device_ctx->hwctx || frames->sw_format != AV_PIX_FMT_NV12 ||
+        static_cast<const AVVAAPIDeviceContext*>(frames->device_ctx->hwctx)->display != s.va)
+        return false;
+
+    auto& image = s.readImage;
+    if (s.mapped && (image.width != width || image.height != height)) releaseReadback();
+    if (!s.mapped) {
         VAImageFormat format{};
         format.fourcc = VA_FOURCC_NV12;
         format.bits_per_pixel = 8;
-        VAImage image{};
-        if (vaCreateImage(hw->display, &format, cropW, cropH, &image) != VA_STATUS_SUCCESS)
-            return false;
+        if (vaCreateImage(s.va, &format, width, height, &image) != VA_STATUS_SUCCESS) return false;
+        const auto fits = [&](int plane, int rows) {
+            return image.pitches[plane] >= unsigned(width) &&
+                   image.pitches[plane] <= INT_MAX &&
+                   image.offsets[plane] + uint64_t(rows - 1) * image.pitches[plane] + width <= image.data_size;
+        };
         void* mapped = nullptr;
-        if (vaMapBuffer(hw->display, image.buf, &mapped) != VA_STATUS_SUCCESS || !mapped) {
-            vaDestroyImage(hw->display, image.image_id);
+        if (image.format.fourcc != VA_FOURCC_NV12 || image.num_planes < 2 ||
+            image.width != width || image.height != height ||
+            !fits(0, height) || !fits(1, height / 2) ||
+            vaMapBuffer(s.va, image.buf, &mapped) != VA_STATUS_SUCCESS || !mapped) {
+            vaDestroyImage(s.va, image.image_id);
+            image = {};
             return false;
         }
-        cache = VaImageCache{hw->display, image, cropW, cropH, mapped};
+        s.mapped = mapped;
     }
-    const auto surface = VASurfaceID(reinterpret_cast<uintptr_t>(frame->data[3]));
-    if (vaGetImage(hw->display, surface, 0, 0, cropW, cropH, cache.image.image_id) !=
-        VA_STATUS_SUCCESS)
+    const auto id = VASurfaceID(reinterpret_cast<uintptr_t>(frame->data[3]));
+    if (vaGetImage(s.va, id, 0, 0, width, height, image.image_id) != VA_STATUS_SUCCESS) {
+        releaseReadback();
         return false;
-    flushCpuCache(cache.mapped, cache.image.data_size);
-    const auto* src = static_cast<const uint8_t*>(cache.mapped);
-    allplay_nv12_to_rgb565(dst, dstStride, src, cache.image.pitches[0],
-                          src + cache.image.offsets[1], cache.image.pitches[1], cropW, cropH);
+    }
+    flushCpuCache(s.mapped, image.data_size);
+    nv12.format = AV_PIX_FMT_NV12;
+    nv12.width = width;
+    nv12.height = height;
+    nv12.colorspace = frame->colorspace;
+    nv12.color_range = frame->color_range;
+    for (int i = 0; i < 2; ++i) {
+        nv12.data[i] = static_cast<uint8_t*>(s.mapped) + image.offsets[i];
+        nv12.linesize[i] = int(image.pitches[i]);
+    }
     return true;
 }
 
-std::shared_ptr<AVFrame> NativeVideo::download(const AVFrame* frame, int cropW, int cropH) {
-    if (cropW > 0 && cropH > 0 && frame && frame->format == AV_PIX_FMT_VAAPI &&
-        frame->hw_frames_ctx && cropW <= frame->width && cropH <= frame->height &&
-        (cropW & 1) == 0 && (cropH & 1) == 0) {
-        auto* frames = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
-        auto* device = frames->device_ctx;
-        auto* hw = static_cast<AVVAAPIDeviceContext*>(device->hwctx);
-        struct VaImageCache {
-            VADisplay display = nullptr;
-            VAImage image{};
-            int width = 0, height = 0;
-        };
-        static thread_local VaImageCache cache;
-        static thread_local std::shared_ptr<AVFrame> reused;
-        if (cache.display != hw->display || cache.width != cropW || cache.height != cropH) {
-            VAImageFormat format{};
-            format.fourcc = VA_FOURCC_NV12;
-            format.bits_per_pixel = 8;
-            VAImage image{};
-            if (vaCreateImage(hw->display, &format, cropW, cropH, &image) != VA_STATUS_SUCCESS)
-                goto fallback;
-            cache = VaImageCache{hw->display, image, cropW, cropH};
-        }
-        {
-            const auto surface = VASurfaceID(reinterpret_cast<uintptr_t>(frame->data[3]));
-            if (vaGetImage(hw->display, surface, 0, 0, cropW, cropH, cache.image.image_id) !=
-                VA_STATUS_SUCCESS)
-                goto fallback;
-            void* mapped = nullptr;
-            if (vaMapBuffer(hw->display, cache.image.buf, &mapped) != VA_STATUS_SUCCESS || !mapped)
-                goto fallback;
-            if (!reused)
-                reused.reset(av_frame_alloc(), [](AVFrame* p){ av_frame_free(&p); });
-            AVFrame* copy = reused.get();
-            if (copy) {
-                if (copy->format != AV_PIX_FMT_NV12 || copy->width != cropW ||
-                    copy->height != cropH || !copy->buf[0]) {
-                    av_frame_unref(copy);
-                    copy->format = AV_PIX_FMT_NV12;
-                    copy->width = cropW;
-                    copy->height = cropH;
-                    if (av_frame_get_buffer(copy, 64) < 0) {
-                        vaUnmapBuffer(hw->display, cache.image.buf);
-                        goto fallback;
-                    }
-                }
-                const auto* src = static_cast<const uint8_t*>(mapped);
-                if (copy->linesize[0] == int(cache.image.pitches[0]) &&
-                    copy->linesize[1] == int(cache.image.pitches[1])) {
-                    std::memcpy(copy->data[0], src,
-                                size_t(cache.image.pitches[0]) * size_t(cropH));
-                    std::memcpy(copy->data[1], src + cache.image.offsets[1],
-                                size_t(cache.image.pitches[1]) * size_t(cropH / 2));
-                } else {
-                    for (int row = 0; row < cropH; ++row)
-                        std::memcpy(copy->data[0] + row * copy->linesize[0],
-                                    src + row * cache.image.pitches[0], size_t(cropW));
-                    for (int row = 0; row < cropH / 2; ++row)
-                        std::memcpy(copy->data[1] + row * copy->linesize[1],
-                                    src + cache.image.offsets[1] + row * cache.image.pitches[1],
-                                    size_t(cropW));
-                }
-                vaUnmapBuffer(hw->display, cache.image.buf);
-                av_frame_copy_props(copy, frame);
-                copy->format = AV_PIX_FMT_NV12;
-                copy->width = cropW;
-                copy->height = cropH;
-                return reused;
-            }
-            vaUnmapBuffer(hw->display, cache.image.buf);
-        }
-    }
-fallback:
+std::shared_ptr<AVFrame> NativeVideo::download(const AVFrame* frame) {
     std::shared_ptr<AVFrame> copy(av_frame_alloc(), [](AVFrame* p){ av_frame_free(&p); });
     if (!copy || av_hwframe_transfer_data(copy.get(), frame, 0) < 0) return {};
     av_frame_copy_props(copy.get(), frame);

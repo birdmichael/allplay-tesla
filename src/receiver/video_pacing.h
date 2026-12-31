@@ -68,7 +68,7 @@ class VideoPacing {
 
 public:
     static constexpr int64_t hz = 60;
-    static constexpr int64_t maxSyncWait = 8000, maxSoftWait = 4000;
+    static constexpr int64_t maxSyncWait = 8000, maxSoftWait = 4000, maxSharedWait = 2000;
     struct Sample {
         unsigned pacedFrames = 0, touchFast = 0, replaced = 0, syncFrames = 0;
         int64_t totalWait = 0, maxWait = 0;
@@ -98,10 +98,13 @@ public:
     // Return an absolute wakeup time or zero to submit now. Recheck after
     // EVERY wakeup, including HID, viewer replacement and newer pictures.
     int64_t schedule(uint64_t number, int64_t decoded, int64_t pts, int64_t now,
-                     bool pressed, bool immediate) {
+                     bool pressed, bool immediate, bool shared = false) {
         const bool interacting = pressed || now < touchUntil;
         if (pending != number) {
             auto next = deadline(decoded, pts, now);
+            // Shared frames still require a viewer upload. Do not spend half
+            // a refresh period waiting for a scanout we might miss anyway.
+            if (shared) next = std::min(next, decoded + maxSharedWait);
             // A burst may replace the pending picture but cannot extend its wait.
             if (pending) ++sample.replaced;
             due = pending ? std::min(due, next) : next;

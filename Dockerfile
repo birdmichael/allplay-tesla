@@ -5,6 +5,7 @@ RUN apt-get -o Acquire::Retries=2 update && \
         g++ cmake make pkg-config openssl \
         libssl-dev libbluetooth-dev libdbus-1-dev dbus-daemon libavformat-dev \
         libexpat1-dev libcurl4-openssl-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+        libegl-dev libgles-dev libegl-mesa0 libxcb-dri3-dev \
         libva-dev libasound2-dev libopus-dev libcairo2-dev libx11-dev \
         libxrender-dev libxcomposite-dev libxdamage1 xauth xvfb xdotool \
         python3 fonts-dejavu-core \

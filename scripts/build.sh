@@ -82,6 +82,12 @@ out=$(cd "$out" && pwd -P)
 if [[ $mode == docker ]]; then
     image=${ALLPLAY_BUILD_IMAGE:-local/allplay-tesla:native}
     command -v docker >/dev/null || die 'Docker is required for --docker'
+    # Keep existing toolchains intact when upgrading an older cached image.
+    if [[ -z ${ALLPLAY_BUILD_IMAGE:-} ]] && docker image inspect "$image" >/dev/null 2>&1 &&
+       ! docker run --rm --platform linux/amd64 --network none "$image" \
+           pkg-config --exists egl glesv2 'xcb-dri3 >= 1.13'; then
+        image=local/allplay-tesla:native-dri3
+    fi
     if ! docker image inspect "$image" >/dev/null 2>&1; then
         docker build --platform linux/amd64 -t "$image" - < "$root/Dockerfile"
     fi

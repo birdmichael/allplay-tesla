@@ -106,6 +106,7 @@ struct Stream final : core::ITcpStream {
         if (id == 1) waitFor([&] { return link.resumeWriter.load(); });
         return true;
     }
+    void interruptIo() override { link.resumeWriter = true; }
     void close() override { link.disconnected = id; }
 };
 
@@ -137,7 +138,7 @@ void checkReconnect() {
     const auto first = channel.controlsGeneration();
     CHECK(channel.sendCommand(cmd, first));
     waitFor([&] { return link.writes == 1; });
-    // Keep a release queued behind the stalled write across a reconnect.
+    // A disconnect must wake the stalled writer and discard the queued release.
     CHECK(channel.sendCommand(mediaKeyCommand(MediaKey::NextTrack, false), first));
     link.disconnected = 1;
     waitFor([&] { return channel.controlsGeneration() == 0; });
@@ -146,15 +147,25 @@ void checkReconnect() {
     const auto second = channel.controlsGeneration();
     CHECK(first != second && !channel.sendCommand(cmd, first));
     CHECK(channel.sendCommand(cmd, second));
-    link.resumeWriter = true;
     waitFor([&] { return link.writes >= 2; });
     channel.stop();
     CHECK(link.writes == 2 && !channel.controlsGeneration());
+}
+void checkStopDuringWrite() {
+    Link link;
+    EventChannel channel(std::make_unique<Listener>(link), std::vector<uint8_t>(32), 800, 600);
+    link.requested = 1;
+    waitFor([&] { return channel.controlsGeneration() != 0; });
+    CHECK(channel.sendCommand(mediaKeyCommand(MediaKey::NextTrack, true), channel.controlsGeneration()));
+    waitFor([&] { return link.writes == 1; });
+    channel.stop();
+    CHECK(link.resumeWriter && !channel.controlsGeneration());
 }
 } // namespace
 
 int main() {
     checkCommands();
     checkReconnect();
+    checkStopDuringWrite();
     return 0;
 }

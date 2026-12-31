@@ -1,7 +1,7 @@
 // Native receiver for the CarPlayView dynamic frame protocol.
 // AllPlay owns the network/decoder threads. Only the pump writes stdout.
 #define CARPLAY_CONTROLS_CAIRO
-#include "carplay_controls.h"
+#include "frame_transport.h"
 #include "airplay/server.h"
 #include "receiver_touch.h"
 #include "adapter_address.h"
@@ -20,7 +20,9 @@
 #include "microphone.h"
 #include "native_video.h"
 #include "nv12_rgb565.h"
+#include "nv12_bgr0.h"
 #include "video_pacing.h"
+#include "video_quality.h"
 #include "video_metrics.h"
 #include "media/ffmpeg_decoder.h"
 #include "posix/posix.h"
@@ -283,31 +285,86 @@ struct Canvas {
     SwsContext* scaler = nullptr;
     bool fastLogged = false;
     int loggedFastSrcW = 0, loggedFastSrcH = 0, loggedFastOutW = 0, loggedFastOutH = 0;
-    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> bytes, scaled;
     size_t offset = 0;
+    uint8_t* shared = carplay_map_frames(true, nullptr);
+    int epoch = -1;
+    unsigned freeSlots = 0;
+    unsigned sharedFrames = 0, colorFrames = 0;
+    bool adaptive = false;
+    allplay::VideoQuality quality;
+    AVColorSpace matrix = AVCOL_SPC_UNSPECIFIED;
+    AVColorRange range = AVCOL_RANGE_UNSPECIFIED;
+
+    void slotEvent(int viewer, int slot) {
+        if (!shared || viewer < 0 || viewer >= CARPLAY_EPOCHS) return;
+        if (slot == CARPLAY_SLOTS_READY || slot == CARPLAY_COLOR_READY) {
+            adaptive = slot == CARPLAY_COLOR_READY;
+            quality = {};
+            epoch = viewer;
+            freeSlots = CARPLAY_ALL_SLOTS;
+        } else if (epoch == viewer && (slot == CARPLAY_COLOR_DONE || slot == CARPLAY_COLOR_OFF)) {
+            quality.finish(micros(Clock::now()));
+            if (slot == CARPLAY_COLOR_OFF) adaptive = false;
+            freeSlots = CARPLAY_ALL_SLOTS;
+        } else if (epoch == viewer && slot == CARPLAY_STATUS_DONE) {
+            freeSlots = CARPLAY_ALL_SLOTS;
+        } else if (epoch == viewer && slot >= 0 && slot < CARPLAY_SLOT_COUNT) {
+            freeSlots |= 1u << slot;
+        }
+    }
     Rect image;
     int sourceWidth = 0, sourceHeight = 0;
     int sourceFormat = AV_PIX_FMT_NONE;
     AVPixelFormat destFormat = AV_PIX_FMT_NONE;
-    ~Canvas() { sws_freeContext(scaler); }
+    ~Canvas() {
+        sws_freeContext(scaler);
+        if (shared) munmap(shared, CARPLAY_SHARED_BYTES);
+    }
 
-    bool render(Page page, const AVFrame* f, bool split, uint32_t flags) {
-        const char* compact_pipe = std::getenv("ALLPLAY_COMPACT_PIPE");
-        const char* pixel_565 = std::getenv("ALLPLAY_PIXEL_565");
-        const bool crop = compact_pipe && !std::strcmp(compact_pipe, "1") &&
-                          page == Page::Video && split && f &&
-                          f->width >= CARPLAY_NARROW && f->height >= CARPLAY_HEIGHT;
-        const bool rgb565 = page == Page::Video && pixel_565 && !std::strcmp(pixel_565, "1");
+    bool render(Page page, const AVFrame* f, bool split, uint32_t flags, int64_t readbackStart = 0) {
+        const bool compact = pipeFlagEnabled("ALLPLAY_COMPACT_PIPE");
+        const bool crop = compact && page == Page::Video && split;
+        const auto now = micros(Clock::now());
+        const bool fitsCrop = !crop || (f && f->width >= CARPLAY_NARROW && f->height >= CARPLAY_HEIGHT);
+        const bool color = page == Page::Video && adaptive && fitsCrop &&
+                           freeSlots == CARPLAY_ALL_SLOTS && quality.active(now);
+        const bool rgb565 = page == Page::Video && !color && pipeFlagEnabled("ALLPLAY_PIXEL_565");
         const int pixelBytes = rgb565 ? 2 : 4;
         const int width = crop ? CARPLAY_NARROW : nativeContent.w;
         const int height = crop ? CARPLAY_HEIGHT : nativeContent.h;
-        bytes.resize(4 + size_t(width)*height*pixelBytes);
-        const unsigned tag = nativeContent.w | (split ? CARPLAY_SPLIT_FRAME : 0) | flags;
+        const size_t payload = carplay_payload_bytes(nativeContent.w, true, compact, split,
+                                                     rgb565, page != Page::Video);
+        // The original pipe remains the fallback under backpressure. Never
+        // overwrite a slot while Xlib is still copying it in the viewer.
+        const bool sharedStatus = page != Page::Video && flags == CARPLAY_STATUS_FRAME &&
+                                  freeSlots == CARPLAY_ALL_SLOTS;
+        const int slot = sharedStatus || color ? 0 : (rgb565 && freeSlots ? __builtin_ctz(freeSlots) : -1);
+        const unsigned wireWidth = color ? unsigned(epoch + 1) :
+                                   slot < 0 ? nativeContent.w : carplay_shared_width(epoch, slot);
+        const unsigned tag = wireWidth | (split ? CARPLAY_SPLIT_FRAME : 0) | flags;
+        // Retire the initial 8 MiB pipe page on the first shared upload.
+        if (slot >= 0 && bytes.capacity() > CARPLAY_SLOT_BYTES + 4)
+            std::vector<uint8_t>().swap(bytes);
+        bytes.resize(slot < 0 ? 4 + payload : 4);
         for (int i = 0; i < 4; ++i) bytes[i] = uint8_t(tag >> (8*i));
         offset = 0;
         image = {};
         uint8_t* pixels = bytes.data()+4;
+        if (slot >= 0) {
+            pixels = shared + slot * CARPLAY_SLOT_BYTES;
+            if (sharedStatus) freeSlots = 0;
+            else {
+                if (color) {
+                    freeSlots = 0;
+                    quality.begin(readbackStart ? readbackStart : now);
+                    ++colorFrames;
+                } else freeSlots &= ~(1u << slot);
+                ++sharedFrames;
+            }
+        }
         if (page != Page::Video) {
+            if (!scaled.empty()) std::vector<uint8_t>().swap(scaled);
             auto* surface = cairo_image_surface_create_for_data(pixels, CAIRO_FORMAT_RGB24,
                                                                  width, height, width*4);
             auto* c = cairo_create(surface);
@@ -319,36 +376,26 @@ struct Canvas {
             return ok;
         }
         if (!f || f->width <= 0 || f->height <= 0) return false;
-        image = crop ? Rect{0, 0, width, height} :
+        // A lower-resolution 16:9 source still uses full-canvas coordinates.
+        // Scale it before cropping so the wire length and touch mapping agree.
+        const bool sourceCrop = crop && f->width >= width && f->height >= height;
+        const bool scaleSplit = crop && !sourceCrop;
+        image = sourceCrop ? Rect{0, 0, width, height} :
                 compactFrame(*f) ? Rect{0, 0, f->width, f->height} : fitPhoneVideo(*f);
-        if (image.w != width || image.h != height)
-            std::memset(pixels, 0, bytes.size() - 4);
-        const int srcW = crop ? CARPLAY_NARROW : f->width;
-        const int srcH = crop ? CARPLAY_HEIGHT : f->height;
-        if (crop && rgb565 && f->format == AV_PIX_FMT_VAAPI) {
-            if (NativeVideo::convertCropRGB565(f, CARPLAY_NARROW, CARPLAY_HEIGHT,
-                                               pixels, width * 2)) {
-                if (!fastLogged || loggedFastSrcW != f->width || loggedFastSrcH != f->height ||
-                    loggedFastOutW != width || loggedFastOutH != height) {
-                    std::fprintf(stderr, "AllPlay video source=%dx%d content=%dx%d+0+0 format=nv12-fast crop=1 direct=1\n",
-                                 f->width, f->height, width, height);
-                    fastLogged = true;
-                    loggedFastSrcW = f->width;
-                    loggedFastSrcH = f->height;
-                    loggedFastOutW = width;
-                    loggedFastOutH = height;
-                }
-                if (split) image = nativeContent;
-                return true;
+        const int srcW = sourceCrop ? width : f->width;
+        const int srcH = sourceCrop ? height : f->height;
+        if (!scaleSplit && (image.w != width || image.h != height))
+            std::memset(pixels, 0, payload);
+        if ((rgb565 || color) && f->format == AV_PIX_FMT_NV12 &&
+            image.w == srcW && image.h == srcH && image.x == 0 && image.y == 0 && !scaleSplit) {
+            if (color) {
+                nv12ToBgr0(pixels, width * 4, f->data[0], f->linesize[0],
+                           f->data[1], f->linesize[1], srcW, srcH,
+                           f->colorspace == AVCOL_SPC_BT709, f->color_range == AVCOL_RANGE_JPEG);
+            } else {
+                allplay_nv12_to_rgb565(pixels, width * 2, f->data[0], f->linesize[0],
+                                       f->data[1], f->linesize[1], srcW, srcH);
             }
-            auto copy = NativeVideo::download(f, CARPLAY_NARROW, CARPLAY_HEIGHT);
-            if (copy) return render(page, copy.get(), split, flags);
-            return false;
-        }
-        if (rgb565 && f->format == AV_PIX_FMT_NV12 && image.w == srcW && image.h == srcH &&
-            image.x == 0 && image.y == 0 && srcW == f->width && srcH == f->height) {
-            allplay_nv12_to_rgb565(pixels, width * 2, f->data[0], f->linesize[0],
-                                   f->data[1], f->linesize[1], width, height);
             if (!fastLogged || loggedFastSrcW != f->width || loggedFastSrcH != f->height ||
                 loggedFastOutW != width || loggedFastOutH != height) {
                 std::fprintf(stderr, "AllPlay video source=%dx%d content=%dx%d+0+0 format=nv12-fast crop=%d\n",
@@ -362,9 +409,21 @@ struct Canvas {
             if (split) image = nativeContent;
             return true;
         }
+        uint8_t* target = pixels;
+        int strideWidth = width;
+        if (scaleSplit) {
+            scaled.resize(size_t(nativeContent.w) * nativeContent.h * pixelBytes);
+            if (image.w != nativeContent.w || image.h != nativeContent.h)
+                std::memset(scaled.data(), 0, scaled.size());
+            target = scaled.data();
+            strideWidth = nativeContent.w;
+        }
         const AVPixelFormat dstFormat = rgb565 ? AV_PIX_FMT_RGB565LE : AV_PIX_FMT_BGR0;
         if (!scaler || sourceWidth != srcW || sourceHeight != srcH ||
-            sourceFormat != f->format || destFormat != dstFormat) {
+            sourceFormat != f->format || destFormat != dstFormat ||
+            matrix != f->colorspace || range != f->color_range) {
+            matrix = f->colorspace;
+            range = f->color_range;
             sourceWidth = srcW;
             sourceHeight = srcH;
             sourceFormat = f->format;
@@ -373,14 +432,23 @@ struct Canvas {
                                           image.w, image.h, destFormat, SWS_BILINEAR,
                                           nullptr, nullptr, nullptr);
             if (!scaler) return false;
+            // Preserve explicitly signalled YUV transfer range and matrix.
+            const int* coefficients = sws_getCoefficients(matrix == AVCOL_SPC_BT709 ? SWS_CS_ITU709
+                                                                                  : SWS_CS_DEFAULT);
+            sws_setColorspaceDetails(scaler, coefficients, range == AVCOL_RANGE_JPEG,
+                                     coefficients, 1, 0, 1 << 16, 1 << 16);
             std::fprintf(stderr, "AllPlay video source=%dx%d content=%dx%d+%d+%d format=%s\n",
                          f->width, f->height, image.w, image.h, image.x, image.y,
                          rgb565 ? "rgb565" : "bgr0");
         }
-        uint8_t* out[4] = {pixels + (image.y*width + image.x)*pixelBytes};
-        int stride[4] = {width*pixelBytes};
+        uint8_t* out[4] = {target + (image.y*strideWidth + image.x)*pixelBytes};
+        int stride[4] = {strideWidth*pixelBytes};
         if (sws_scale(scaler, f->data, f->linesize, 0, srcH, out, stride) != image.h)
             return false;
+        if (scaleSplit) {
+            for (int row = 0; row < height; ++row)
+                std::memcpy(pixels + row * width * pixelBytes, target + row * stride[0], width * pixelBytes);
+        }
         // The viewer already mapped both touch slots into the full HID space.
         if (split) image = nativeContent;
         return true;
@@ -513,17 +581,18 @@ struct Pump {
                          "skipped=%llu mean_decode_to_submit_ms=%.2f path=%s "
                          "clock=%s pts_frames=%u paced_frames=%u mean_wait_ms=%.2f "
                          "max_wait_ms=%.2f touch_fast=%u mono_ms=%lld decoder_ahead=%llu "
-                         "dl_avg_ms=%.2f conv_avg_ms=%.2f render_n=%u\n",
+                         "dl_avg_ms=%.2f conv_avg_ms=%.2f render_n=%u shared_frames=%u color_frames=%u\n",
                          seconds, (produced - sampleProduced) / seconds, sent / seconds,
                          (unsigned long long)skipped, (age-sampleAge) / (1000.0 * sent),
-                         gpu ? "vaapi-pixmap" : "pipe",
+                         gpu ? (gpu->dri3 ? "dri3-egl" : "vaapi-pixmap") : canvas.sharedFrames ? "shared" : "pipe",
                          !pacing ? "off" : pacer.synced(micros(now)) ? "present" : "software",
                          metrics.ptsFrames, stats.pacedFrames, stats.totalWait / (1000.0 * sent),
                          stats.maxWait / 1000.0, stats.touchFast, (long long)(micros(now) / 1000),
                          (unsigned long long)(produced - frame),
                          dbgRenderCount ? dbgDownloadUs / 1000.0 / dbgRenderCount : 0.0,
                          dbgRenderCount ? dbgConvertUs / 1000.0 / dbgRenderCount : 0.0,
-                         dbgRenderCount);
+                         dbgRenderCount, canvas.sharedFrames, canvas.colorFrames);
+            canvas.sharedFrames = canvas.colorFrames = 0;
             dbgDownloadUs = dbgConvertUs = 0;
             dbgRenderCount = 0;
             metrics.finish(seconds, micros(now), stats);
@@ -550,7 +619,10 @@ struct Pump {
         // Simulate the same failed frame as a VA readback error on loopback.
         if (action == "test-fallback") { video.requestSoftware(video.snapshot().source); return; }
 #endif
-        if (action == "timing") {
+        if (action == "slot") {
+            canvas.slotEvent(a, b);
+            if ((b == CARPLAY_SLOTS_READY || b == CARPLAY_COLOR_READY) && canvas.shared) ++layout;
+        } else if (action == "timing") {
             rawTiming = nativeTags && a == 1 && b == 0;
         } else if (action == "vblank") {
             if (pacing && a >= 0 && b >= 0 && b < 1000000)
@@ -558,7 +630,7 @@ struct Pump {
         } else if (action == "surface" && a > 0 && b > 0) {
             pacer.detach();
             touch.reset(rx);
-            ++layout;
+            if (rendered == Page::Video) ++layout;
             if (output.attach(a, b)) sampleStart = {};
         } else if ((action == "layout" && (a == CARPLAY_NARROW || a == CARPLAY_WIDE) &&
              (b == 0 || b == 1)) || action == "viewport") {
@@ -567,6 +639,9 @@ struct Pump {
             if (action == "layout") {
                 pacer.detach();
                 output.detach();
+                canvas.adaptive = false;
+                canvas.epoch = -1;
+                canvas.freeSlots = 0;
             } else areas.viewport(a, b);
         } else {
             const bool pressed = touch.pressed();
@@ -585,8 +660,12 @@ struct Pump {
         allplay::ReceiverStatus status;
         std::fprintf(stderr, "AllPlay video pacing=%s maxFPS=%d keyframes=on-demand\n",
                      pacing ? "on" : "off", nativeMaxFps);
-        bool active = false;
+        bool active = false, direct = false;
         uint64_t source = 0;
+        // Let the viewer announce its mapping before allocating two more
+        // full-sized pipe buffers. HID and connection events still wake ppoll.
+        const auto handshakeUntil = Clock::now() + 250ms;
+        Clock::time_point slotDeadline{};
         while (!stopping) {
             inputs.poll(rx);
 #ifdef ALLPLAY_PARK_VIDEO
@@ -598,6 +677,8 @@ struct Pump {
             status.inputs(inputs.ready());
             auto pic = video.snapshot();
             if (active && !connected) {
+                output.releaseSession();
+                canvas.quality = {};
                 std::fprintf(stderr, "video decoded=%llu written=%llu mean_decode_to_submit_us=%lld\n",
                              (unsigned long long)(pic.number-first), (unsigned long long)written,
                              written ? age / (long long)written : 0);
@@ -620,13 +701,22 @@ struct Pump {
             }
             if (page != Page::Video) touch.reset(rx);
             int64_t wake = 0;
-            if (canvas.offset == canvas.bytes.size()) {
+            const bool needSlot = canvas.shared && canvas.epoch >= 0 &&
+                (page == Page::Video ? !canvas.freeSlots : canvas.freeSlots != CARPLAY_ALL_SLOTS);
+            if (!needSlot) slotDeadline = {};
+            else if (slotDeadline == Clock::time_point{})
+                slotDeadline = Clock::now() + (page == Page::Video ? 16ms : 80ms);
+            const bool negotiating = canvas.shared && canvas.epoch < 0 && Clock::now() < handshakeUntil;
+            if (negotiating || (needSlot && Clock::now() < slotDeadline)) {
+                wake = micros(std::min(Clock::now() + 50ms, negotiating ? handshakeUntil : slotDeadline));
+            } else if (canvas.offset == canvas.bytes.size()) {
                 const bool fresh = page == Page::Video && frame != pic.number;
                 const bool redraw = rendered != page || rendering != layout;
                 if (redraw) pacer.reset();
                 if (pacing && fresh) {
                     wake = pacer.schedule(pic.number, micros(pic.decoded), pic.frame->pts,
-                                          micros(Clock::now()), touch.pressed(), redraw);
+                                          micros(Clock::now()), touch.pressed(), redraw,
+                                          canvas.epoch >= 0 && !direct);
                 }
                 if (!wake && (fresh || redraw || Clock::now() >= refresh)) {
                     if (page == Page::Video && (rendered != page || renderedSplit != split)) {
@@ -655,30 +745,44 @@ struct Pump {
                     measure = fresh;
                     rendering = layout;
                     rendered = page;
-                    refresh = Clock::now() + 2s; // Heartbeat on static video and waiting pages.
+                    // X11 retains the raw frame. Refresh it only as a sparse
+                    // heartbeat. A new picture, layout or viewer never waits.
+                    refresh = Clock::now() + 8s;
                     const bool hardware = page == Page::Video && pic.frame->format == AV_PIX_FMT_VAAPI;
+                    if (direct && !hardware) output.releaseSession();
                     NativeVideo::Timings timings{};
-                    if (hardware && output.present(pic.frame.get(), fresh, split, arrival, &timings, pic.codec)) {
+                    direct = hardware && output.present(pic.frame.get(), fresh, split, arrival, &timings, pic.codec);
+                    if (direct) {
+                        // A direct pixmap must be re-announced after a remap.
+                        refresh = Clock::now() + 2s;
                         touch.image = nativeContent;
                         if (fresh) reportFrame(&timings);
                         measure = false;
                     } else {
-                        if (hardware) pacer.detach();
+                        // Presentation and readback use the same display clock.
+                        // Detach only when the viewer changes, not on every frame.
                         // Use a complete raw frame until the viewer publishes its pixmap.
+                        AVFrame mapped{};
+                        int64_t readbackStart = 0;
+                        const AVFrame* sourceFrame = pic.frame.get();
                         if (hardware) {
                             const char* compact_pipe = std::getenv("ALLPLAY_COMPACT_PIPE");
                             const bool crop = compact_pipe && !std::strcmp(compact_pipe, "1") && split &&
                                               pic.frame && pic.frame->width >= CARPLAY_NARROW &&
                                               pic.frame->height >= CARPLAY_HEIGHT;
-                            const char* pixel_565 = std::getenv("ALLPLAY_PIXEL_565");
-                            const bool direct565 = crop && pixel_565 && !std::strcmp(pixel_565, "1");
-                            const auto dlStart = Clock::now();
-                            pic.frame = direct565 ? pic.frame
-                                                  : (crop ? NativeVideo::download(pic.frame.get(), CARPLAY_NARROW, CARPLAY_HEIGHT)
-                                                          : NativeVideo::download(pic.frame.get()));
+                            readbackStart = micros(Clock::now());
+                            const int w = crop ? CARPLAY_NARROW : nativeContent.w;
+                            const int h = crop ? CARPLAY_HEIGHT : nativeContent.h;
+                            if ((crop || (pic.frame->width == w && pic.frame->height == h)) &&
+                                output.readback(pic.frame.get(), w, h, mapped)) {
+                                sourceFrame = &mapped;
+                            } else {
+                                pic.frame = NativeVideo::download(pic.frame.get());
+                                sourceFrame = pic.frame.get();
+                            }
                             const auto dlDone = Clock::now();
                             dbgDownloadDoneUs = micros(dlDone);
-                            dbgDownloadUs += dbgDownloadDoneUs - micros(dlStart);
+                            dbgDownloadUs += dbgDownloadDoneUs - readbackStart;
                             if (!pic.frame) {
                                 std::fputs("VAAPI readback failed, requesting software decode\n", stderr);
                                 video.requestSoftware(pic.source);
@@ -692,7 +796,7 @@ struct Pump {
                             flags |= hardware ? CARPLAY_DECODE_HARDWARE : CARPLAY_DECODE_SOFTWARE;
                             if (codecTags) flags |= pic.codec;
                         }
-                        if (!canvas.render(page, pic.frame.get(), split, flags)) {
+                        if (!canvas.render(page, sourceFrame, split, flags, readbackStart)) {
                             std::fputs("Cannot render AllPlay frame\n", stderr);
                             return 1;
                         }
@@ -712,7 +816,9 @@ struct Pump {
                             {1, short(canvas.offset < canvas.bytes.size() ? POLLOUT : 0), 0}};
             // A frame deadline only shortens the existing poll. HID always
             // wakes it, and a new decode replaces the pending picture.
-            int64_t wait = wake ? std::max<int64_t>(0, wake - micros(Clock::now())) : 50000;
+            // Frame and touch descriptors wake immediately, even before a phone connects.
+            const int64_t idleWait = connected || connecting ? 50000 : 150000;
+            int64_t wait = wake ? std::max<int64_t>(0, wake - micros(Clock::now())) : idleWait;
 #ifdef ALLPLAY_PARK_VIDEO
             if (parkedVideo) wait = std::min<int64_t>(wait, 8000);
 #endif

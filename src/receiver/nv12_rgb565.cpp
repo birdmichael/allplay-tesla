@@ -72,8 +72,7 @@ void allplay_nv12_to_rgb565(uint8_t* dst, int dstStride,
     const __m128i cgu = _mm_set1_epi16(25);
     const __m128i cgv = _mm_set1_epi16(52);
     const __m128i rnd = _mm_set1_epi16(32);
-    const __m128i rnd32 = _mm_set1_epi32(32);
-    const __m128i bcoef = _mm_set1_epi32((129 << 16) | 75);
+    const __m128i cbu = _mm_set1_epi16(129);
     const __m128i maxv = _mm_set1_epi16(255);
     const __m128i max5 = _mm_set1_epi16(31);
     const __m128i max6 = _mm_set1_epi16(63);
@@ -98,21 +97,22 @@ void allplay_nv12_to_rgb565(uint8_t* dst, int dstStride,
                 _mm_shufflelo_epi16(uv8, _MM_SHUFFLE(3, 3, 1, 1)), _MM_SHUFFLE(3, 3, 1, 1));
             __m128i du = _mm_sub_epi16(u, c128);
             __m128i dv = _mm_sub_epi16(v, c128);
+            // Both luma rows use the same chroma. With the rounding bias
+            // folded in, all three chroma terms fit in signed 16 bits.
+            const __m128i red = _mm_add_epi16(rnd, _mm_mullo_epi16(crv, dv));
+            const __m128i green = _mm_sub_epi16(_mm_sub_epi16(rnd, _mm_mullo_epi16(cgu, du)),
+                                                _mm_mullo_epi16(cgv, dv));
+            const __m128i blue = _mm_add_epi16(rnd, _mm_mullo_epi16(cbu, du));
             auto convert = [&](const uint8_t* yp, uint8_t* dp, int ry) {
                 __m128i Y = _mm_sub_epi16(
                     _mm_unpacklo_epi8(_mm_loadl_epi64(
                         reinterpret_cast<const __m128i*>(yp + x)), zero), c16);
                 __m128i yy = _mm_mullo_epi16(cy, Y);
-                __m128i R = _mm_srai_epi16(
-                    _mm_add_epi16(_mm_add_epi16(yy, _mm_mullo_epi16(crv, dv)), rnd), 6);
-                __m128i G = _mm_srai_epi16(
-                    _mm_add_epi16(_mm_sub_epi16(_mm_sub_epi16(
-                        yy, _mm_mullo_epi16(cgu, du)), _mm_mullo_epi16(cgv, dv)), rnd), 6);
-                __m128i B = _mm_packs_epi32(
-                    _mm_srai_epi32(_mm_add_epi32(
-                        _mm_madd_epi16(_mm_unpacklo_epi16(Y, du), bcoef), rnd32), 6),
-                    _mm_srai_epi32(_mm_add_epi32(
-                        _mm_madd_epi16(_mm_unpackhi_epi16(Y, du), bcoef), rnd32), 6));
+                __m128i R = _mm_srai_epi16(_mm_add_epi16(yy, red), 6);
+                __m128i G = _mm_srai_epi16(_mm_add_epi16(yy, green), 6);
+                // Only blue can exceed 32767. Saturating there gives 511
+                // after shifting, still above the 255 clip below.
+                __m128i B = _mm_srai_epi16(_mm_adds_epi16(yy, blue), 6);
                 R = _mm_min_epi16(_mm_max_epi16(R, zero), maxv);
                 G = _mm_min_epi16(_mm_max_epi16(G, zero), maxv);
                 B = _mm_min_epi16(_mm_max_epi16(B, zero), maxv);

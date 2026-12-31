@@ -1,4 +1,5 @@
 #include "video_pacing.h"
+#include "video_quality.h"
 #include "carplay_controls.h"
 #include <cstdio>
 #include <limits>
@@ -90,7 +91,35 @@ static void replay(bool present) {
                 p.sample.totalWait / 600000.);
 }
 
+static void colorBudget() {
+    VideoPacing p;
+    p.vblank(base, base + 50);
+    CHECK(!p.schedule(1, base + 4000, 0, base + 4000, false, false, true));
+    CHECK(p.schedule(2, base + 20667, 16667, base + 20667, false, false, true) == base + 22667);
+    CHECK(!p.schedule(2, base + 20667, 16667, base + 20700, true, false, true));
+    CHECK(p.synced(base + 20700));
+    allplay::VideoQuality q;
+    int64_t now = base;
+    auto upload = [&](int us) {
+        CHECK(q.active(now));
+        q.begin(now);
+        CHECK(!q.active(now));
+        now += us;
+        q.finish(now);
+    };
+    upload(24000);
+    upload(4000);
+    upload(20000);
+    upload(19000);
+    upload(20000);
+    CHECK(!q.active(now) && !q.active(now + 9999999));
+    now += 10000000;
+    upload(52000);
+    CHECK(!q.active(now));
+}
+
 int main() {
+    colorBudget();
     interaction();
     clockAndSpikes();
     replay(false);

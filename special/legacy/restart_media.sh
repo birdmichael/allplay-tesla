@@ -310,7 +310,8 @@ fi
 set -- /sbin/chpst -u "$user" /usr/bin/env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin \
     HOME=/home/tesla DISPLAY=:0.0 TMPDIR=/tmp ALLPLAY_COMPACT_PIPE=1 ALLPLAY_PIXEL_565=1 PIPEWIRE_RUNTIME_DIR="$PIPEWIRE_RUNTIME_DIR" \
     PIPEWIRE_CONFIG_NAME="$PIPEWIRE_CONFIG_NAME" ALLPLAY_MIC="${ALLPLAY_MIC-on}" \
-    ALLPLAY_PACING="${ALLPLAY_PACING-on}"
+    ALLPLAY_COLOR="${ALLPLAY_COLOR-auto}" ALLPLAY_XSHM="${ALLPLAY_XSHM-1}" ALLPLAY_DRI3="${ALLPLAY_DRI3-auto}" \
+    ALLPLAY_SHARED_FRAMES="${ALLPLAY_SHARED_FRAMES-1}" ALLPLAY_PACING="${ALLPLAY_PACING-on}"
 if [ -n "$LIBVA_DRIVER_NAME" ]; then
     set -- "$@" "LIBVA_DRIVER_NAME=$LIBVA_DRIVER_NAME"
 fi
@@ -318,7 +319,7 @@ nohup "$@" ./carplay-supervisor --allplay --qtcar-native </dev/null >"$base/work
 supervisor=$!
 echo "$supervisor" >"$base/supervisor.pid"
 n=0
-while [ "$n" -lt 80 ] && kill -0 "$supervisor" 2>/dev/null; do
+while [ "$n" -lt 300 ] && kill -0 "$supervisor" 2>/dev/null; do
     sleep 0.1
     n=$((n+1))
     read -r rx view gen <"$base/workers" || continue

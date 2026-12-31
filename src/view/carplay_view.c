@@ -19,7 +19,8 @@
 #include <time.h>
 #include <unistd.h>
 #define CARPLAY_CONTROLS_CAIRO
-#include "carplay_controls.h"
+#include "frame_transport.h"
+#include "shm_upload.h"
 #include "layout_preferences.h"
 #include "park_channel.h"
 #include "settings.h"
@@ -71,6 +72,10 @@ typedef struct {
     int preview_x, preview_y;
     bool tagged, dynamic, locked, qtcar_native, allplay, compact, compact_pipe;
     bool pixels_565, frame565_active;
+    unsigned char *shared;
+    ShmUpload upload;
+    unsigned epoch;
+    size_t pipe_capacity;
     bool saw_compact, direct_video, await_remap_frame;
     enum { SWAP_IDLE, SWAP_PRESSED, SWAP_WAIT_VIDEO, SWAP_WAIT_HOST } swap;
     int64_t area_deadline;
@@ -229,7 +234,7 @@ static Picture rgb_picture(const View *v, int w, int h) {
 }
 
 static void layout(View *v, Size size, bool resize) {
-    if (v->allplay && (!v->back || size.w != v->window.w || size.h != v->window.h)) {
+    if (v->allplay && !v->pixels_565 && (!v->back || size.w != v->window.w || size.h != v->window.h)) {
         if (v->back) XRenderFreePicture(v->d, v->back);
         v->back = rgb_picture(v, size.w, size.h);
     }
@@ -789,9 +794,14 @@ static void read_native_layout(View *v, bool initial) {
             // Both strips are centered below the video. Erase the wider one
             // so dropping a button leaves no old glyphs behind.
             SettingsBar area = old.w > v->settings.bar.w ? old : v->settings.bar;
-            fill_background(v, area.x, area.y, area.w, area.h);
-            compose_toolbar(v);
-            submit_region(v, area.x, area.y, area.w, area.h);
+            if (v->pixels_565) {
+                fill_background_to(v, v->target, area.x, area.y, area.w, area.h);
+                compose_toolbar_to(v, v->target);
+            } else {
+                fill_background(v, area.x, area.y, area.w, area.h);
+                compose_toolbar(v);
+                submit_region(v, area.x, area.y, area.w, area.h);
+            }
         }
     }
 }
@@ -1115,7 +1125,7 @@ static bool report_present(View *v, bool timed, bool fresh, int64_t arrival) {
     int64_t now = view_time_us();
     const char *clock = !timed ? "unknown" : v->pacing_off ? "off" : "software";
 #ifdef ALLPLAY_PRESENT_CLOCK
-    if (v->direct_video && timed && v->clock.last_valid &&
+    if (timed && v->clock.last_valid &&
         (uint64_t)now - v->clock.last_valid < 1000000) clock = "xpresent";
 #endif
     view_stats_record(&v->stats, !hidden, fresh, arrival, now, hidden ? hidden : "video", clock);
@@ -1254,6 +1264,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                     (uint32_t)m[0] == v->frame) {
                     if (m[2] != 0 && !(m[2] == 1 && v->video.w == WIDE)) break;
                     status_page(v, false);
+                    v->frame565_active = false;
                     v->direct_video = true;
                     v->decoder = CARPLAY_DECODE_HARDWARE; // Direct pixmaps require a VAAPI frame.
                     v->codec = carplay_frame_codec(m[3]);
@@ -1369,6 +1380,8 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
         if (used != needed) continue;
         used = 0;
         bool source_changed = false, area_changed = false;
+        int slot = -1;
+        bool color_frame = false;
         if (v->tagged) {
             if (!frame_size) {
                 uint32_t w = header[0] | ((uint32_t)header[1] << 8) |
@@ -1376,6 +1389,18 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 incoming_decoder = raw_timing ? carplay_raw_decoder(w) : CARPLAY_DECODE_UNKNOWN;
                 incoming_codec = raw_timing ? carplay_frame_codec(w) : CARPLAY_CODEC_UNKNOWN;
                 w &= ~(incoming_decoder | incoming_codec);
+                if (raw_timing && v->pixels_565 && carplay_color_tag(w & 0xffffu)) {
+                    if (!v->shared || (w & 0xffffu) != v->epoch + 1) continue;
+                    color_frame = true;
+                    slot = 0;
+                    w = (w & 0xffff0000u) | WIDE;
+                } else if (raw_timing && v->pixels_565 && carplay_shared_tag(w & 0xffffu)) {
+                    unsigned id = (w & 0xffffu) - CARPLAY_SLOT_WIDTH;
+                    // A replacement viewer can see the previous viewer's final notification.
+                    if (!v->shared || id / CARPLAY_SLOT_COUNT != v->epoch) continue;
+                    slot = id % CARPLAY_SLOT_COUNT;
+                    w = (w & 0xffff0000u) | WIDE;
+                }
                 timed = raw_timing && (w & CARPLAY_TIMED_FRAME);
                 incoming_status = raw_timing && w == (WIDE | CARPLAY_STATUS_FRAME);
                 fresh = timed && (w & CARPLAY_FRESH_FRAME);
@@ -1388,13 +1413,23 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                     return 1;
                 }
                 incoming_width = (int)w;
-                frame_size = frame_bytes(v, incoming_width);
-                if (v->pixels_565 && !incoming_status) {
-                    frame_size = (v->compact_pipe && incoming_compact)
-                                     ? (size_t)NARROW * VIDEO_H * 2
-                                     : frame_size / 2;
+                if (slot < 0) {
+                    frame_size = carplay_payload_bytes(incoming_width, v->qtcar_native,
+                        v->compact_pipe, incoming_compact, v->pixels_565, incoming_status);
+                    if (frame_size > v->pipe_capacity) {
+                        char *data = realloc(v->image->data, frame_size);
+                        if (!data) return 1;
+                        v->image->data = data;
+                        v->pipe_capacity = frame_size;
+                    }
+                    continue;
                 }
-                continue;
+                if (incoming_status && (slot != 0 || color_frame)) return 1;
+                if (v->pipe_capacity > CARPLAY_SLOT_BYTES) {
+                    free(v->image->data);
+                    v->image->data = NULL;
+                    v->pipe_capacity = 0;
+                }
             }
             frame_size = 0;
             // Drain old frames without resizing back to a superseded layout.
@@ -1402,15 +1437,19 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 continue;
             source_changed = incoming_width != v->video.w;
             area_changed = incoming_compact != v->compact;
-            if (v->area_deadline && v->swap != SWAP_PRESSED && !source_changed && !area_changed) continue;
+            if (v->area_deadline && v->swap != SWAP_PRESSED && !source_changed && !area_changed) {
+                if (slot >= 0) printf("slot %u %d\n", v->epoch,
+                    color_frame ? CARPLAY_COLOR_DONE : incoming_status ? CARPLAY_STATUS_DONE : slot);
+                continue;
+            }
             if ((v->dynamic || source_changed) && !apply_layout(v, incoming_width)) {
                 fprintf(stderr, "Cannot resize video surface\n");
                 return 1;
             }
         }
-        v->frame565_active = v->pixels_565 && !incoming_status;
-        if (v->pixels_565 && !incoming_status) {
-            int fw = incoming_compact ? NARROW : incoming_width;
+        v->frame565_active = v->pixels_565 && !incoming_status && !color_frame;
+        if (v->frame565_active) {
+            int fw = incoming_compact && v->compact_pipe ? NARROW : incoming_width;
             int fh = incoming_compact ? VIDEO_H :
                      (int)(frame_bytes(v, incoming_width) / 4 / (size_t)incoming_width);
             XImage img = {0};
@@ -1422,8 +1461,21 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
             img.bitmap_pad = 16;
             img.byte_order = LSBFirst;
             img.format = ZPixmap;
-            img.data = (char *)v->image->data;
-            XPutImage(d, v->frame565, v->gc565, &img, 0, 0, 0, 0, fw, fh);
+            img.data = slot < 0 ? v->image->data : (char *)v->shared + slot * CARPLAY_SLOT_BYTES;
+            const int visible = incoming_compact ? NARROW : fw;
+            if (slot < 0 || !upload_frame(&v->upload, d, v->frame565, v->gc565,
+                                          fw, fh, visible, 16, slot * CARPLAY_SLOT_BYTES))
+                XPutImage(d, v->frame565, v->gc565, &img, 0, 0, 0, 0, visible, fh);
+        } else if (slot >= 0) {
+            XImage page = *v->image;
+            page.data = (char *)v->shared;
+            if (incoming_compact && v->compact_pipe) {
+                page.width = NARROW;
+                page.height = VIDEO_H;
+                page.bytes_per_line = NARROW * 4;
+            }
+            if (!upload_frame(&v->upload, d, v->frame, v->gc, page.width, page.height, page.width, 24, 0))
+                XPutImage(d, v->frame, v->gc, &page, 0, 0, 0, 0, page.width, page.height);
         } else if (v->compact_pipe && incoming_compact) {
             XImage crop = *v->image;
             crop.width = NARROW;
@@ -1433,13 +1485,15 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
         } else {
             XPutImage(d, v->frame, v->gc, v->image, 0, 0, 0, 0, v->video.w, v->video.h);
         }
+        if (slot >= 0) {
+            int ack = incoming_status ? CARPLAY_STATUS_DONE : slot;
+            if (color_frame) ack = v->upload.connection ? CARPLAY_COLOR_DONE : CARPLAY_COLOR_OFF;
+            printf("slot %u %d\n", v->epoch, ack);
+        }
         status_page(v, incoming_status);
         v->direct_video = v->await_remap_frame = false;
         v->decoder = incoming_status ? CARPLAY_DECODE_UNKNOWN : incoming_decoder;
         v->codec = incoming_status ? CARPLAY_CODEC_UNKNOWN : incoming_codec;
-#ifdef ALLPLAY_PRESENT_CLOCK
-        v->clock.pending = false;
-#endif
         if (v->qtcar_native && (source_changed || area_changed))
             native_area(v, incoming_compact);
         // Some window managers park a new top-level window before its
@@ -1449,7 +1503,15 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
             XMoveWindow(d, v->win, v->preview_x, v->preview_y);
         v->ready = true;
         if (!v->park.mode && (!v->settings.open || source_changed || area_changed)) present(v);
-        if (v->qtcar_native) report_present(v, timed, fresh, received);
+        if (v->qtcar_native) {
+            bool visible = report_present(v, timed, fresh, received);
+#ifdef ALLPLAY_PRESENT_CLOCK
+            if (!visible || !timed) v->clock.pending = false;
+            else if (fresh && slot >= 0) present_clock_sample(&v->clock);
+#else
+            (void)visible;
+#endif
+        }
         report_frame(v);
         if ((first || source_changed) && direct) {
             // Publish each new pixmap only after the initial upload completes.
@@ -1552,9 +1614,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     v.image = image;
-    size_t capacity = v.tagged ? frame_bytes(&v, WIDE) :
-                      (size_t)image->bytes_per_line * image->height;
-    if (!v.demo && !(image->data = malloc(capacity))) {
+    // Tagged streams may never need a local buffer. Allocate it only when
+    // an actual pipe payload arrives (including after a shared frame).
+    if (!v.demo && !v.tagged && !(image->data = malloc((size_t)image->bytes_per_line * image->height))) {
         perror("frame buffer");
         return 1;
     }
@@ -1612,7 +1674,7 @@ int main(int argc, char **argv) {
     XRenderSetPictureFilter(d, v.source, FilterBilinear, NULL, 0);
     if (v.pixels_565) {
         XRenderPictFormat *f565 = rgb565_format(d);
-        v.frame565 = XCreatePixmap(d, v.win, WIDE, WIDE_H, 16);
+        v.frame565 = XCreatePixmap(d, v.win, WIDE, carplay_frame_height(WIDE, v.qtcar_native), 16);
         if (f565 && v.frame565) v.gc565 = XCreateGC(d, v.frame565, 0, NULL);
         if (f565 && v.frame565 && v.gc565)
             v.source565 = XRenderCreatePicture(d, v.frame565, f565, 0, NULL);
@@ -1651,6 +1713,19 @@ int main(int argc, char **argv) {
     } else if (v.tagged) {
         printf("layout %d 0\n", NARROW);
         if (v.qtcar_native) {
+            const char *epoch = getenv("ALLPLAY_VIEW_EPOCH");
+            int fd = -1;
+            if (v.pixels_565 && epoch && (v.shared = carplay_map_frames(false, &fd))) {
+                bool fast = upload_attach(&v.upload, d, fd);
+                close(fd);
+                const char *version = getenv("ALLPLAY_FRAME_VERSION");
+                const char *mode = getenv("ALLPLAY_COLOR");
+                bool adaptive = fast && version && !strcmp(version, "2") && (!mode || !strcmp(mode, "auto"));
+                fprintf(stderr, "AllPlay upload=%s color=%s\n", fast ? "MIT-SHM" : "XPutImage",
+                        adaptive ? "auto" : "rgb565");
+                v.epoch = (unsigned)strtoul(epoch, NULL, 10) % CARPLAY_EPOCHS;
+                printf("slot %u %d\n", v.epoch, adaptive ? CARPLAY_COLOR_READY : CARPLAY_SLOTS_READY);
+            }
             v.touch_atom = XInternAtom(d, ALLPLAY_TOUCH_ATOM, False);
             XSetSelectionOwner(d, v.touch_atom, v.win, CurrentTime);
             v.ota_atom = XInternAtom(d, ALLPLAY_OTA_ATOM, False);
@@ -1676,6 +1751,7 @@ int main(int argc, char **argv) {
     present_clock_close(&v.clock);
 #endif
     cancel_touch(&v);
+    if (v.shared) munmap(v.shared, CARPLAY_SHARED_BYTES);
     XDestroyImage(v.image);
     if (v.hud.picture) XRenderFreePicture(d, v.hud.picture);
     if (v.hud.underlay) XRenderFreePicture(d, v.hud.underlay);
@@ -1689,5 +1765,6 @@ int main(int argc, char **argv) {
     XFreeGC(d, v.gc);
     if (v.win) XDestroyWindow(d, v.win);
     XCloseDisplay(d);
+    upload_close(&v.upload);
     return status;
 }
