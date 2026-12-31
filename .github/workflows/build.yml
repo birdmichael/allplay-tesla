@@ -11,7 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # Supersede old PR builds, but let every main build finish.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -92,7 +93,7 @@ jobs:
       contents: write
     concurrency:
       group: publish-atom
-      cancel-in-progress: false
+      queue: max
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
@@ -110,24 +111,35 @@ jobs:
             sha256sum "$name.tar.gz" | cmp - "$name.tar.gz.sha256"
           done
 
-      - name: Publish only the current main commit
+      - name: Publish both packages for this main build
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
-            echo "main has advanced, skipping outdated build"
-            exit 0
-          fi
           tag="atom-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:10}"
-          if gh release view "$tag" --json isDraft --jq '.isDraft' | grep -qx false; then
-            echo "$tag is already published"
-            exit 0
-          fi
           files=()
           for variant in full hosted; do
             archive="dist/bm-carplay-atom-2026.2.11-$variant-$GITHUB_SHA.tar.gz"
             files+=("$archive" "$archive.sha256")
           done
-          gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" --latest \
-            --title "Bm Carplay · Atom 2026.2.11 · ${GITHUB_SHA:0:10}" \
-            --notes "Intel Atom MCU2 · 2026.2.11。full 为完整包，hosted 仅供已注册界面的宿主使用。两个包均不含 MFi 身份文件。请核对固件和 SHA-256，安全驻车后按 [安装说明](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md#安装) 操作。"
+
+          # Resume only this run's draft. Never replace published assets.
+          if existing=$(gh release view "$tag" --json isDraft,targetCommitish,url 2>/dev/null); then
+            if [[ $(jq -r .isDraft <<< "$existing") == false ]]; then
+              jq -r .url <<< "$existing"
+              exit 0
+            fi
+            test "$(jq -r .targetCommitish <<< "$existing")" = "$GITHUB_SHA"
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --draft \
+              --title "Bm Carplay · Atom 2026.2.11 · #$GITHUB_RUN_NUMBER" \
+              --notes "Intel Atom MCU2 · 2026.2.11。full 为完整包，hosted 仅供已注册界面的宿主使用。两个包均不含 MFi 身份文件。请核对固件和 SHA-256，安全驻车后按 [安装说明](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md#安装) 操作。"
+          fi
+          gh release upload "$tag" "${files[@]}" --clobber
+          gh release view "$tag" --json assets --jq '.assets[].name' | sort > uploaded
+          printf '%s\n' "${files[@]#dist/}" | sort | diff -u - uploaded
+
+          # A slower build still gets a release, without demoting a newer one.
+          head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          latest=false
+          if [[ "$head" == "$GITHUB_SHA" ]]; then latest=true; fi
+          gh release edit "$tag" --draft=false --latest="$latest"
