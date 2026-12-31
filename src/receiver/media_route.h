@@ -22,7 +22,11 @@ public:
         : path(socketPath), readPlayback(read), nativeMixerOnly(mixerOnly), pauseNative(pause) {}
     ~MediaRoute();
     bool acquire(const char** device = nullptr, const MusicStart& start = {});
-    void musicWritten(uint64_t generation);
+    // Stream identity is independent of the phone connection. One phone
+    // can stop and restart AAC without reconnecting the control channel.
+    uint64_t beginMusic();
+    void endMusic(uint64_t stream);
+    void musicWritten(uint64_t stream, uint64_t generation);
     bool takePause(uint64_t generation);
     bool blocked() const { return held.load(); }
     bool failed() const { return fault.load(); }
@@ -51,11 +55,12 @@ private:
     std::mutex mutex;
     unsigned users = 0;
     Snapshot active;
-    Clock::time_point retryAfter{}, nextPause{};
+    Clock::time_point retryAfter{};
     std::atomic<bool> fault{false}, revoked{true};
     std::atomic<bool> held{false};
-    std::atomic<uint64_t> musicGeneration{0}, pauseGeneration{0};
-    std::atomic<int64_t> lastMusic{0}, pauseDeadline{0};
+    // Never take the route lock or perform I/O under this lock.
+    std::mutex musicMutex;
+    uint64_t sequence = 0, currentStream = 0, musicGeneration = 0, pauseGeneration = 0;
     std::thread monitor;
     std::condition_variable changed;
     bool stopping = false;

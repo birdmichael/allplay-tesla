@@ -1,6 +1,7 @@
 #include "audio_output.h"
 #include "park_audio.h"
 #include "media_route.h"
+#include "music_onset.h"
 #include "car_audio.h"
 #include "drive_status.h"
 
@@ -199,7 +200,10 @@ class Player {
     std::thread worker;
     uint64_t dropped = 0;
     bool music = false;
-    std::atomic<bool> mutedStart{false};
+    MusicOnset onset;
+    bool pendingStart = false;
+    std::atomic<uint64_t> stream{0};
+    bool mainMusic() const { return music && !alternate && outputs.media.route; }
 
     // Loopback tests have no rootd. Both real sinks share the same switch.
     bool enabled() const { return !outputs.media.route || carAudioEnabled(); }
@@ -214,10 +218,11 @@ class Player {
         unsigned revision = audioRevision.load();
         int level = 100;
         const auto session = controlGeneration.load();
-        const auto expires = Clock::now() + 1500ms;
-        bool starting = atomMixer && music && !alternate && sink->route;
+
         while (!stopping.load()) {
             Block block;
+            bool starting = false;
+            uint64_t blockStream = 0;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 // Wake periodically so a settings change can release the route
@@ -228,6 +233,8 @@ class Player {
                 const unsigned wanted = audioRevision.load();
                 if (revision != wanted || !enabled() || !mix.gain(alternate, music, false)) {
                     revision = wanted;
+                    pendingStart = false;
+                    if (mainMusic()) sink->route->endMusic(stream.exchange(0));
                     dropped += queued / queueChannels;
                     queue.clear();
                     queued = 0;
@@ -249,6 +256,9 @@ class Player {
                         prebuffer = false;
                     }
                     if (stopping.load()) break;
+                    starting = pendingStart;
+                    pendingStart = false;
+                    blockStream = stream.load();
                     block = std::move(queue.front());
                     queue.pop_front();
                     queued -= block.size();
@@ -261,15 +271,11 @@ class Player {
             const size_t frames = block.size() / queueChannels;
             MediaRoute::MusicStart start;
             if (starting) {
-                // Ignore the AAC priming packets. A network stall, a route
-                // retry or the tail after a phone pause cannot rearm this.
-                if (std::none_of(block.begin(), block.end(), [](int16_t v) { return v > 8 || v < -8; }))
-                    continue;
-                starting = false;
+                if (!pcm.valid()) pcm.close();
                 start = [&] {
                     bool on = false;
                     return session && session == controlGeneration.load() && !stopping.load() &&
-                           !mutedStart.load() && Clock::now() < expires && revision == audioRevision.load() &&
+                           blockStream && blockStream == stream.load() && revision == audioRevision.load() &&
                            musicControlsUntil.load() > audioNowMs() && currentMix().gain(false, true, false) &&
                            !(outputs.activity && outputs.activity->active()) && car_audio_read(nullptr, &on) && on;
                 };
@@ -312,10 +318,13 @@ class Player {
                 // Only transient contention retries. A failed cabin PCM stays
                 // disarmed across new streams until explicit audio repair.
                 std::unique_lock<std::mutex> lock(mutex);
-                ready.wait_for(lock, 1s, [&]{ return stopping.load(); });
-                dropped += frames + queued / queueChannels;
-                queue.clear();
-                queued = 0;
+                ready.wait_for(lock, 1s, [&]{ return stopping.load() || pendingStart; });
+                dropped += frames;
+                if (!pendingStart) {
+                    dropped += queued / queueChannels;
+                    queue.clear();
+                    queued = 0;
+                }
                 prebuffer = true;
                 continue;
             }
@@ -333,7 +342,8 @@ class Player {
             peak = std::max(peak, blockPeak);
             if (music && !alternate && sink->route && blockPeak > 8) {
                 lastOutput = audioNowMs();
-                sink->route->musicWritten(controlGeneration.load());
+                if (session == controlGeneration.load())
+                    sink->route->musicWritten(blockStream, session);
             }
             if (n && Clock::now() >= report) {
                 std::fprintf(stderr, "playback device=%s frames_written=%llu underruns=%u stream=%s peak=%d\n",
@@ -353,20 +363,38 @@ public:
     void start(bool aac) {
         if (outputs.media.name.empty()) return;
         music = aac;
-        mutedStart = false;
+        onset = {};
+        pendingStart = false;
         stopping = false;
         worker = std::thread([this] { run(); });
     }
-    void enqueue(Block block) {
+    void enqueue(Block block, bool emptyAac) {
         if (block.empty() || !worker.joinable()) return;
-        if (music && !alternate && outputs.media.route) lastInput = audioNowMs();
+        if (mainMusic()) lastInput = audioNowMs();
         if (!enabled() || !currentMix().gain(alternate, music, false)) {
-            mutedStart = true;
+            onset.mute();
             return;
         }
         // Two AAC bursts fit even if the playback thread is descheduled.
         const size_t limit = rate * queueChannels * (music ? 900 : 250) / 1000;
         std::lock_guard<std::mutex> lock(mutex);
+        if (mainMusic()) {
+            if (atomMixer) {
+                const bool audible = std::any_of(block.begin(), block.end(),
+                    [](int16_t v) { return v > 8 || v < -8; });
+                const auto action = onset.observe(audible, emptyAac, outputs.media.route->blocked());
+                if (action == MusicOnset::Action::prime) return;
+                if (action == MusicOnset::Action::play) {
+                    // Discard any buffered tail from before the phone resumed.
+                    dropped += queued / queueChannels;
+                    queue.clear();
+                    queued = 0;
+                    stream = outputs.media.route->beginMusic();
+                    pendingStart = true;
+                }
+            }
+            if (!stream.load()) stream = outputs.media.route->beginMusic();
+        }
         while (!queue.empty() && queued + block.size() > limit) {
             dropped += queue.front().size() / queueChannels;
             queued -= queue.front().size();
@@ -381,6 +409,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex);
             stopping = true;
+            if (mainMusic()) outputs.media.route->endMusic(stream.exchange(0));
         }
         ready.notify_one();
         worker.join();
@@ -426,7 +455,7 @@ class Audio final : public core::IAudioOutput {
         reportedError = true;
     }
 
-    void submit(const uint8_t** input, int count, AVSampleFormat fmt) {
+    void submit(const uint8_t** input, int count, AVSampleFormat fmt, bool emptyAac = false) {
         ++frames;
         samples += count;
         if (outputs.media.name.empty()) return;
@@ -451,7 +480,7 @@ class Audio final : public core::IAudioOutput {
         const int n = swr_convert(converter, &dest, capacity, input, count);
         if (n < 0) { error("sample conversion failed"); return; }
         block.resize(size_t(n) * queueChannels);
-        player.enqueue(std::move(block));
+        player.enqueue(std::move(block), emptyAac);
     }
 
 public:
@@ -494,7 +523,7 @@ public:
             while (avcodec_receive_frame(aac, frame) == 0) {
                 if (frame->ch_layout.nb_channels == inputChannels && frame->sample_rate == inputRate) {
                     const uint8_t* planes[] = {frame->data[0], frame->data[1]};
-                    submit(planes, frame->nb_samples, AVSampleFormat(frame->format));
+                    submit(planes, frame->nb_samples, AVSampleFormat(frame->format), length == 6);
                 } else error("AAC format differs from SETUP");
                 av_frame_unref(frame);
             }

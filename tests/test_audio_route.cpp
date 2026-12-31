@@ -1,5 +1,6 @@
 // Offline test of the media route protocol. No audio device or system daemon.
 #include "media_route.h"
+#include "music_onset.h"
 #include "audio_output.h"
 #include <atomic>
 #include <chrono>
@@ -222,7 +223,7 @@ void webPlayback(Daemon& daemon) {
         const char *pcm = "mediaserver";
         CHECK(route.acquire(&pcm) && !std::strcmp(pcm,"chromium_app"));
         CHECK(!route.acquire()); // caller must support the borrowed PCM
-        route.musicWritten(7);
+        route.musicWritten(route.beginMusic(), 7);
         player = state;
         for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
         CHECK(!route.valid() && route.blocked());
@@ -237,7 +238,7 @@ void webPlayback(Daemon& daemon) {
         MediaRoute route(endpoint.sun_path, sample, true);
         const char *pcm = "mediaserver";
         CHECK(route.acquire(&pcm));
-        route.musicWritten(12);
+        route.musicWritten(route.beginMusic(), 12);
         player = Playback::unknown;
         for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
         CHECK(!route.valid() && !route.takePause(12));
@@ -255,7 +256,7 @@ void webPlayback(Daemon& daemon) {
         MediaRoute route(endpoint.sun_path, sample, true);
         const char *pcm = "mediaserver";
         CHECK(route.acquire(&pcm));
-        if (stale) route.musicWritten(7);
+        if (stale) route.musicWritten(route.beginMusic(), 7);
         player = Playback::otherSource;
         for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
         CHECK(!route.valid() && !route.takePause(8) && !route.takePause(7));
@@ -299,20 +300,59 @@ void webPlayback(Daemon& daemon) {
         CHECK(pauses == before + 1);
         if (next == Playback::paused) {
             CHECK(!std::strcmp(pcm, "chromium_app"));
-            route.musicWritten(9);
+            route.musicWritten(route.beginMusic(), 9);
             player = Playback::playing;
             for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
             CHECK(!route.valid() && route.takePause(9) && !route.takePause(9));
             route.release();
         }
-        CHECK(!route.acquire(&pcm, start) && pauses == before + 1);
+        CHECK(!route.acquire(&pcm) && pauses == before + 1); // passive retry cannot issue pause
+        if (next == Playback::paused) {
+            CHECK(route.acquire(&pcm, start) && pauses == before + 2); // immediate new play
+            route.release();
+        }
     }
     player = Playback::playing;
     CHECK(!MediaRoute(endpoint.sun_path, sample, true, [] { return false; }).acquire(&pcm, start));
     CHECK(!MediaRoute(endpoint.sun_path, sample, true, pause).acquire(&pcm, [] {
         return player == Playback::playing; // phone stopped during handoff
     }));
-    std::puts("OK: explicit bidirectional pause, confirmation, stale intent and cooldown");
+    // Retain the live stream across long quiet passages, but discard a
+    // queued pause when the stream ends or a newer stream replaces it.
+    for (int mode : {0, 1, 2}) {
+        player = Playback::paused;
+        MediaRoute route(endpoint.sun_path, sample, true, pause);
+        const auto stream = route.beginMusic();
+        CHECK(route.acquire(&pcm));
+        route.musicWritten(stream, 12);
+        if (!mode) std::this_thread::sleep_for(1600ms);
+        player = Playback::playing;
+        for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
+        CHECK(!route.valid());
+        if (mode == 1) route.endMusic(stream);
+        if (mode == 2) {
+            const auto newer = route.beginMusic();
+            route.endMusic(stream);
+            CHECK(newer != stream);
+        }
+        CHECK(route.takePause(12) == (mode == 0));
+        CHECK(!route.takePause(12));
+        route.release();
+    }
+    MusicOnset onset;
+    using Action = MusicOnset::Action;
+    for (int i=0; i<400; ++i) CHECK(onset.observe(false, true, false) == Action::prime);
+    CHECK(onset.observe(true, false, false) == Action::play);
+    CHECK(onset.observe(true, false, true) == Action::continueStream);
+    CHECK(onset.observe(false, false, true) == Action::continueStream);
+    CHECK(onset.observe(true, false, true) == Action::continueStream);
+    CHECK(onset.observe(false, true, true) == Action::prime);
+    CHECK(onset.observe(true, false, true) == Action::play);
+    CHECK(onset.observe(true, false, true) == Action::continueStream);
+    MusicOnset disabled;
+    disabled.mute();
+    CHECK(disabled.observe(true, false, false) == Action::continueStream);
+    std::puts("OK: immediate handoff, late start, same-stream resume, silence and stale stream cancellation");
     CHECK(daemon.enables == starts && daemon.disables == stops);
     daemon.extra = "";
     daemon.flags = "a2dp_active: 0\n";
