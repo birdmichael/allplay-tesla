@@ -1,0 +1,78 @@
+name: Build Atom
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Atom 2026.2.11 (hosted)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ALLPLAY_BUILD_IMAGE: local/allplay-tesla:ci
+      PACKAGE: bm-carplay-atom-2026.2.11-hosted-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Prepare Qt 4.8.7 headers
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --retry 3 --output qt.deb \
+            'https://archive.debian.org/debian/pool/main/q/qt4-x11/libqt4-dev_4.8.7+dfsg-18+deb10u1_amd64.deb'
+          echo '8025072635c02e53c828cae95be31603fe154bc4734e11fb54f7a5dcba88b9e2  qt.deb' | sha256sum --check
+          dpkg-deb --extract qt.deb qt
+          echo "QT4_INCLUDE=$PWD/qt/usr/include/qt4" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: third_party/ffmpeg/libavformat.a
+          key: libavformat-linux-amd64-${{ hashFiles('Dockerfile', 'scripts/build-ffmpeg.sh') }}
+
+      - name: Build FFmpeg and run the release build with tests
+        run: |
+          bash scripts/build-ffmpeg.sh --docker
+          bash scripts/build.sh --docker --test --build-dir ci-atom \
+            -DALLPLAY_QTCAR_PROFILE=2026.2.11
+
+      - name: Package the registered app without vehicle identity
+        run: |
+          mkdir dist
+          docker run --rm --platform linux/amd64 --network none \
+            --user "$(id -u):$(id -g)" -e ALLPLAY_SKIP_IDENTITY=1 \
+            -v "$PWD:/src:ro" -v "$PWD/build/ci-atom:/build" -v "$PWD/dist:/dist" \
+            "$ALLPLAY_BUILD_IMAGE" cmake --install /build --prefix /dist/allplay-tesla
+          cd dist
+          for program in allplay-rootd allplay-usb allplay-btbridge carplay-allplay carplay-supervisor carplay-view; do
+            test -x "allplay-tesla/bin/$program"
+          done
+          test -x allplay-tesla/apps/AllPlayView/libAllPlayView.so
+          test -f allplay-tesla/compatibility/2026.2.11/qtcar.buildids
+          test ! -e allplay-tesla/identity
+          test ! -e allplay-tesla/inject
+          tar -czf "$PACKAGE.tar.gz" allplay-tesla
+          sha256sum "$PACKAGE.tar.gz" > "$PACKAGE.tar.gz.sha256"
+
+      - name: Upload build and checksum
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ env.PACKAGE }}
+          path: |
+            dist/${{ env.PACKAGE }}.tar.gz
+            dist/${{ env.PACKAGE }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

@@ -62,6 +62,14 @@ Bm Carplay 直接运行在车机上，无需额外的 CarPlay 盒子。首次配
 
 ## 安装
 
+### GitHub Actions 自动编译
+
+推送到 `main` 或向 `main` 提交 PR 时，[Build Atom](https://github.com/birdmichael/allplay-tesla/actions/workflows/build.yml) 会自动编译、运行测试并检查打包结果。也可以在该页面选择 **Run workflow** 手动构建。
+
+推送和手动运行成功后，在该次运行的 **Artifacts** 下载带提交号的压缩包，保留 14 天。解压外层 ZIP 后，在 Linux 中运行 `sha256sum -c *.tar.gz.sha256` 校验，再解压 `.tar.gz` 以保留执行权限。
+
+自动构建采用 [Atom 2026.2.11 已注册界面配置](DEVELOPMENT.md#2026211-已注册界面)，包含六个程序、Qt 界面插件及配套资源。仅适用于宿主已注册 AllPlayView 的环境，未包含启动器和 MFi 身份文件。工作流不会部署到车机。首次安装完整包请按下文操作。
+
 以下步骤适用于 **`2026.2.11-full` 完整包**。已由宿主管理应用注册和启动的环境，请按[已注册界面的构建说明](DEVELOPMENT.md#2026211-已注册界面)操作。仓库里的 Shell 脚本可用 `bash` 调用。
 
 ### 1. 编译
