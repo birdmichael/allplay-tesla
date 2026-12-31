@@ -143,13 +143,17 @@ void routeChanges(Daemon& daemon) {
     using namespace std::chrono_literals;
     const int starts = daemon.enables, stops = daemon.disables;
     for (auto flag : {"a2dp_active: 1\n", "call_active: 1\n", "ecall_active: 1\n",
-                      "soc_call_active: 1\n", "bt_headset_active: 1\n", "a2dp_active: ?\n"}) {
+                      "soc_call_active: 1\n", "bt_headset_active: 1\n", "bt_headset_active:1\n",
+                      "a2dp_active:1\n", "a2dp_active: ?\n"}) {
         daemon.flags = flag;
         CHECK(!MediaRoute(endpoint.sun_path).acquire());
     }
-    daemon.flags = "a2dp_active: 0\n";
+    daemon.flags = "a2dp_active: 0\nbt_headset_active:0\nmusic_active: 1\n";
     daemon.extra = "stream: chromium-app\nowner: master-source-controller\n"
-                   "enabled: 1\npcm: chromium-app\nsink: SINK_CABIN\n";
+                   "role: ROLE_MUSIC\nenabled: 1\npcm: chromium-app\nsink: SINK_CABIN\n"
+                   "sink_dev: SINK_DEV_MEDIA0\n";
+    CHECK(!MediaRoute(endpoint.sun_path).acquire());
+    daemon.owner = "allplay";
     CHECK(!MediaRoute(endpoint.sun_path).acquire());
     daemon.extra = "";
     daemon.owner = "allplay";

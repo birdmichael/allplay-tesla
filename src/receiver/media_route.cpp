@@ -109,7 +109,14 @@ MediaRoute::Snapshot MediaRoute::status() const {
     while (std::getline(lines, line)) {
         std::istringstream fields(line);
         std::string key, value;
-        fields >> key >> value;
+        fields >> key;
+        // Atom pads short keys but emits e.g. "bt_headset_active:1"
+        // without whitespace when the key fills the entire column.
+        const auto colon = key.find(':');
+        if (colon != std::string::npos && colon + 1 < key.size()) {
+            value = key.substr(colon + 1);
+            key.resize(colon + 1);
+        } else fields >> value;
         if (key.empty()) continue;
         if (key == "stream" && value == "list:") {
             if (list) return {};
