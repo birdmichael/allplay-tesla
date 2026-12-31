@@ -46,6 +46,8 @@ private:
         bool takeover = false;
         bool canPause = false;
         bool playerUnknown = false;
+        bool bluetoothPlaying = false;
+        bool priorityBusy = false;
     };
     using Clock = std::chrono::steady_clock;
     const std::string path;
@@ -61,6 +63,7 @@ private:
     // Never take the route lock or perform I/O under this lock.
     std::mutex musicMutex;
     uint64_t sequence = 0, currentStream = 0, musicGeneration = 0, pauseGeneration = 0;
+    uint64_t deferredGeneration = 0;
     std::thread monitor;
     std::condition_variable changed;
     bool stopping = false;

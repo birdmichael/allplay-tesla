@@ -136,6 +136,9 @@ MediaRoute::Snapshot MediaRoute::status() const {
             finish();
             // A paired phone or an idle registered input alone is not an
             // active source. Older dumps may only have the stream list.
+            result.priorityBusy = priority;
+            result.bluetoothPlaying = !priority && callFlags == 15 && bluetooth && bluetoothActive == 1 &&
+                                      musicActive == 1 && result.state == State::absent;
             result.takeover = !priority && (bluetoothActive == 1 ||
                               (bluetooth && bluetoothActive != 0) || (otherMusic && musicActive == 1));
             result.native = priority || result.takeover || (nativeMusic && musicActive != 0);
@@ -215,6 +218,19 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start) {
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         route = status();
     }
+    // The web player can detach well before the factory enables A2DP.
+    // Reuse the regular passive check, without polling the old player or
+    // sending any audiod command. Only the original stream can own this pause.
+    if (nativeMixerOnly) {
+        std::lock_guard<std::mutex> guard(musicMutex);
+        if (deferredGeneration && (route.bluetoothPlaying || route.canPause) && !fault.load()) {
+            pauseGeneration = deferredGeneration;
+            deferredGeneration = 0;
+            std::fprintf(stderr, "media takeover confirmed after detach bluetooth=%d\n",
+                         int(route.bluetoothPlaying));
+        }
+        if (route.priorityBusy) deferredGeneration = 0;
+    }
     if (intent && route.canPause && start() && !fault.load()) {
         const auto begin = Clock::now();
         const bool accepted = pauseNative();
@@ -272,7 +288,7 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start) {
     held = false;
     {
         std::lock_guard<std::mutex> guard(musicMutex);
-        musicGeneration = pauseGeneration = 0;
+        musicGeneration = pauseGeneration = deferredGeneration = 0;
         revoked = false;
     }
     ++users;
@@ -284,14 +300,14 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start) {
 
 uint64_t MediaRoute::beginMusic() {
     std::lock_guard<std::mutex> guard(musicMutex);
-    musicGeneration = pauseGeneration = 0;
+    musicGeneration = pauseGeneration = deferredGeneration = 0;
     currentStream = ++sequence;
     return currentStream;
 }
 
 void MediaRoute::endMusic(uint64_t stream) {
     std::lock_guard<std::mutex> guard(musicMutex);
-    if (stream == currentStream) currentStream = musicGeneration = pauseGeneration = 0;
+    if (stream == currentStream) currentStream = musicGeneration = pauseGeneration = deferredGeneration = 0;
 }
 
 void MediaRoute::musicWritten(uint64_t stream, uint64_t generation) {
@@ -314,6 +330,7 @@ void MediaRoute::revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool 
         stream = currentStream;
         generation = musicGeneration;
         musicGeneration = 0;
+        deferredGeneration = recheck && !takeover ? generation : 0;
         if (takeover && generation && !fault.load()) pauseGeneration = generation;
     }
     held = true;
@@ -324,16 +341,21 @@ void MediaRoute::revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool 
     // Playback fields can disappear before the first Playing snapshot.
     // Release PCM immediately, but keep the previous session's pause eligible
     // briefly. Never infer a takeover from an unavailable player or call.
+    bool priority = false;
     for (int i = 0; i < 3; ++i) {
         if (changed.wait_for(lock, std::chrono::milliseconds(100),
                              [&] { return stopping || fault.load() || valid(); })) return;
         const auto live = status();
         if (live.playerUnknown) continue;
+        priority = live.priorityBusy;
         takeover = live.takeover;
         break;
     }
     std::lock_guard<std::mutex> guard(musicMutex);
-    if (takeover && stream == currentStream && !fault.load() && !valid()) pauseGeneration = generation;
+    if (stream == currentStream && deferredGeneration == generation && (takeover || priority)) {
+        deferredGeneration = 0;
+        if (takeover && !fault.load() && !valid()) pauseGeneration = generation;
+    }
     std::fprintf(stderr, "native media recheck takeover=%d current=%d\n",
                  int(takeover), int(stream == currentStream));
 }

@@ -276,6 +276,35 @@ void webPlayback(Daemon& daemon) {
     const char *pcm = "mediaserver";
     constexpr auto safe = "music_active: 1\na2dp_active:0\ncall_active:0\necall_active:0\n"
                           "soc_call_active:0\nbt_headset_active:0\n";
+    // On Atom the web player detached ~1.5 seconds before A2DP was
+    // active, well after all immediate player rechecks had finished.
+    const auto web = daemon.extra.load();
+    for (int mode : {0, 1, 2, 3}) {
+        daemon.flags = safe;
+        daemon.extra = web;
+        player = Playback::paused;
+        MediaRoute route(endpoint.sun_path, sample, true, pause);
+        CHECK(route.acquire(&pcm));
+        const auto stream = route.beginMusic();
+        route.musicWritten(stream, 16);
+        player = Playback::unknown;
+        for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
+        CHECK(!route.valid());
+        route.release();
+        std::this_thread::sleep_for(mode == 0 ? 1550ms : 500ms);
+        CHECK(!route.takePause(16));
+        if (mode == 1) route.endMusic(stream);
+        if (mode == 2) route.beginMusic();
+        daemon.extra = "stream: a2dp\nowner: master-source-controller\n"
+                       "role: ROLE_MUSIC\nenabled: 1\npcm: a2dp\nsink: SINK_CABIN\n";
+        daemon.flags = mode == 3 ?
+            "music_active:1\na2dp_active:1\ncall_active:1\necall_active:0\nsoc_call_active:0\nbt_headset_active:0\n" :
+            "music_active:1\na2dp_active:1\ncall_active:0\necall_active:0\nsoc_call_active:0\nbt_headset_active:0\n";
+        CHECK(!route.acquire(&pcm));
+        CHECK(route.takePause(16) == (mode == 0));
+        CHECK(!route.acquire(&pcm, start) && !route.takePause(16) && !pauses);
+    }
+    daemon.extra = web;
     player = Playback::playing;
     for (auto flags : {"music_active:1\na2dp_active:0\n", "a2dp_active:1\n",
                        "a2dp_active:0\ncall_active:1\nmusic_active:1\necall_active:0\n"
