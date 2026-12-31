@@ -19,6 +19,7 @@
 // Wired link parameters also follow DiPlay's WIRED_LINK_CONFIG: maxOutgoing=4, control session version 2,
 // and **zero acknowledgements declared** (the USB path is reliable, so neither retransmission nor ACK is needed).
 #pragma once
+#include "../../../common/product_name.h"
 
 #include "iap2/link.h"
 #include "iap2/wire.h"
@@ -43,9 +44,9 @@ LinkConfig wiredLinkConfig();
 /// Identity reported in wired identification (0x1D01). Field names follow the wireless naming; values may differ —
 /// wired reports a "head unit", not an "accessory".
 struct WiredConfig {
-    std::string name         = "AllPlay";
-    std::string model        = "AllPlay1,1";
-    std::string manufacturer = "AllPlay";
+    std::string name         = BM_CARPLAY_NAME;
+    std::string model        = BM_CARPLAY_MODEL;
+    std::string manufacturer = BM_CARPLAY_NAME;
     std::string serial       = "000000000000";
     std::string firmware     = "1.0";
     std::string hardware     = "1.0";

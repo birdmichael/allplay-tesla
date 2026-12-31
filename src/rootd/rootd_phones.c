@@ -118,7 +118,9 @@ void rootd_phones_sync(DBusConnection *bus, const char *path, gid_t group,
         PairedDevice *row = lookup(&list, command->id);
         error_until = 0;
         bool ok = false;
-        if (row && command->forget && rootd_reconnect_forget(row->id, adapter)) {
+        if (row && command->priority) {
+            ok = rootd_reconnect_primary(row->id, adapter, command->priority > 0);
+        } else if (row && command->forget && rootd_reconnect_forget(row->id, adapter)) {
             publish(path, group, &list, adapter);
             ok = remove_phone(bus, owner, command->id, adapter);
             bool refreshed = inventory(bus, &list, owner, adapter);

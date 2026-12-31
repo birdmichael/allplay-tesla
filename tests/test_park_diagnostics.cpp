@@ -73,6 +73,8 @@ void capabilities() {
     auto video = std::make_shared<Video>();
     allplay::ParkProtocol park(video);
     const core::iap2::WirelessTriggerConfig wireless;
+    CHECK(wireless.name == "Bm Carplay");
+    CHECK(info.name == "Bm Carplay");
     CHECK(wireless.airPlayPort == ALLPLAY_AIRPLAY_PORT);
     allplay::ParkProtocol disabled(nullptr);
     const auto plain = core::airplay::buildInfoPlist(info, disabled.info(info));
@@ -298,7 +300,7 @@ int main() {
     while (std::fgets(line, sizeof line, log)) trace += line;
     std::fclose(log);
     for (auto expected : {"[ParkVideo]", "stream_type=102", "stream_type=130",
-                          "profile=info model=AllPlay1,1 manufacturer=AllPlay sourceVersion=950.7.1 protovers=1.1",
+                          "profile=info model=BmCarplay1,1 manufacturer=Bm Carplay sourceVersion=950.7.1 protovers=1.1",
                           "iap2_model_match=1 features=0x615653aee2 bit0=0 bit4=0 bit7=1 bit9=1",
                           "features=0x200615653aef3 bit0=1 bit4=1 bit7=1 bit9=1",
                           "ex_bit0=1 ex_bit64=1 root_caps=1 video_caps=1 width=1920 height=1080 bit35=0 bit49=1 ex_bit35=0 ex_bit49=1",

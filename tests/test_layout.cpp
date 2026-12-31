@@ -1,5 +1,6 @@
 // Exercise the QtCar window policy with a simulated clock, without Qt or X11.
 #include "layout_policy.h"
+#include "registered_app.h"
 #include "expand_trace.h"
 #include "driver_alerts.h"
 #include "qtcar_fcw.h"
@@ -1437,6 +1438,47 @@ void parkAssistAcrossShift() {
 } // namespace
 
 int main() {
+    {
+        // Test both the earlier registration and a renamed one, including
+        // a second app using the preferred name in a different window.
+        std::map<std::string,int> windows;
+        auto current = [&] {
+            return allplay::registeredAppName([&](const char *key) {
+                auto match = windows.find(key);
+                return match != windows.end() && match->second == 17;
+            });
+        };
+        CHECK(!current());
+        windows["Bm Carplay"] = 19;
+        CHECK(!current());
+        windows["AllPlay"] = 17;
+        CHECK(current() && std::string(current()) == "AllPlay");
+        windows["Bm Carplay"] = 17;
+        CHECK(current() && std::string(current()) == "Bm Carplay");
+        windows.clear();
+        windows["AllPlayView"] = 17;
+        CHECK(!current());
+    }
+    {
+        LayoutPolicy p;
+        WindowState s;
+        s.connected = s.allowed = true;
+        s.gear = Gear::Park;
+        s.screen = ScreenState::Ready;
+        CHECK(p.update(s, ALLPLAY_ON_CONNECT, 0) == Action::Select);
+        s.otherApp = true;
+        CHECK(p.update(s, ALLPLAY_ON_CONNECT, 1) == Action::Idle);
+        s.otherApp = false;
+        s.assumedPark = true;
+        CHECK(p.update(s, ALLPLAY_ON_CONNECT, 2) == Action::Idle);
+        s.assumedPark = false;
+        s.warnings = driver_alerts::ForwardCollision;
+        CHECK(p.update(s, ALLPLAY_PROFILE_FULL, 3) == Action::Idle);
+        CHECK(p.savedLayout()==Layout::Off);
+        s.warnings = 0;
+        s.gear = Gear::Drive;
+        CHECK(p.update(s, ALLPLAY_ON_CONNECT, 4) == Action::Idle);
+    }
     expansionDiagnostics();
     gearDiagnostics();
     gearStripTimeout();

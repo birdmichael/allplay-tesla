@@ -40,7 +40,9 @@ configure_file("${assets}/app.conf" "${CMAKE_BINARY_DIR}/${app_dir}/app.conf" CO
 configure_file("${ALLPLAY_ICON_PNG}" "${CMAKE_BINARY_DIR}/${app_dir}/allplay.png" COPYONLY)
 # MODULE libraries must stay executable on the installed tree: XPin only
 # accepts an exception for a file with at least one execute bit.
-install(TARGETS AllPlayView LIBRARY DESTINATION "${app_dir}"
+# Update only the view for a pre-registered app. The normal full install
+# still includes the manifest and artwork below.
+install(TARGETS AllPlayView LIBRARY DESTINATION "${app_dir}" COMPONENT BmCarplayUpdate
     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
                 GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 install(FILES "${assets}/app.conf" DESTINATION "${app_dir}")

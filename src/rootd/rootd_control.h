@@ -8,6 +8,7 @@ typedef struct {
     char id[DEVICE_ID_SIZE];
     bool forget;
     char adapter[18];
+    int priority;
 } DeviceCommand;
 
 typedef enum { PAIR_NONE, PAIR_DISCOVER, PAIR_SELECT, PAIR_CANCEL } PairAction;

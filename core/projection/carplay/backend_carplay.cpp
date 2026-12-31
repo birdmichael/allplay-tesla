@@ -431,8 +431,8 @@ private:
 
         auto& c = bp.iap2;
         c.name             = opt_.name;
-        c.model            = "AllPlay1,1";
-        c.manufacturer     = "AllPlay";
+        c.model            = BM_CARPLAY_MODEL;
+        c.manufacturer     = BM_CARPLAY_NAME;
         c.serial           = rx_->info().deviceId;
         c.firmware         = "1.0";
         c.hardware         = "1.0";

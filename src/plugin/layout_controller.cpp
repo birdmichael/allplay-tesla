@@ -1,4 +1,5 @@
 // Native QtCar owns every window, popup, and foreground decision.
+#include "registered_app.h"
 #include "qtcar_window.h"
 #include "qtcar_inputs.h"
 #include "vehicle_link.h"
@@ -156,7 +157,7 @@ Gear currentGear(GearReadInfo &info) {
 }
 
 class LayoutController final : public QObject {
-    const QString name = QString::fromAscii("AllPlay");
+    QString name; // Set once, after the host has registered this window.
     QPointer<QObject> window, center, launcher;
     QPointer<QObject> contentObject;
     DisplayView *contentView = nullptr;
@@ -512,8 +513,17 @@ class LayoutController final : public QObject {
         // LoadPlugin precedes addAppView. Wait for the registered instance,
         // without attempting to discover or register the app again.
         if (!theCenterDisplay || !theAppViewManager) return false;
-        auto *view = reinterpret_cast<QObject *>(theAppViewManager->appByName(name));
-        if (!view || theAppViewManager->getAppWindow(name) != appWindow()) return false;
+        QObject *view = nullptr;
+        const char *registered = allplay::registeredAppName([&](const char *key) {
+            const QString candidate = QString::fromLatin1(key);
+            auto *app = theAppViewManager->appByName(candidate);
+            if (!app || theAppViewManager->getAppWindow(candidate) != appWindow()) return false;
+            view = reinterpret_cast<QObject *>(app);
+            return true;
+        });
+        if (!registered) return false;
+        name = QString::fromLatin1(registered);
+        std::fprintf(stderr, "Bm Carplay: bound host registration '%s'\n", registered);
         center = reinterpret_cast<QObject *>(theCenterDisplay);
         launcher = findLauncher();
         if (!observe(center, "popupWillShow(PopupView*)", 0) || !(d = XOpenDisplay(nullptr))) {
@@ -993,7 +1003,8 @@ class LayoutController final : public QObject {
             if (type == XA_CARDINAL && format == 32 && !extra) {
                 const auto *values = reinterpret_cast<unsigned long *>(data);
                 for (unsigned long i = 0; i < count; ++i) {
-                    if (values[i] == ALLPLAY_EXPAND || values[i] == ALLPLAY_SHRINK)
+                    if (values[i] == ALLPLAY_EXPAND || values[i] == ALLPLAY_SHRINK ||
+                        (values[i] >= ALLPLAY_ON_CONNECT && values[i] <= ALLPLAY_PROFILE_FULL))
                         actions.append(unsigned(values[i]));
                 }
             } else if (type != None) XDeleteProperty(d, DefaultRootWindow(d), request);
@@ -1049,6 +1060,7 @@ class LayoutController final : public QObject {
         const bool wideVideo = publishedSize == QSize(1920, 1040) ||
                                (publishedFlags & ALLPLAY_KEEP_WIDE_VIDEO);
         unsigned flags = policy.flags(s, &block, wideVideo);
+        if (!s.active || s.screen == ScreenState::Inactive || !s.allowed) flags |= ALLPLAY_BACKGROUND;
         if (touch.enabled()) flags |= ALLPLAY_MULTITOUCH;
         flags |= assistReturn;
         const bool invalid = size.width() < 1180 || size.width() > 1920 ||

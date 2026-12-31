@@ -81,6 +81,11 @@ public:
     /// listener must already be bound (start() returned true); this takes ownership and starts accepting.
     void start(std::unique_ptr<core::ITcpListener> listener, Handler handler);
     void stop();
+    void pauseConnections(bool paused) {
+        std::lock_guard<std::mutex> lock(mu_);
+        paused_ = paused;
+        if (paused) for (auto& connection : connStreams_) connection->interruptIo();
+    }
     uint16_t port() const { return listener_ ? listener_->port() : 0; }
 
     /// After pair-verify completes, the composition root installs control channel encryption (null = plaintext).
@@ -111,6 +116,7 @@ private:
 
     std::atomic<bool>       stop_{false};
     std::thread             acceptThread_;
+    bool paused_ = false;
     std::mutex              mu_;
     std::vector<std::shared_ptr<core::ITcpStream>> connStreams_;
     std::vector<std::thread> connThreads_;

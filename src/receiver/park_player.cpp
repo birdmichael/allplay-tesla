@@ -159,7 +159,8 @@ struct ParkPlayer::Impl {
     bool closing = false;
     uint64_t expiry = 0, generation = 0, seekRevision = 0, clockRevision = 0;
     uint64_t errorUntil = 0, permissionGeneration = 1;
-    double target = 0;
+    double target = 0, speed = 1, audioDelay = 0;
+    int reason = 0;
     std::string nextUrl;
     std::shared_ptr<ParkResources> nextResources;
     ParkState state;
@@ -473,7 +474,7 @@ struct ParkPlayer::Impl::Item {
                 anchor = state.position;
                 started = wall;
             }
-            const double elapsed = anchor + Seconds(wall - started).count();
+            const double elapsed = anchor + Seconds(wall - started).count() * player.speed;
             if (pictures.empty() && sounds.empty()) {
                 if (!decodedVideo && !floor) return decoderError;
                 // Allow the last audio block and video frame to finish before
@@ -484,22 +485,23 @@ struct ParkPlayer::Impl::Item {
                 }
                 return 0;
             }
+            const double lead = (0.035 - player.audioDelay) * player.speed;
             const bool image = sounds.empty() || (!pictures.empty() &&
-                pictures.front().pts <= sounds.front().pts - 0.035);
+                pictures.front().pts <= sounds.front().pts - lead);
             auto &queue = image ? pictures : sounds;
             auto &sample = queue.front();
-            const double due = sample.pts - (image ? 0 : 0.035);
+            const double due = sample.pts - (image ? 0 : lead);
             const double delay = due - elapsed;
             if (delay > 2.0 || delay < -0.75) {
                 // Re-anchor once after a network stall or timestamp discontinuity.
                 anchor = std::max(state.position, due);
                 started = wall;
             } else if (delay > 0.001) {
-                player.changed.wait_for(lock, Seconds(std::min(delay, 0.025)));
+                player.changed.wait_for(lock, Seconds(std::min(delay/player.speed, 0.025)));
                 continue;
             }
             if (!player.live(id)) return 0;
-            const double lateness = anchor + Seconds(wall - started).count() - sample.pts;
+            const double lateness = anchor + Seconds(wall - started).count() * player.speed - due;
             if (image) {
                 if (lateness > 0.080 && player.current) ++dropped;
                 else {
@@ -517,6 +519,19 @@ struct ParkPlayer::Impl::Item {
                 if (state.volume < 100)
                     for (auto& value : sample.pcm)
                         value = static_cast<int16_t>(value * static_cast<int>(state.volume) / 100);
+                // Resample stereo together. Non-unit rates also change pitch.
+                if (player.speed != 1 && sample.pcm.size() >= 2) {
+                    const auto frames = sample.pcm.size()/2;
+                    std::vector<int16_t> out(2 * size_t(std::llround(frames/player.speed)));
+                    for (size_t i = 0; i < out.size()/2; ++i) {
+                        double x = i * player.speed;
+                        size_t a = std::min(frames-1, size_t(x)), b = std::min(frames-1, a+1);
+                        for (int c = 0; c < 2; ++c)
+                            out[i*2+c] = int16_t(sample.pcm[a*2+c] +
+                                (sample.pcm[b*2+c]-sample.pcm[a*2+c]) * (x-a));
+                    }
+                    sample.pcm.swap(out);
+                }
                 player.audio.write(sample.pcm.data(), sample.pcm.size() / 2);
             }
             tail = std::max(tail, sample.pts + sample.duration);
@@ -554,6 +569,7 @@ void ParkPlayer::Impl::run() {
         if (!result && state.duration > 0) state.position = state.duration;
         state.active = state.playing = state.prepared = state.playWhenReady = false;
         state.error = result;
+        reason = result == networkError ? 1 : result == decoderError ? 2 : result ? 3 : 0;
         if (result && state.visible) errorUntil = nowMs() + 3000;
         current.reset();
         audio.clear();
@@ -599,6 +615,9 @@ bool ParkPlayer::loadWithResources(const std::string &url, double seconds,
     if (!impl->permitted()) return false;
     impl->reset();
     impl->errorUntil = 0;
+    impl->reason = 0;
+    impl->speed = 1;
+    impl->audioDelay = 0;
     impl->state.active = true;
     impl->nextUrl = url;
     impl->nextResources = std::move(resources);
@@ -615,6 +634,21 @@ void ParkPlayer::show() {
 bool ParkPlayer::failureNotice() const {
     std::lock_guard<std::mutex> guard(impl->mutex);
     return impl->permitted() && nowMs() < impl->errorUntil;
+}
+
+int ParkPlayer::lastFailure() const {
+    std::lock_guard<std::mutex> guard(impl->mutex);
+    return impl->reason;
+}
+
+void ParkPlayer::timing(int rate, int offset) {
+    std::lock_guard<std::mutex> guard(impl->mutex);
+    if (!impl->permitted() || !impl->state.active) return;
+    if (rate == 75 || rate == 100 || rate == 125 || rate == 150) impl->speed = rate/100.;
+    if (offset >= -200 && offset <= 200) impl->audioDelay = offset/1000.;
+    ++impl->clockRevision;
+    impl->audio.clear();
+    impl->changed.notify_one();
 }
 
 void ParkPlayer::play(bool playing) {

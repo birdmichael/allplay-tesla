@@ -14,6 +14,7 @@
 // The platform handles only USB: platform/posix/aa_usb_libusb.cpp implements AaUsbPorts.
 // This module pulls in neither protobuf nor Boost; see proto.h for wire encoding and tls.h for TLS.
 #pragma once
+#include "../../common/product_name.h"
 
 #include "projection/backend.h"
 #include "usb_transport.h"
@@ -23,9 +24,9 @@
 namespace core::projection::androidauto {
 
 struct AndroidAutoOptions {
-    std::string name         = "AllPlay";     ///< Display name on the head unit
-    std::string manufacturer = "AllPlay";
-    std::string model        = "AllPlay";
+    std::string name         = BM_CARPLAY_NAME;     ///< Display name on the head unit
+    std::string manufacturer = BM_CARPLAY_NAME;
+    std::string model        = BM_CARPLAY_NAME;
     std::string serial       = "ALLPLAY-AA";  ///< AOAP SERIAL string / head unit serial
 
     int width  = 1280;

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runtime-only switches for AllPlay wireless CarPlay on a TCU car (lost on reboot).
+# Runtime-only switches for Bm Carplay wireless CarPlay on a TCU car (lost on reboot).
 #
 #   fw-open    standalone TCU lab only, when allplay-rootd is absent
 #   fw-close   remove those rules again
@@ -79,7 +79,7 @@ fw_close() {
 
 fw_open() {
     if [[ -S /run/allplay-rootd.sock ]]; then
-        echo 'allplay-rootd manages the hotspot. Use the AllPlay switches.' >&2
+        echo 'allplay-rootd manages the hotspot. Use the Bm Carplay switches.' >&2
         return 1
     fi
     local uid

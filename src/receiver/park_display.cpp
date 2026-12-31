@@ -275,6 +275,8 @@ bool ParkDisplay::action(std::string_view key, int a, int b) {
         if (!player->allowed()) return true;
         const auto p = player->state();
         if (!p.active) return true;
+        if (a == PARK_RATE) player->timing(b, 999);
+        if (a == PARK_SYNC) player->timing(0, b);
         if (a == PARK_TOGGLE) player->play(!p.playWhenReady);
         if (a == PARK_SEEK && p.duration > 0 && b >= 0 && b <= 10000)
             player->seek(p.duration * (b / 10000.));
@@ -284,6 +286,12 @@ bool ParkDisplay::action(std::string_view key, int a, int b) {
         }
     } else return false;
     return true;
+}
+
+void ParkDisplay::diagnostics(DriveStatus& out) {
+    auto p = player->state();
+    out.buffered = p.active ? millis(p.buffered) : 0;
+    out.failure = player->failureNotice() ? player->lastFailure() : 0;
 }
 
 bool ParkDisplay::update() {

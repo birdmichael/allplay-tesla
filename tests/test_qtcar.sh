@@ -90,8 +90,8 @@ if [ "$1" != 0 ]; then
             grep -F 'PASS wheel warning restore after foreground loss' "$log" ;;
         registered)
             grep -F 'PASS launcher restored, stable entry and view' "$log"
-            [ "$(grep -Fc 'set app available app= AllPlay' "$log")" -eq 2 ]
-            [ "$(grep -Fc "Hiding AllPlay from launcher because it's unavailable" "$log")" -eq 0 ]
+            [ "$(grep -Fc 'set app available app= Bm Carplay' "$log")" -eq 2 ]
+            [ "$(grep -Fc "Hiding Bm Carplay from launcher because it's unavailable" "$log")" -eq 0 ]
             [ "$(grep -Fc 'AllPlay: restored missing launcher entry' "$log")" -eq 1 ] ;;
         tmp-rescan)
             grep -F 'PASS launcher unchanged, stable entry and view' "$log"

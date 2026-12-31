@@ -116,7 +116,7 @@ packets=$(sed -n 's/^.*audio streaming finished: \([0-9]*\) AAC.*/\1/p' "$logs/p
 [ "$packets" -gt 0 ]
 grep -q "^audio packets=$packets pcm_frames=$packets " "$logs/receiver.log"
 grep -q '^video decoded=60 written=[1-9]' "$logs/receiver.log"
-echo 'PASS AllPlay X11 video, five decrypted touch pairs, border exclusion, AAC decode'
+echo 'PASS Bm Carplay X11 video, five decrypted touch pairs, border exclusion, AAC decode'
 if [ "$mode" = --preview ] && ! grep -q '^AllPlayLab root_position=740,80$' "$logs/view.log"; then
     echo 'Requested preview position not granted by the window manager' >&2
     exit 3

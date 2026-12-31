@@ -1,5 +1,6 @@
 #include "airplay/session.h"
 #include "iap_projection.h"
+#include "session_cards.h"
 
 #include "bplist/bplist.h"
 #include "common/log.h"
@@ -128,6 +129,14 @@ RtspResponse Session::handle(const RtspRequest& req)
     if (req.method == "POST" && pathIs(path, "/feedback")) return handleFeedback(req);
     if (!sessionActive_) connecting_ = true;
 
+    if (req.method == "SET_PARAMETER" && sessionActive_ && req.encrypted && req.verifiedPeer.valid &&
+        ::allplay::sessionCards.enabled) {
+        const auto mime = lower(req.header("Content-Type"));
+        if (mime == "image/jpeg" || mime == "image/png") {
+            ::allplay::sessionCards.cover(req.body);
+            return RtspResponse::ok();
+        }
+    }
     if (req.method == "OPTIONS") {
         RtspResponse r = RtspResponse::ok();
         r.setHeader("Public",
@@ -764,6 +773,7 @@ void Session::closeLocation()
 void Session::markDisconnected()
 {
     sessionActive_ = false;
+    ::allplay::sessionCards.reset();
     screenHevc_.reset();
     advertiseParkVideo_ = true;
     {

@@ -64,10 +64,15 @@ struct Dri3Video::State {
     Library dri{"libxcb-dri3.so.0"};
     Library egl{"libEGL.so.1"};
     xcb_connection_t* connection = nullptr;
-    xcb_pixmap_t source = 0;
+    struct Buffer {
+        VASurfaceID surface = VA_INVALID_ID;
+        xcb_pixmap_t pixmap = 0;
+        GLuint fbo = 0;
+    };
+    Buffer outputs[2];
+    unsigned count = 1, cursor = 0;
     xcb_gcontext_t gc = 0;
     VADisplay va = nullptr;
-    VASurfaceID output = VA_INVALID_ID;
     EGLDisplay display = EGL_NO_DISPLAY;
     EGLContext context = EGL_NO_CONTEXT;
     decltype(&::eglTerminate) terminate = nullptr;
@@ -98,7 +103,8 @@ struct Dri3Video::State {
             terminate(display);
         }
         av_buffer_unref(&pool);
-        if (output != VA_INVALID_ID) vaDestroySurfaces(va, &output, 1);
+        for (auto& target : outputs)
+            if (target.surface != VA_INVALID_ID) vaDestroySurfaces(va, &target.surface, 1);
     }
 
     bool connect(Display* x) {
@@ -184,7 +190,9 @@ struct Dri3Video::State {
         return ok;
     }
 
-    bool allocate(xcb_window_t root, int w, int h) {
+    bool allocate(xcb_window_t root, int w, int h, Buffer& target) {
+        auto& output = target.surface;
+        auto& source = target.pixmap;
         const auto share = dri.find<decltype(&xcb_dri3_pixmap_from_buffers_checked)>(
             "xcb_dri3_pixmap_from_buffers_checked");
         if (!share) return false;
@@ -204,17 +212,18 @@ struct Dri3Video::State {
         GLuint texture = 0;
         if (!buffer.get(va, output, true) || d.num_objects != 1 ||
             !import(d, 0, w, h, VA_FOURCC('A','R','2','4'), 4, texture) ||
-            !shader.target(texture)) return false;
+            !shader.target(texture, &target.fbo)) return false;
         source = xcb_generate_id(connection);
-        gc = xcb_generate_id(connection);
+        const bool first = !gc;
+        if (first) gc = xcb_generate_id(connection);
         const auto& l = d.layers[0];
         auto& obj = d.objects[0];
         auto cookie = share(connection, source, root, 1, w, h, l.pitch[0], l.offset[0],
                             0, 0, 0, 0, 0, 0, 24, 32, obj.drm_format_modifier, &obj.fd);
         obj.fd = -1;
         const uint32_t noExposures = 0;
-        return checked(cookie) && checked(xcb_create_gc_checked(connection, gc, source,
-                                                               XCB_GC_GRAPHICS_EXPOSURES, &noExposures));
+        return checked(cookie) && (!first || checked(xcb_create_gc_checked(connection, gc, source,
+                                                               XCB_GC_GRAPHICS_EXPOSURES, &noExposures)));
     }
 
     const GLuint* planes(const AVFrame& frame) {
@@ -259,15 +268,16 @@ struct Dri3Video::State {
 Dri3Video::Dri3Video() : state(new State) {}
 Dri3Video::~Dri3Video() = default;
 
-bool Dri3Video::open(Display* x, VADisplay va, unsigned long root, int w, int h) {
+bool Dri3Video::open(Display* x, VADisplay va, unsigned long root, int w, int h, bool dual) {
     auto& s = *state;
     s.va = va;
     const char* stage = !s.connect(x) ? "X11 DRI3 1.2" : !s.initGl(x) ? "EGL/GLES3" :
-                        !s.allocate(root, w, h) ? "BGRA export/import" : nullptr;
+                        !s.allocate(root, w, h, s.outputs[0]) ? "BGRA export/import" : nullptr;
     if (stage) {
         std::fprintf(stderr, "AllPlay DRI3 setup failed at %s\n", stage);
         return false;
     }
+    if (dual && s.allocate(root, w, h, s.outputs[1])) s.count = 2;
     std::fprintf(stderr, "AllPlay DRI3 EGL renderer=%s target=%dx%d RGB888\n", s.shader.renderer(), w, h);
     return true;
 }
@@ -278,15 +288,24 @@ Dri3Video::Result Dri3Video::present(const AVFrame& frame, unsigned long pixmap,
     if (!planes) return Result::ImportFailed;
     // One in-flight draw. The caller keeps the decoder surface alive until
     // the fence signals, and the viewer only sees a complete 24-bit copy.
+    // Alternate output targets so the next draw need not overwrite the
+    // dma-buf still being read by the X server. Never queue decoder frames.
+    const auto& target = s.outputs[s.cursor++ % s.count];
+    s.shader.select(target.fbo);
     auto fence = s.shader.draw(planes, w, h, frame.colorspace == AVCOL_SPC_BT709,
                                frame.color_range == AVCOL_RANGE_JPEG);
     if (!fence) return Result::FenceFailed;
     // i915 orders the X server's read of the shared dma-buf after the
     // flushed GPU write. Queue that read before waiting on the CPU.
     // Retain the input until completion, even if the X request failed.
-    const bool copied = s.checked(xcb_copy_area_checked(s.connection, s.source, pixmap, s.gc,
-                                                        0, 0, 0, 0, w, h));
-    if (!s.shader.complete(fence, 45000000)) return Result::FenceFailed;
+    const auto cookie = xcb_copy_area_checked(s.connection, target.pixmap, pixmap, s.gc,
+                                              0, 0, 0, 0, w, h);
+    // Pipeline the X round-trip with the GL wait only in dual mode.
+    if (s.count == 2) xcb_flush(s.connection);
+    bool copied = s.count == 1 && s.checked(cookie);
+    const bool complete = s.shader.complete(fence, 45000000);
+    if (s.count == 2) copied = s.checked(cookie);
+    if (!complete) return Result::FenceFailed;
     return copied ? Result::Presented : Result::CopyFailed;
 }
 } // namespace allplay

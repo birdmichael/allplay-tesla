@@ -1,6 +1,6 @@
 # 开发文档
 
-面向需要编译、调试或修改 allplay-tesla 的开发者。安装和使用见 [README](README.md)，版本相关的偏移量和 Build ID 见 [OFFSETS.md](OFFSETS.md)。
+面向需要编译、调试或修改 Bm Carplay 的开发者。安装和使用见 [README](README.md)，版本相关的偏移量和 Build ID 见 [OFFSETS.md](OFFSETS.md)。
 
 编译和单元测试都可以在本地完成，不需要连接车辆或手机。
 
@@ -29,7 +29,7 @@ cmake --install build/hosted-2026.2.11 --prefix "$PWD/build/hosted-2026.2.11/pac
 
 - `firstBlock` 是 `canExpand()` 遇到的第一个拦截条件。`inactive` 表示前台对象不匹配，结合 `otherApp` 区分没有前台对象和另一个应用。`overlay`、`covered`、`appNotAllowed` 分别对应弹层占用、窗口被遮挡和宿主不允许显示。`fullWidthGear` 表示当前挡位不支持全屏。驾驶警示和泊车辅助仍触发收窄，按钮保持可用。`settled` 影响执行展开请求的时间，不参与按钮可用性判断。
 - `candidate` 是此次计算的布局位，`previous` 是上次发布值，`effective` 是本次发布或保留的值。若 `canExpand=1` 但 `button=disabled`，检查 `delivery` 是否在等尺寸变化或尺寸无效。对照显示进程 `[AllPlayLayer] viewer=layout` 确认实际收到了哪次发布。开启双指触控时常见值为 9（置灰）、11（可以展开）、15（可以收窄）。保留宽屏视频的标志独立于按钮，27 表示保留视频且可点击展开。
-- D 挡从全屏自动收窄时，`firstBlock=covered` 或 `inactive` 可能与 `button=expand` 同时出现。此时可以接收点击，实际呈现仍需等 AllPlay 回到前台、遮挡解除且窗口就绪。
+- D 挡从全屏自动收窄时，`firstBlock=covered` 或 `inactive` 可能与 `button=expand` 同时出现。此时可以接收点击，实际呈现仍需等 Bm Carplay 回到前台、遮挡解除且窗口就绪。
 
 #### 2026.2.11 的 currentGear() 兼容性
 
@@ -93,8 +93,8 @@ cmake --install build/hosted-2026.2.11 --prefix "$PWD/build/hosted-2026.2.11/pac
 
 - 插件首次绑定和每次 100 毫秒布局定时器触发时，主动读取根窗口的 `_ALLPLAY_REQUEST_V1`。收到属性通知时仍立即调度处理。其他界面信号触发的刷新在没有请求通知时跳过读取。所有配置共用这条路径，无需判断固件版本。
 - 使用一次 `XGetWindowProperty` 读取并删除有效队列，按写入顺序处理展开和收窄，迟到的通知不会重放同一批请求。首次绑定也按此处理，避免直接删除加载期间已到达的请求。协议没有发送时间，无法从属性区分上个实例遗留的请求。每条命令都要通过当前布局检查。
-- P 挡全屏直接切到 D 挡时，保留原有的自动收窄和延时恢复。点击全屏会跳过本次倒计时。窗口动画未完成时用 `legacyFullRequested` 暂存点击。D 挡自动收窄后，短暂没有前台应用或普通弹窗遮挡期间也可暂存。弹窗期间仅处理 QtCar 分给 AllPlay 视图的全屏按钮触摸，`ALLPLAY_EXPAND_ONLY` 约束整次手势，避免误触手机或打开设置。
-- 窗口就绪后重新检查 `canExpand()`。暂存请求最多等待 10 秒，不写入上次布局。手动收窄、切换应用、失去显示许可、相机、倒车和新预警都会取消等待。其他场景下失焦或遮挡也会取消等待。仅当 AllPlay 位于前台且允许显示时，布局策略才把无法识别的挡位临时按 P 计算。临时值不更新换挡历史，避免恢复 D 挡读数时重复触发起步收窄。
+- P 挡全屏直接切到 D 挡时，保留原有的自动收窄和延时恢复。点击全屏会跳过本次倒计时。窗口动画未完成时用 `legacyFullRequested` 暂存点击。D 挡自动收窄后，短暂没有前台应用或普通弹窗遮挡期间也可暂存。弹窗期间仅处理 QtCar 分给 Bm Carplay 视图的全屏按钮触摸，`ALLPLAY_EXPAND_ONLY` 约束整次手势，避免误触手机或打开设置。
+- 窗口就绪后重新检查 `canExpand()`。暂存请求最多等待 10 秒，不写入上次布局。手动收窄、切换应用、失去显示许可、相机、倒车和新预警都会取消等待。其他场景下失焦或遮挡也会取消等待。仅当 Bm Carplay 位于前台且允许显示时，布局策略才把无法识别的挡位临时按 P 计算。临时值不更新换挡历史，避免恢复 D 挡读数时重复触发起步收窄。
 
 查看 `[AllPlayRequest]`，`source=notify` 表示收到了属性通知，`source=poll` 表示主动读取发现队列。`legacyFullRequested=1` 表示等窗口就绪，`present=1` 表示策略发出呈现动作。实际结果需对照 `[AllPlayLayer]`。`allplay-layout` 覆盖提前点击、取消、超时及阻止条件。隔离的 QtCar 测试在绑定前写入展开和收窄，核对无通知时也只按顺序处理一次。
 
@@ -109,7 +109,7 @@ cmake --install build/hosted-2026.2.11 --prefix "$PWD/build/hosted-2026.2.11/pac
 - `driver_alerts.h` 独立判断 `DAS_autopilotHandsOnState` 和 `DAS_longCollisionWarning`，不要求启用 FSD。2026.2.11 和 2026.26.200.11 的前撞枚举中，1 至 12 触发收窄，0、保留值、SNA 和缺失值不触发。收到有效前撞信号后保留到下一次布局处理，避免同一轮事件中预警已解除而漏掉收窄。
 - 可视化前撞直接监听 `VizClient::drivableSpaceFcwActiveChanged()`。在 GUI 线程读取当前 `VizMessageData`，只使用两个固件中原厂 `ClusterNotificationsController::drivableSpaceFCWChanged()` 读取的 FlatBuffer 布尔字段（虚表位置 `0x36`）。不保存帧指针，不依赖仪表提示已显示，也不根据画面颜色判断。适配新固件时需复核字段和信号。
 - 从 QtCar 的活动 `AlertList` 精确查找 `APP_w260_collisionWarningEvent`。保留普通 `ClusterNotifications` 的原厂前撞提示匹配，按本地化标题、空副标题、图标、样式和标识区分共用图标的其他提示。信号缺失时由 100 毫秒布局轮询补查。只在来源变化时输出 `[AllPlayFCW]`，其中 `das`、`visual`、`app_w260` 和 `notice` 分别表示车辆枚举、可视化前撞、活动事件和仪表提示。CarServer 的事件记录不能单独证明 QtCar 收到了哪些信号。
-- 全屏时出现预警，AllPlay 退回右侧。若 QtCar 先移走全屏内容，策略可沿用最近 700 毫秒内确认的全屏状态。预警期间短暂失去前台不会丢掉恢复请求。没有手动操作时，等最后一项警示或泊车辅助解除、右窗回到前台且允许显示、无遮挡并稳定后，再按设置的秒数计时。期间再次预警会重置计时。原本为右窗、手动收窄或切换应用时不自动展开。
+- 全屏时出现预警，Bm Carplay 退回右侧。若 QtCar 先移走全屏内容，策略可沿用最近 700 毫秒内确认的全屏状态。预警期间短暂失去前台不会丢掉恢复请求。没有手动操作时，等最后一项警示或泊车辅助解除、右窗回到前台且允许显示、无遮挡并稳定后，再按设置的秒数计时。期间再次预警会重置计时。原本为右窗、手动收窄或切换应用时不自动展开。
 - 手动点「全屏」会跳过本次等待。`LayoutPolicy` 按来源记录点击时正在显示的警示和泊车辅助，每项解除后独立恢复检测。同一提示持续上报或降级时保持全屏。新来源、已解除的提示再次出现，或方向盘提醒从图标升级到蜂鸣或更高等级，都会再次收窄。新警示解除后，之前手动展开的提示不会阻止延时恢复。原厂前撞提示即使仍在显示，新的前撞信号也能再次收窄。
 - Qt 信号回调记录警示出现和解除，窗口操作留到布局刷新时执行。用 `allplay-layout` 检查预警重叠、延时、提前点击和相机优先级。隔离 QtCar 测试检查方向盘提醒期间的 `ALLPLAY_CAN_EXPAND`，发送手动展开请求，确认连续多次刷新后仍为全屏，再触发短前撞预警，并模拟方向盘提醒在两次布局刷新之间解除后重来。
 - 预警恢复只等待前台返回，不主动选中应用。预警结束后一直不在前台时，等待上限为 10 秒加设置的延时。倒车与相机沿用各自的恢复策略。
@@ -186,11 +186,11 @@ DLNA 控制服务用 Expat 解析 SOAP XML。构建镜像安装 `libexpat1-dev`�
 | `build/release/bin/carplay-view` | [src/view](src/view/) | X11 显示、触摸和设置界面 |
 | `build/release/apps/AllPlayView/libAllPlayView.so` | [src/plugin](src/plugin/) | 通过宿主的 `LoadPlugin` 接口创建界面 |
 | `build/release/inject/ptrace_call` | [special/appbox-inject](special/appbox-inject/) | 远程调用 QtCar 的 `dlopen` |
-| `build/release/inject/allplay_sched4.so` | [special/appbox-inject](special/appbox-inject/) | 向应用栏注册 AllPlay |
+| `build/release/inject/allplay_sched4.so` | [special/appbox-inject](special/appbox-inject/) | 向应用栏注册 Bm Carplay |
 
-`allplay-rootd` 在每次 QtCar 启动后调用 `inject/` 中的两个文件，把 AllPlay 注册到应用栏。
+`allplay-rootd` 在每次 QtCar 启动后调用 `inject/` 中的两个文件，把 Bm Carplay 注册到应用栏。
 
-重启 `rootd` 时，QtCar 可能仍在运行。为避免重复加载启动器导致 QtCar 崩溃，`qtcar_tick` 首次识别进程时检查 `/proc/<pid>/maps`。如果已有 `allplay_sched4.so`，日志会显示 `already has the AllPlay launcher; skipping reinjection`。新启动的 QtCar 仍按原流程等待 8 秒后加载。
+重启 `rootd` 时，QtCar 可能仍在运行。为避免重复加载启动器导致 QtCar 崩溃，`qtcar_tick` 首次识别进程时检查 `/proc/<pid>/maps`。如果已有 `allplay_sched4.so`，日志会显示 `already has the Bm Carplay launcher; skipping reinjection`。新启动的 QtCar 仍按原流程等待 8 秒后加载。
 
 AllPlayView 绑定窗口后，在 Qt 主线程上每 5 秒检查一次启动器条目。只有条目缺失且原窗口和视图仍在时，才用当前视图补回图标。编辑底栏期间会暂缓恢复。已有条目不会重新添加，也不会改动驾驶员的收藏或强制显示被隐藏的应用。恢复成功时，QtCar 日志会出现 `AllPlay: restored missing launcher entry`。添加后仍查不到条目时，等待 30 秒再试。
 
@@ -244,7 +244,7 @@ allplay-tesla/
 | `manifest.json` | CPU 型号和架构、内核、固件版本、地区、平台、变体、构建时间、发布范围、Qt 版本，以及 `/etc/customer-version`、`customerVersion.txt` 和 `version.txt` 的原文 |
 | 二进制文件和 `SHA256SUMS` | `QtCar`、`libQtCarGUI`、`libQtCarUIFramework`、`libQtCore` 和 `libc.so.6` 的实际文件。清单中有源路径、大小和 SHA-256 |
 | `logs/*.log` | `/tmp/allplay-tesla/` 顶层当前日志，包括 `restart_media.log`、`rootd.log`、`rootd-inject.log`、`supervisor.log`，以及 `/run/allplay-usb.log` |
-| `logs/bluetooth.log` | 前后排 HCI、驱动、USB 厂商号、产品号和设备修订号，原厂服务报告的硬件和软件版本，AllPlay 当前选卡、广播状态及前排补丁和回退信息 |
+| `logs/bluetooth.log` | 前后排 HCI、驱动、USB 厂商号、产品号和设备修订号，原厂服务报告的硬件和软件版本，Bm Carplay 当前选卡、广播状态及前排补丁和回退信息 |
 | `logs/qtcar.log` | 整份 `/var/log/qtcar/current`，不收集轮转归档 |
 
 在 `allplay-debug/` 下运行 `sha256sum -c SHA256SUMS` 可校验已导出的二进制文件。固件资料缺失时仍会保存可用项，`complete` 为 `false`，约 60 秒后重试。日志由独立线程每 5 秒同步，源文件新增内容时只追加差异，轮转或截断后替换。日志独立于 `complete` 状态。
@@ -263,7 +263,7 @@ allplay-tesla/
 
 在 CN 2026.26.200.11 的 rootfs 中，`/usr/bin/is-tcu-available` 检查 `TCU0001:00`。有 TCU 时，`/usr/bin/bt-type` 选择 `qca-tcu` 或 `qca-elektra`，`/etc/sv/btd/run` 启动前排 `stack-synergy`。直连 QCA7605（`BTQC6595:00`、`/dev/ttyBT`）由 `bt-type` 选择 `qca`。固件保留了 `bluez-tcu`、`bluez-qca` 和 `btattach` 分支，这版选择脚本不会自动进入前两条 BlueZ 分支。带后屏和相应 USB 蓝牙硬件的车型由 `/etc/sv/btd-rear/run` 启动 `stack-bluez-rear`。
 
-原厂前排可用 `com.tesla.BluetoothStack` 搜索和配对手机，但在其公开 D-Bus 接口中未找到注册自定义蓝牙服务或交付 RFCOMM 连接的接口。AllPlay 还需要 BlueZ 的 `ProfileManager1.RegisterProfile` 和 `Profile1.NewConnection` 来建立 iAP2 通道。只有原厂前排服务、没有对应 BlueZ 控制器时，前排无法用于当前的 CarPlay 流程，因此需要切换到固件的 `bluez-tcu` 或 `bluez-qca` 分支。
+原厂前排可用 `com.tesla.BluetoothStack` 搜索和配对手机，但在其公开 D-Bus 接口中未找到注册自定义蓝牙服务或交付 RFCOMM 连接的接口。Bm Carplay 还需要 BlueZ 的 `ProfileManager1.RegisterProfile` 和 `Profile1.NewConnection` 来建立 iAP2 通道。只有原厂前排服务、没有对应 BlueZ 控制器时，前排无法用于当前的 CarPlay 流程，因此需要切换到固件的 `bluez-tcu` 或 `bluez-qca` 分支。
 
 #### 前排 BlueZ 切换
 
@@ -285,7 +285,7 @@ rootd 按硬件能力和实际运行的 RAM 补丁判断，不按整车版本、
 - 用前后排标记、原厂地址、BlueZ 服务进程和 HCI UART 地址核对前排身份。先读取 HCI 本地版本，确认厂商为 Qualcomm 且 LMP 子版本与原厂报告一致，再查询 QCA 的产品号、ROM、SoC 和 RAM 补丁号。报文格式参考 Linux [btqca.c](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btqca.c) 和 [btqca.h](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btqca.h)。TCU 的补丁和 NVM 由原厂 Synergy 初始化；直连 QCA 切到 `bluez-qca` 后由内核 `qca2` 驱动下载，rootd 只读版本，不主动下发补丁。
 - 只有产品号和 ROM 与目标一致且响应有效，才比较补丁号。即使运行版本从未见过或高于目标，同样按不匹配处理。无法读取、版本字段无效、硬件不符或控制器归属有疑问时等待下次采样，不重启、不计失败。
 
-运行 `allplay-rootd --check-front-firmware` 可独立检查前排。下列脚本默认使用运行中的 rootd，也可传入待测二进制的绝对路径。检查不启动服务、不搜索、不访问配对库。输出中的 `allplay_selected` 表示 AllPlay 当前是否选择了这个前排控制器。
+运行 `allplay-rootd --check-front-firmware` 可独立检查前排。下列脚本默认使用运行中的 rootd，也可传入待测二进制的绝对路径。检查不启动服务、不搜索、不访问配对库。输出中的 `allplay_selected` 表示 Bm Carplay 当前是否选择了这个前排控制器。
 
 ```sh
 ssh car 'bash -s' < tools/lab/front-bt-status.sh
@@ -302,11 +302,11 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 以下 TCU 二次恢复和回退预算仅用于 `bluez-tcu`。直连 `bluez-qca` 上报补丁状态，掉电恢复由独立的守护逻辑处理，见下文「前排直连 QCA」。
 
 1. 切栈时只识别配对文件的 XML 根标签。Synergy 库在原目录原子改名为 `.allplay-synergy-bt_devices.xml`，保留原 inode 和权限。BlueZ 和 QtCarBluetooth 就绪、前排连续稳定约 4 秒后恢复原名。切换失败时回退，rootd 异常退出后下次启动检查遗留暂存。遇到 LGIT、备份、格式异常或文件冲突时暂停切换，不覆盖目标文件。
-2. TCU 重启可能丢失 RAM 补丁，重新挂接 H4 后需要再读版本。自动选卡临时使用后排时，继续检查 AllPlay 接管的前排 TCU，每 3 秒复查缺失的前排。手动指定后排或已耗尽预算回退后排时跳过。前排补丁正常时保留当前选卡。
+2. TCU 重启可能丢失 RAM 补丁，重新挂接 H4 后需要再读版本。自动选卡临时使用后排时，继续检查 Bm Carplay 接管的前排 TCU，每 3 秒复查缺失的前排。手动指定后排或已耗尽预算回退后排时跳过。前排补丁正常时保留当前选卡。
 3. 补丁匹配时每 10 秒采样，读数未知时每 5 秒采样。首次发现不匹配后约 2 秒复查，暂停该前排的新搜索。只有连续两次读到同一控制器、同一目标和同一组不匹配的版本才考虑恢复。更换控制器、读数无效或两次间隔超过 20 秒都会中断连续采样。
-4. 仅在 P 挡、车速为零、接收器空闲、没有搜索、配对、手机操作、通话、媒体或前排设备连接时操作。后排临时广播时还要确认后排空闲。条件不满足时保留次数，约 3 秒后复查。搜索和接收器活动期间暂停探测，空闲后在主循环继续。停止 AllPlay 广播后再次确认补丁和空闲条件。调用原厂蓝牙 sleep 退出 H4。符合直载条件时先尝试下文的 TCU 直接加载，其余情况通过 wake 恢复 Synergy 初始化。回到前排 BlueZ 后再读实际补丁。等待前排重新注册时不提前选后排。期间原车蓝牙可能短暂不可用。
+4. 仅在 P 挡、车速为零、接收器空闲、没有搜索、配对、手机操作、通话、媒体或前排设备连接时操作。后排临时广播时还要确认后排空闲。条件不满足时保留次数，约 3 秒后复查。搜索和接收器活动期间暂停探测，空闲后在主循环继续。停止 Bm Carplay 广播后再次确认补丁和空闲条件。调用原厂蓝牙 sleep 退出 H4。符合直载条件时先尝试下文的 TCU 直接加载，其余情况通过 wake 恢复 Synergy 初始化。回到前排 BlueZ 后再读实际补丁。等待前排重新注册时不提前选后排。期间原车蓝牙可能短暂不可用。
 5. 每轮最多尝试两次，间隔至少 120 秒。连续匹配 60 秒后清零。第二次操作后仍须重新连续确认不匹配，满足同样的停车和空闲条件才将前排交还 Synergy，不再切回前排 BlueZ。切栈本身连续失败两次或第二次恢复时切栈失败，也结束前排重试。原厂恢复无法确认时记录日志并停止操作前排。
-6. 回退后 AllPlay 仅尝试可核实的后排，即使启动时指定了前排。没有可用后排就暂停 CarPlay 蓝牙，热点不受影响。显式重新开启蓝牙或重启 rootd 才解除本轮限制。
+6. 回退后 Bm Carplay 仅尝试可核实的后排，即使启动时指定了前排。没有可用后排就暂停 CarPlay 蓝牙，热点不受影响。显式重新开启蓝牙或重启 rootd 才解除本轮限制。
 
 **Ultra 的 TCU 直接加载**
 
@@ -314,7 +314,7 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 
 已注册的前排 HCI 被移除时，QtCarBluetooth 会触发重置。不要在运行中的前排上切换 HCI 用户通道。复用原厂 sleep 后的空闲窗口，确认原始选择器为 `qca-tcu`，QtCarBluetooth、btd 和 btattach 均已停止，调用 `bt-power on` 启动隧道。验证 `/dev/ttyBtTcu` 指向的伪终端、行规程及服务状态，独占打开并按 H4 字节流收发。核对地址、厂商和芯片版本。参照 [Linux 的 QCA 串口初始化](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/hci_qca.c) 发送速率切换请求，设置本地伪终端至 3 Mbaud，收取应答并再次读取冷版本。按 [Linux btqca](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btqca.c) 的 TLV 分段格式发送补丁及 TCU NVM。仅在内存副本填入该控制器的原地址。检查补丁末段和各 NVM 分段应答，复位后回读 RAM 版本和地址。释放通道后沿用已有 BlueZ 启动和配对库保护流程。
 
-原厂重启会在第一次能读版本之前启动 `bt-migrate`。AllPlay 已接管 `bluez-tcu` 时，检测到前排标记消失就先暂存 Synergy 文件。仅允许本次主动暂存的文件随下一次恢复继续，交接成功或即将唤醒 Synergy 时还原。未发生交接时，前排标记连续出现 10 秒再还原。预先存在的暂存、冲突文件和 LGIT 不接管。测试时对照重启前后的文件 inode 和 SHA-256，同时检查是否有新的迁移记录。
+原厂重启会在第一次能读版本之前启动 `bt-migrate`。Bm Carplay 已接管 `bluez-tcu` 时，检测到前排标记消失就先暂存 Synergy 文件。仅允许本次主动暂存的文件随下一次恢复继续，交接成功或即将唤醒 Synergy 时还原。未发生交接时，前排标记连续出现 10 秒再还原。预先存在的暂存、冲突文件和 LGIT 不接管。测试时对照重启前后的文件 inode 和 SHA-256，同时检查是否有新的迁移记录。
 
 每轮仅首次恢复尝试直接加载。日志依次检查 `direct start`、`direct verified`、`handover ready`、`result=warm` 和前排广播。`nvm=ack` 只说明设备接受了传输。加载失败时输出 `direct failed` 的阶段和耗时，分段失败另记偏移与返回码。仍独占生命周期时先关闭隧道清理部分下载，随后本次直接转原厂 wake，避免为同一次失败等待两分钟。出现 `requesting OEM QCA initialization` 的轮次单独记录为兜底。
 
@@ -368,7 +368,7 @@ front Bluetooth: recovery verification attempt=1/2 result=warm
 
 **实车冷启动验证（一次）。** 停车且无活动连接时重启前排蓝牙，rootd 识别到 `0x0FB9`，首次恢复即加载原厂 `0x4D41` 和 NVM `0x0009`。从发起冷启动到重新广播约 43 秒。切栈期间观察到 Synergy 文件暂存和恢复，BlueZ 接管后没有再次触发 LGIT 迁移。广播设置出现一次 D-Bus 失败，约 5 秒后自行重试成功，前排 BlueZ 可见 CarPlay 和 iAP2 两项服务。原厂前排搜索开始时列表为空，4 秒后发现一台 iPhone，HCI 上报 2 个结果事件、0 个硬件错误。未发起配对，尚未验证既有配对重连、投屏及整车休眠唤醒。
 
-回归时在 P 挡、零车速且无活动连接下，从冷启动和已有配对两种状态分别验证。等 QtCarBluetooth 稳定后再读版本，保持 iPhone 蓝牙设置页打开，用前排连续搜索两次，核对 HCI 结果、原厂设备列表和 AllPlay 列表。另行验证配对记录保留、iAP2 和投屏，最后复核通话和后排蓝牙。
+回归时在 P 挡、零车速且无活动连接下，从冷启动和已有配对两种状态分别验证。等 QtCarBluetooth 稳定后再读版本，保持 iPhone 蓝牙设置页打开，用前排连续搜索两次，核对 HCI 结果、原厂设备列表和 Bm Carplay 列表。另行验证配对记录保留、iAP2 和投屏，最后复核通话和后排蓝牙。
 
 #### 选择和配对
 
@@ -386,24 +386,24 @@ front Bluetooth: recovery verification attempt=1/2 result=warm
 - `bluez-qca` 保留原厂确认代理，日志中的 `pairing=native` 指该代理。仅在前排标记、服务、硬件、固件和控制器匹配时读 QCA 版本。连续不匹配也只记录状态，不触发 TCU 的重启、回退或暂停搜索。
 - 用户选择本轮新发现的手机后，停止原厂搜索，由 BlueZ 调用 `Device1.Pair`。等调用成功、`Paired` 和 `Bonded` 均为真，且原厂 `devicePaired` 确认后，仅对从发现起一直处于阻止状态的这台手机写一次 `Blocked=false`。读回已放行且未连接时调用一次 `Device1.Connect`。`Connected` 和 `ServicesResolved` 同时为真后再稳定复查 1.5 秒。服务更换、设备身份变化、请求被拒或再次阻止时结束本轮。此流程不处理旧设备，不设置 `Trusted`，也不在守护循环中反复解除阻止。
 - `rootd-discovery` 用隔离 D-Bus 测试延迟确认、连接中断、再次阻止、拒绝和取消。实车手动调用 BlueZ 配对后曾观察到绑定成功但 `Blocked=true`。解除一次并连接后，连续观察 66 秒，原厂电话和媒体均已连接，期间未再次阻止。新版设置页的完整配对流程仍待实车验证。
-- 一台 Spinach 实车的直连 QCA7605 V2 使用 Synergy，启动日志报告 RAM `0x4D41`、NVM `0x0009`。临时选择脚本被 XPin 拒绝，原厂服务进入 `stack-lgit`，未出现前排 HCI。自动恢复后核实原始配对库、串口参数和服务状态。在 P 挡、零车速、无通话和媒体连接时，手机停在蓝牙设置页，原厂前排搜索 12 秒，约第 6 秒发现一台 iPhone。未发起配对。该结果只验证 Synergy 搜索，尚未验证 AllPlay 的 iAP2 和投屏。
+- 一台 Spinach 实车的直连 QCA7605 V2 使用 Synergy，启动日志报告 RAM `0x4D41`、NVM `0x0009`。临时选择脚本被 XPin 拒绝，原厂服务进入 `stack-lgit`，未出现前排 HCI。自动恢复后核实原始配对库、串口参数和服务状态。在 P 挡、零车速、无通话和媒体连接时，手机停在蓝牙设置页，原厂前排搜索 12 秒，约第 6 秒发现一台 iPhone。未发起配对。该结果只验证 Synergy 搜索，尚未验证 Bm Carplay 的 iAP2 和投屏。
 - 2026-12-24 在这台直连 QCA7605 V2 上验证：`--check-front-firmware` 在切换前读出目标 `expected=0x4D41`。构建的 rootd 在 P 挡、零车速下请求打开蓝牙后，导入 `/run/allplay/bt-type` 的 XPin exception，覆盖脚本返回 `bluez-qca`；停止 Synergy、暂存配对库后先 `bt-power cycle` 再启动 `btd`，内核 `qca2` 重新下载 `gnbtfw20.tlv` 和 `gnnv20.bin`，日志出现 `QCA setup on UART is completed` 和前排 `hci0`，rootd 随后记录 `selected hci0 (front, BR/EDR) stack=bluez-qca pairing=native` 并开启广播。若跳过断电，内核会在 Synergy 已加载补丁的控制器上再次下发 TLV，报 `QCA Failed to send TLV segment (-110)` 并触发硬件错误 `0x40`。验证后恢复了 `qca`/Synergy；iAP2 和投屏仍需验证。
 
 ##### 维修模式退出后的掉电恢复
 
 直连 QCA7605 实车退出维修模式后，`bt-type` 仍为 `bluez-qca`，但前排 HCI 和标记消失，`btd` 与 `btattach` 均停止，`bt-power state` 返回 `BT power=off`。此时原厂蓝牙服务无法响应切栈前的空闲检查。手动执行一次 `bt-power btdon` 后约 6 秒恢复广播，手机随后回连。恢复后 `BLUETOOTH_serviceState` 仍可能显示 `Shutdown`，守护不使用该值。
 
-- AllPlay 仍请求开启蓝牙，允许选择前排，且 BlueZ 明确未找到可用控制器时，rootd 检查直连硬件、固件、`bluez-qca` 选择器和前排标记。维修模式必须明确关闭，车辆须挂 P 挡且车速为零，接收器空闲，无搜索、待处理开关或唤醒冻结。还须确认电源关闭、两个服务均为 `down`，且 `com.tesla.BluetoothStack` 没有所有者。关键状态未知时不操作。
+- Bm Carplay 仍请求开启蓝牙，允许选择前排，且 BlueZ 明确未找到可用控制器时，rootd 检查直连硬件、固件、`bluez-qca` 选择器和前排标记。维修模式必须明确关闭，车辆须挂 P 挡且车速为零，接收器空闲，无搜索、待处理开关或唤醒冻结。还须确认电源关闭、两个服务均为 `down`，且 `com.tesla.BluetoothStack` 没有所有者。关键状态未知时不操作。
 - 连续两次检查均满足条件，间隔 5 至 10 秒，才请求原厂 `bt-power btdon`。不重复切栈、不主动断电、不改配对库。交由常规控制器选择和广播流程确认恢复。首次请求后至少等 120 秒再重新采样，最多请求两次。前排直连恢复广播或用户关闭蓝牙后重置计数。
-- 本地运行 `ctest -R '^rootd-front-guard$' --output-on-failure`，覆盖维修模式、服务启动中、状态读取失败、采样过期和重试上限。实车复测时在 P 挡、零车速下保持 AllPlay 蓝牙开启，确认维修模式内不补电。退出后若原厂未自行上电，检查 `requesting btdon`、前排控制器重新选中、恢复广播和手机回连日志。另在关闭 AllPlay 蓝牙后确认不会触发。实车已验证手动上电，自动恢复待验证。
+- 本地运行 `ctest -R '^rootd-front-guard$' --output-on-failure`，覆盖维修模式、服务启动中、状态读取失败、采样过期和重试上限。实车复测时在 P 挡、零车速下保持 Bm Carplay 蓝牙开启，确认维修模式内不补电。退出后若原厂未自行上电，检查 `requesting btdon`、前排控制器重新选中、恢复广播和手机回连日志。另在关闭 Bm Carplay 蓝牙后确认不会触发。实车已验证手动上电，自动恢复待验证。
 
 #### 原厂前排 BlueZ BCM
 
-Spinach 导出记录中的 BCM4349B1 由原厂 `btattach` 和 `btd stack-bluez` 管理。手机主动配对的四次记录均在 BlueZ 建立绑定后出现同一设备被阻止、Wireless iAP 授权失败和断开。日志还显示默认代理曾从原厂切到 AllPlay。记录不足以证明具体是哪条原厂规则触发清理，也未覆盖新版原厂主动配对。
+Spinach 导出记录中的 BCM4349B1 由原厂 `btattach` 和 `btd stack-bluez` 管理。手机主动配对的四次记录均在 BlueZ 建立绑定后出现同一设备被阻止、Wireless iAP 授权失败和断开。日志还显示默认代理曾从原厂切到 Bm Carplay。记录不足以证明具体是哪条原厂规则触发清理，也未覆盖新版原厂主动配对。
 
 - 依据 `bt-type` 返回的 `bluez-bcm` 和前排控制器归属启用，沿用原有自动选卡。无需固定车机版本、车型、硬件版本字符串或 HCI 编号。原厂前排直接提供 BlueZ，不切栈，不执行 QCA 版本查询或补丁恢复。`--check-bluetooth` 显示 `stack=bluez-bcm pairing=native`，`--check-front-firmware` 返回 2 并标明 `not_applicable`。
-- AllPlay 仅注册 CarPlay 和 iAP 服务，保留原厂默认配对代理。请求手机接入模式前核对原厂前排和 BlueZ 的控制器地址。原厂明确拒绝时尊重该决定，只在成功请求且身份仍匹配时撤销模式。不会解除设备阻止状态、删除配对或暂停原厂服务。
-- 在 AllPlay 设置里选择「配对新手机」，由原厂 `/BluetoothStack` 搜索并对用户选中的原始 ID 调用一次 `pairDevice`。等待原厂 `devicePaired` 和 BlueZ 的 `Paired`、`Bonded`、未阻止状态一致。首次确认后至少等待 1.5 秒，在停止搜索后复查。绑定撤销、设备消失或服务更换时结束本轮，不重复发起配对。
+- Bm Carplay 仅注册 CarPlay 和 iAP 服务，保留原厂默认配对代理。请求手机接入模式前核对原厂前排和 BlueZ 的控制器地址。原厂明确拒绝时尊重该决定，只在成功请求且身份仍匹配时撤销模式。不会解除设备阻止状态、删除配对或暂停原厂服务。
+- 在 Bm Carplay 设置里选择「配对新手机」，由原厂 `/BluetoothStack` 搜索并对用户选中的原始 ID 调用一次 `pairDevice`。等待原厂 `devicePaired` 和 BlueZ 的 `Paired`、`Bonded`、未阻止状态一致。首次确认后至少等待 1.5 秒，在停止搜索后复查。绑定撤销、设备消失或服务更换时结束本轮，不重复发起配对。
 - 本地用隔离 D-Bus 模拟控制器重编号、原厂服务重启、延迟确认和短暂绑定后被清理。实车共存仍需在停车时验证。手机停在蓝牙设置页，由车机发起配对并按原厂提示确认。检查 `logs/bluetooth.log`、`logs/rootd.log`、原厂配对记录、iAP2、投屏、通话和媒体重连。已有配对可先直接验证重连，无需预先清空配对库。
 
 #### 实车验证
@@ -474,7 +474,7 @@ BCM4359 验收时，`iw dev allplayap0 station dump` 可能为空。用 `wl -i a
 
 [rootd](src/rootd/allplay_rootd.c) 启动时先清理异常退出遗留的挂载。控制服务就绪并读取上次的蓝牙、热点状态后，尝试开启一次 `va-block`，临时覆盖 `va.tesla.cn` 的本机解析，立即发布实际挂载状态。失败时记录日志并继续启动。手动关闭后，重新打开界面或唤醒车辆不会再次开启。后台服务退出时撤销挂载，下次启动时恢复默认开启。
 
-更新包已下载时，车机仍可自行弹出安装预约窗口。[AllPlayView](src/plugin/layout_controller.cpp) 绑定中控屏后通过 X11 的 `_ALLPLAY_OTA_V1` 读取 [carplay-view](src/view/carplay_view.c) 转发到 [rootd 状态快照](src/rootd/rootd_state.c) 的开关状态，无需连接手机或保持 AllPlay 在前台。固件的 QtCar AppArmor profile 不允许插件读取 `/run/allplay-rootd.state`，所以插件只使用这条回退通道，不再直接读取快照，避免定时探测触发 AppArmor DENIED 审计。显示进程每 400 毫秒重新读取快照，只在确认 `va_block` 为 1 时提供带时间戳的开启状态。插件核对窗口是否仍持有触摸选择权，并忽略超过 2 秒的时间戳；未收到状态或状态过期时按未知处理，不屏蔽弹窗。只有该转发确认开启，且 QtCar 确认未预约、允许关闭时才屏蔽弹窗。这个通道只影响界面，不向后台发送开关命令。
+更新包已下载时，车机仍可自行弹出安装预约窗口。[AllPlayView](src/plugin/layout_controller.cpp) 绑定中控屏后通过 X11 的 `_ALLPLAY_OTA_V1` 读取 [carplay-view](src/view/carplay_view.c) 转发到 [rootd 状态快照](src/rootd/rootd_state.c) 的开关状态，无需连接手机或保持 Bm Carplay 在前台。固件的 QtCar AppArmor profile 不允许插件读取 `/run/allplay-rootd.state`，所以插件只使用这条回退通道，不再直接读取快照，避免定时探测触发 AppArmor DENIED 审计。显示进程每 400 毫秒重新读取快照，只在确认 `va_block` 为 1 时提供带时间戳的开启状态。插件核对窗口是否仍持有触摸选择权，并忽略超过 2 秒的时间戳；未收到状态或状态过期时按未知处理，不屏蔽弹窗。只有该转发确认开启，且 QtCar 确认未预约、允许关闭时才屏蔽弹窗。这个通道只影响界面，不向后台发送开关命令。
 
 在 CN 2026.26.200.11 和 2026.2.11 上，`SoftwareUpdateManager::checkForStagedIndicatorFile()` 返回 `void`。[普通更新过滤](src/plugin/staged_update.cpp) 作用于它两次调用的 `checkSentinelFileName(std::string)`。保留原厂解析，只把返回值 `1` 转为 `0`。这样 `zen-updater` 的普通更新被隐藏后，QtCar 仍会继续检查 `gadget-updater`。地图更新 `2` 和其他返回值保持原样。插件不修改安装包、标志文件、安装计划或自动更新偏好。
 
@@ -552,7 +552,7 @@ ALLPLAY_RENDER=download ./test-native-video --wide --hevc hevc.bin
 
 ### 全屏、设置按钮和调试框同步闪烁
 
-QtCar 通过 XDamage 监听 AllPlay 窗口。旧版逐次把视频、按钮和调试框画到窗口，宿主在第一次更新后取图就会看到三者同时消失。只检查绘制结束后的截图容易漏掉这个中间状态。
+QtCar 通过 XDamage 监听 Bm Carplay 窗口。旧版逐次把视频、按钮和调试框画到窗口，宿主在第一次更新后取图就会看到三者同时消失。只检查绘制结束后的截图容易漏掉这个中间状态。
 
 [carplay-view](src/view/carplay_view.c) 在普通 32 位管道模式下复用一张与窗口同尺寸的 RGB Pixmap，在上面合成画面、留白、按钮和调试框，再用一次 `PictOpSrc` 写入窗口。静止画面下，调试框从缓存的底图合成，只提交右上角区域。Atom 的 `ALLPLAY_PIXEL_565=1` 模式支持自适应色深，直接绘制到窗口，省去整窗合成缓存及其复制。该模式下的调试框与按钮可以独立产生窗口更新。
 
@@ -566,7 +566,7 @@ xvfb-run -a -s '-screen 0 1920x1200x24' python3 tests/test_carplay_view.py build
 
 默认保留 1920×1080 画布、1180×1020 可见半屏区域和最高 60 FPS。i915 + i965 上的 8 位 NV12 帧优先尝试 [DRI3 直显](src/receiver/dri3_video.cpp)。它需要 DRI3 1.2、Intel 硬件 GLES 3 和支持 DMA-BUF 修饰符的 EGL。图形库按需加载。使用 [着色器](src/receiver/nv12_shader.h) 按帧选择 BT.601 或 BT.709 以及视频或全范围。半屏只绘制左上方可见区域，不缩放文字。日志 `path=dri3-egl` 表示已成功提交。
 
-GPU 路径复用一张 BGRA 输出图，1920×1080 在先前的 i965 离屏测试中占约 7.97 MiB。该数值只包含输出缓冲，驱动、上下文和显示端另计。固定解码池最多缓存 8 组纹理视图，换池时清空。每次只提交一帧。提交 GPU 绘制后立即向 X11 排队复制到显示端 Pixmap，利用 i915 的 DMA-BUF 隐式同步保证读写顺序。随后等待 GPU 同步对象最多 45 ms，复制请求和同步都成功后才通知显示端。同步、导入或复制失败时当帧回退。预热后连续三帧绘制和复制超过 33.33 ms 时，从下一帧起回退。同一显示端不重复初始化。该阈值用于防止连续长帧，不能保证 60 FPS。
+默认 GPU 路径复用一张 BGRA 输出图，1920×1080 在先前的 i965 离屏测试中占约 7.97 MiB。该数值只包含输出缓冲，驱动、上下文和显示端另计。固定解码池最多缓存 8 组纹理视图，换池时清空。每次只提交一帧。提交 GPU 绘制后立即向 X11 排队复制到显示端 Pixmap，利用 i915 的 DMA-BUF 隐式同步保证读写顺序。随后等待 GPU 同步对象最多 45 ms，复制请求和同步都成功后才通知显示端。同步、导入或复制失败时当帧回退。预热后连续三帧绘制和复制超过 33.33 ms 时，从下一帧起回退。仅因长帧触发回退时，允许在 15、30 和 60 秒后分别重试一次。同步失败时保留解码表面到会话结束，不进行热重试。实际帧率依赖 GPU、显示端及负载。
 
 未采用 DRI3 时尝试原有 VAAPI 直显。i965 首次绑定先使用显示端的 Pixmap。重新绑定时使用接收器自己的 Pixmap，按需分配，失败时释放。日志 `stage=sync/put/notify` 分别表示等待解码表面、提交图像和通知显示端。直显失败仍可保留硬解。
 
@@ -584,6 +584,55 @@ GPU 路径复用一张 BGRA 输出图，1920×1080 在先前的 i965 离屏测�
 排查时查看 `supervisor.log` 中的 `upload`、`color`、`shared_frames` 与 `color_frames`。共享模式的 `pipe_ms` 仅测量通知提交。观察显示延迟还要看查看器的 `local_ms_p50/p95/max`，其中不含手机编码和面板扫描。对比同一视频时，记录三个进程的 CPU 时间与 PSS，避免按 RSS 重复计算共享页。
 
 运行 `ctest -R '^(frame-relay|frame-display.*|nv12-.*|vaapi-device|video_pacing|event-controls)$' --output-on-failure`。显示测试需要 Xvfb 和 xdotool。高色深用例会在不支持 AttachFd 的服务器上跳过，需单独确认该项执行成功。
+
+### 候选版验证与回滚
+
+**显示与性能**　保留 1920×1080 画布、60 FPS 协商上限及原有色深回退。自动模式累积六次超预算输出后短暂限制提交，快速帧可抵消慢帧。低负载模式约 30 FPS，触摸期间优先响应。流畅模式尝试两个输出缓冲，额外约 8 MiB，重叠 X11 复制与 GL 等待，保留逐帧确认。未完成的帧不通知显示端。隐藏时保留解码和音频，暂停常规提交，15 秒后释放显示缓存。收到新首帧或重建显示端时仍允许一次重绘。
+
+**实车验收**　在相同手机、导航路线和负载下对比自动与流畅模式，观察 DRI3 是否保持、触摸延迟、长帧、前后台切换、三进程 PSS 和 X Server CPU。核对双手机切换、电话和 Siri 结束后的声音、倒车及警示让位、休眠唤醒。驻车播放器只在 P 挡静止且车况有效时测试。车机未确认的配置不能依据本地构建成功推断兼容。
+
+**隐私与诊断**　viewer 使用用户目录下的 `~/.allplay-preferences-v1` 保存设备和控制器标识、偏好及月用量。每次写入都使用私有临时文件和原子替换。诊断报告 `~/.bm-carplay-diagnostic.txt` 仅包含版本和接收器状态、显示路径、帧率、长帧、CPU 与 RSS。状态编号 0、1、2、3 对应等待、连接、视频、错误，路径编号 0、1、2、3 对应待机、回读、VAAPI、DRI3。打开设置会暂停投屏画面提交，面板内 FPS 可能为零。导航和媒体用匿名 memfd 传给同一代显示端，断开或关闭订阅时清理。标题和艺人走投屏 iAP2 订阅，封面仅接受已验证并加密的活动连接提供的 JPEG 或 PNG。不同手机是否实际提供这些字段需逐项验证。
+
+**测试**　`drive-policy` 检查调度、重试、音频增益、流量、导航与封面、Android Auto 模拟设备枚举与分帧。`drive-panel` 用 Cairo 绘制面板和测试热点二维码，验证偏好及诊断。`drive-x11` 实际启动显示端并检查长按、主题和触摸隔离。可额外运行以下回环测试。
+
+```sh
+ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -t 2 -c:v libx264 -pix_fmt yuv420p -g 30 -bf 0 -f h264 /tmp/drive-test.h264
+python3 tests/test_drive_session.py build/tests/tests/bin /tmp/drive-test.h264
+python3 tests/test_receiver_touch.py build/tests/tests/bin /tmp/drive-test.h264
+python3 tests/test_video_pacing.py build/tests/tests/bin /tmp/drive-test.h264
+```
+
+**离线版本回滚**　用 `scripts/release_slots.py` 保存默认固件配置的完整应用包。先导入已验证的包，再导入候选包。工具校验内容及权限，排除身份材料和配对目录，原子切换本地 `current` 链接，保留 `previous`。异常或校验不符会中止。该操作只影响本地发布目录。车机切换前还需备份当前运行目录、开机副本和启动配置，并核对固件及配套插件。
+
+```sh
+python3 scripts/release_slots.py build/releases --stage /path/to/known-good
+python3 scripts/release_slots.py build/releases --stage /path/to/candidate
+python3 scripts/release_slots.py build/releases --rollback
+```
+
+**Android Auto 评估**　仓库包含 `core/projection/androidauto` 下的有线协议后端，当前 `platform/posix` 缺少实现 `AaUsbPorts` 的传输层。模拟枚举及分帧不涉及真实 USB。后续需独立验证车辆 USB 数据端口、手机附件模式重枚举、媒体接收、触摸与音频路由，并确保不会抢占行车记录仪或已连接的 CarPlay。当前候选包没有开放 Android Auto 入口。
+
+二维码使用 [Project Nayuki QR Code generator v1.8.0](https://github.com/nayuki/QR-Code-generator/tree/v1.8.0/c) 的 C 源码，MIT 许可保留在 `third_party/qr`。
+
+### 应用名称与兼容性
+
+应用显示名为 **Bm Carplay**。新建应用清单时，构建会校验项目名、`assets/app.conf` 和 `core/common/product_name.h` 的一致性。手机配对、AirPlay 和 DLNA 的显示名由这个头文件定义。硬件提供的蓝牙适配器名称和热点 SSID 保留原值。
+
+QtCar 可能已用旧名字 `AllPlay` 注册应用。窗口控制器先检查 `Bm Carplay`，再检查原注册名，并且只接受与当前窗口对象一致的视图。未注册时继续等待，不新建窗口、不改收藏。这个兼容逻辑只在界面插件已经加载后生效，无法判定宿主未加载插件的原因。
+
+现有车机需保留已验证的注册信息时，可以在空目录生成界面更新包。该组件包含显示程序、接收器、supervisor、界面插件和二维码许可。不会写入应用清单、系统启动器、身份、配对文件、启动脚本或平台服务。已有应用栏名称保持原值。该组件不包含下面的蓝牙回连修复。
+
+```sh
+cmake --install build/release --component BmCarplayUpdate --prefix "$PWD/build/ui-update"
+```
+
+### 热点已接入时的自动回连
+
+邻居表和 TCP 记录只能说明热点上可能有客户端。首次发现客户端时，接收器有 6 秒时间等待手机直接接入。每 3 秒重复观察只刷新 12 秒的在场记录，不能推迟自动回连。已建立的投屏结束时，如果热点仍有客户端，再给一次 6 秒等待。正在协商、传输中、手动暂停、接收器心跳过期和蓝牙交接中都不拨号。手选设备仍可跳过等待，但必须满足原来的连接资格。
+
+在 `rootd.log` 中查看 `direct grace=start/end` 和 `source=auto/manual`。后者只表示已发出蓝牙连接请求，配合接收器收到的 `RECORD` 与首帧日志确认实际成功。日志中的单调时钟便于对齐，未添加手机标识。回归用例 `rootd-reconnect` 在隔离 D-Bus 总线上重复报告热点客户端，验证无手动操作时收到一次连接请求，同时覆盖暂停、恢复、投屏中和热点替换。
+
+`AllPlayView` 是 QtCar 识别窗口和类的标识符。运行目录、通信地址、既有偏好文件、DLNA UUID 命名空间和机器读取的日志标记继续沿用原值，避免影响配对和已有脚本。
 
 ### 版本配套
 

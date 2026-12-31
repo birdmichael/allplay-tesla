@@ -1,0 +1,142 @@
+#pragma once
+#include "drive_status.h"
+#include "iap2/wire.h"
+#include <map>
+#include <algorithm>
+#include <mutex>
+#include <string>
+#include <atomic>
+#include <chrono>
+
+namespace allplay {
+// Only the authenticated projection link feeds the card snapshot. No log sink.
+class SessionCards {
+    using Fields = std::vector<core::iap2::Param>;
+    using Clock = std::chrono::steady_clock;
+    std::mutex lock;
+    DriveCards data{};
+    std::vector<uint8_t> image;
+    unsigned revision = 0;
+    std::map<int,std::string> turns, lanes;
+    int turn = -1, lane = -1;
+    size_t sourceTag = 0, destinationTag = 0;
+    Clock::time_point nav{}, media{};
+    static std::string text(const Fields& fields, int id) {
+        const auto *p = core::iap2::findParam(fields, id);
+        if (!p || p->payload.empty()) return {};
+        auto n = p->payload.size();
+        if (!p->payload.back()) --n;
+        if (n > 512) return {};
+        for (size_t i = 0; i < n; ++i)
+            if (p->payload[i] < 32 || p->payload[i] == 127) return {};
+        return {reinterpret_cast<const char*>(p->payload.data()), n};
+    }
+    template<size_t N> static void put(char (&dst)[N], const std::string& value) {
+        size_t n = std::min(N-1, value.size());
+        while (n && n < value.size() && (value[n] & 0xc0) == 0x80) --n;
+        std::fill_n(dst, N, 0);
+        std::copy_n(value.data(), n, dst);
+    }
+    void clearNav() {
+        turns.clear(); lanes.clear(); turn = lane = -1;
+        sourceTag = destinationTag = 0;
+        data.next_m = data.remaining_m = data.remaining_s = -1;
+        put(data.instruction, {}); put(data.lane, {});
+        nav = {};
+    }
+public:
+    std::atomic<bool> enabled{false};
+    void reset() {
+        std::lock_guard<std::mutex> guard(lock);
+        data = {}; media = {}; clearNav();
+        image.clear();
+        ++revision;
+    }
+    void navigation(uint16_t id, const Fields& f) {
+        if (!enabled) return;
+        std::lock_guard<std::mutex> guard(lock);
+        auto field = [&](int k, int fallback) {
+            auto *p = core::iap2::findParam(f, k);
+            if (!p) return fallback;
+            if (p->payload.empty() || p->payload.size() > 8) return -1;
+            uint64_t x = 0;
+            for (auto b : p->payload) x = x*256 + b;
+            return x < 100000000 ? int(x) : -1;
+        };
+        if (id == 0x5201) {
+            int state = field(1, -1);
+            if (state == 0 || state == 5) { clearNav(); return; }
+            // Never retain instructions from a previous map app or destination.
+            const auto tag = [&](int k, size_t prior) {
+                return core::iap2::findParam(f,k) ? std::hash<std::string>{}(text(f,k)) : prior;
+            };
+            auto src=tag(19,sourceTag), dst=tag(4,destinationTag);
+            if ((sourceTag && src!=sourceTag) || (destinationTag && dst!=destinationTag))
+                clearNav();
+            if (!nav.time_since_epoch().count() && state != 1) return;
+            sourceTag=src;
+            destinationTag=dst;
+            if (auto p = core::iap2::findParam(f, 13)) {
+                int next = p->payload.size() >= 2 ? (p->payload[0]<<8) | p->payload[1] : -1;
+                if (next != turn) { data.next_m = -1; lane = -1; }
+                turn = next;
+            }
+            lane = field(16, lane);
+            if (!field(18, 1)) lane = -1;
+            data.next_m = field(10, data.next_m);
+            data.remaining_m = field(7, data.remaining_m);
+            data.remaining_s = field(6, data.remaining_s);
+            nav = Clock::now();
+        } else {
+            const int i = field(1, -1);
+            if (i < 0 || !nav.time_since_epoch().count()) return;
+            auto& items = id == 0x5202 ? turns : lanes;
+            if (items.size() >= 128 && !items.count(i)) items.erase(items.begin());
+            items[i] = text(f, id == 0x5202 ? 2 : 3);
+        }
+        put(data.instruction, turns.count(turn) ? turns.at(turn) : "");
+        put(data.lane, lanes.count(lane) ? lanes.at(lane) : "");
+    }
+    void cover(const std::vector<uint8_t>& bytes) {
+        if (!enabled || bytes.size()>256*1024) return;
+        std::lock_guard<std::mutex> guard(lock);
+        image=bytes;
+        ++revision;
+    }
+    bool takeCover(unsigned& seen, std::vector<uint8_t>& bytes) {
+        std::lock_guard<std::mutex> guard(lock);
+        if (seen==revision) return false;
+        bytes.clear();
+        bytes.swap(image);
+        seen=revision;
+        return true;
+    }
+    void playing(const std::vector<uint8_t>& bytes) {
+        if (!enabled || bytes.size() > 8192) return;
+        Fields f, item;
+        if (!core::iap2::parseParams(bytes.data(), bytes.size(), &f)) return;
+        auto *p = core::iap2::findParam(f, 0);
+        if (!p || !core::iap2::parseParams(p->payload.data(), p->payload.size(), &item)) return;
+        std::lock_guard<std::mutex> guard(lock);
+        if (!core::iap2::findParam(item,1)) return;
+        if (data.title[0] && text(item,1)!=data.title) {
+            image.clear();
+            ++revision;
+        }
+        put(data.title, text(item, 1));
+        put(data.artist, text(item, 4));
+        media = Clock::now();
+    }
+    DriveCards read() {
+        std::lock_guard<std::mutex> guard(lock);
+        if (Clock::now()-nav > std::chrono::seconds(15)) clearNav();
+        if (data.title[0] && Clock::now()-media > std::chrono::minutes(5)) {
+            image.clear();
+            ++revision;
+            put(data.title, {}); put(data.artist, {});
+        }
+        return enabled ? data : DriveCards{};
+    }
+};
+inline SessionCards sessionCards;
+}

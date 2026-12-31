@@ -1,10 +1,11 @@
 #pragma once
+#include "../../core/common/product_name.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include "rootd_mfi.h"
 
 // Keep the iAP2 handoff and the receiver's /info endpoint in sync.
-#define ALLPLAY_RECEIVER_NAME "AllPlay"
+#define ALLPLAY_RECEIVER_NAME BM_CARPLAY_NAME
 enum { ALLPLAY_AIRPLAY_PORT = 7000 };
 
 #ifdef __cplusplus
@@ -28,7 +29,7 @@ void rootd_iap2_hotspot_changed(void);
 // Dispatcher only. Drop obsolete workers and report whether a fresh one remains.
 bool rootd_iap2_keep_current_hotspot(const char *device);
 // Receiver heartbeat from the separate carplay-allplay process.
-enum { RX_STALE = -2, RX_STOPPED, RX_IDLE, RX_CONNECTING, RX_ACTIVE };
+enum { RX_STALE = -2, RX_STOPPED, RX_IDLE, RX_CONNECTING, RX_ACTIVE, RX_PAUSED };
 void rootd_iap2_receiver(int state);
 int rootd_iap2_receiver_state(void);
 bool rootd_iap2_busy(void); // dispatcher only

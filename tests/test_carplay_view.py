@@ -211,11 +211,24 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     def publish(ready=True):
         snapshot("devices", adapter, rows, ready)
 
+    # The audio row moved the advanced block below the fold. Only the list
+    # scrolls. Header and removal confirmation stay in window coordinates.
+    fixed_offset = offset
+    def scroll(start,end):
+        root_pointer(win,4,500,start,left)
+        root_pointer(win,6,500,end,left)
+        root_pointer(win,5,500,end,left)
+    scroll(700,586)
+    offset -= 114
+
+    def screen_y(y):
+        return y + (fixed_offset if y in (66,84,570) else offset)
+
     def click(x, y):
-        root_click(win, x, y + offset, left)
+        root_click(win, x, screen_y(y), left)
 
     def color(x, y):
-        return pixel(pixmap, x, y + offset)
+        return pixel(pixmap, x, screen_y(y))
 
     devices_y, list_top, row_height = 582, 632, 88
     previous_x, next_x, pair_x = 676, 852, 1016
@@ -247,6 +260,7 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
 
     # Older daemons cannot report this setting. The row must not imply
     # "off" or send commands when the state is unknown.
+    wait_for(lambda: color(1030, 250) == 0x21B667)
     assert advanced_track() == 0xFFFFFF  # v1
     click(1030, advanced_y())
     publish_switches("0 0 0", "12 2 2")  # v2
@@ -358,12 +372,12 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     assert not select.select([daemon], [], [], 0)[0]
     # The phone, row and flags stay identical. A controller change alone
     # must dismiss the confirmation and invalidate the pending release.
-    root_pointer(win, 4, 760, 570 + offset, left)
+    root_pointer(win, 4, 760, 570 + fixed_offset, left)
     x11.XSync(display, False)
     adapter = "02:00:00:AB:CD:02"
     publish()
     wait_for(lambda: color(740, first_y) == 0xE5F5EB)
-    root_pointer(win, 5, 760, 570 + offset, left)
+    root_pointer(win, 5, 760, 570 + fixed_offset, left)
     click(1000, first_y)
     wait_for(lambda: color(640, 570) == 0xC83535)
     assert not select.select([daemon], [], [], 0)[0]
@@ -392,13 +406,13 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     wait_for(lambda: advanced_track() == 0x21B667)
     click(1000, first_y)
     wait_for(lambda: color(640, 570) == 0xC83535)
-    root_pointer(win, 4, 760, 570 + offset, left)
+    root_pointer(win, 4, 760, 570 + fixed_offset, left)
     x11.XSync(display, False)
     rows.pop(0)
     publish()
     wait_for(lambda: status_dot(first_y) == 0x4D796D)
     assert advanced_track(2) == 0x21B667
-    root_pointer(win, 5, 760, 570 + offset, left)  # Don't act on a stale confirmation.
+    root_pointer(win, 5, 760, 570 + fixed_offset, left)  # Don't act on a stale confirmation.
     rows.clear()
     publish()
     wait_for(lambda: color(740, first_y) == 0xFFFFFF)
@@ -406,6 +420,8 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     assert not select.select([daemon], [], [], 0)[0]
     print("OK: paired devices, names, status, hotplug, pagination, connect and confirmed removal")
 
+    scroll(586,700)
+    offset = fixed_offset
     # Searching requires an idle, identified controller, but not hotspot or reconnect readiness.
     def pair_color():
         return color(pair_x - 80, devices_y)  # Inside the button, clear of the label.
@@ -449,8 +465,10 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     assert color(940, first_y) == 0xFFFFFF  # Ignore unsolicited results.
     pairing.unlink()
     discover()
-    assert advanced_track() != 0x21B667
-    click(1030, advanced_y())  # Search instructions replace the advanced controls.
+    # During discovery, scrolling cannot expose the advanced switches.
+    scroll(700,586)
+    assert color(1030,advanced_y()-114+18) != 0x21B667
+    click(1030, 944)  # Search instructions replace the advanced controls.
     snapshot("pairing", adapter, found)
     wait_for(lambda: color(940, first_y) == 0xE5F5EB)
     assert name_pixels() == alice
@@ -479,7 +497,10 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     wait_for(lambda: name_pixels() != alice and status_dot(first_y) == 0xD58A15)
     pairing.unlink()
     wait_for(lambda: pair_color() == 0x117440)
-    assert advanced_track() == 0x21B667
+    scroll(700,586)
+    wait_for(lambda: color(1030,advanced_y()-114+18) == 0x21B667)
+    scroll(586,700)
+    wait_for(lambda: pair_color() == 0x117440)
     assert not select.select([daemon], [], [], 0)[0]
 
     discover()
@@ -680,8 +701,8 @@ def check_mfi_warning(pixmap, tmp, offset):
 
 
 def check_sim_share(win, pixmap, left, tmp, native):
-    # On a 1020px display the standalone page reaches its limit after 40px.
-    y = 966 + 40 - (80 if native else 40)
+    # Include the car audio row in the initial drag. Standalone clamps at 154.
+    y = 632 + 3*88 + 64 + 120 + 40 - (194 if native else 154)
     off, on, white = 0xC7C9CD, 0x21B667, 0xFFFFFF
 
     def drag(start, end):
@@ -733,7 +754,7 @@ def check_sim_share(win, pixmap, left, tmp, native):
         info.settimeout(3)
         endpoint(3)
         publish(0)
-        drag(700, 620)
+        drag(700, 506)
         wait_for(lambda: track() == off)
         publish(None)  # A v3 daemon cannot participate in SIM sharing.
         wait_for(lambda: track() == white)
@@ -761,7 +782,10 @@ def check_sim_share(win, pixmap, left, tmp, native):
             packet = ("测试" + "W" * 26).encode() + b"\0" + b"W" * 64 + b"\0"
             with info.accept()[0] as peer:
                 peer.sendall(packet)
-            wait_for(lambda: detail_ink(510, 51) and detail_ink(820, 82))
+            wait_for(lambda: detail_ink(510, 51))
+            assert not detail_ink(820, 82)  # Password stays masked until explicit reveal.
+            root_click(win, 360, y + 82, left)
+            wait_for(lambda: detail_ink(820, 82))
             assert not select.select([info], [], [], 0)[0]
             endpoint(5)  # A changed index alone invalidates the previous details.
             with info.accept()[0] as peer:
@@ -778,7 +802,10 @@ def check_sim_share(win, pixmap, left, tmp, native):
             endpoint(7)
             with info.accept()[0] as peer:
                 peer.sendall(packet)
-            wait_for(lambda: detail_ink(510, 51) and detail_ink(820, 82))
+            wait_for(lambda: detail_ink(510, 51))
+            assert not detail_ink(820, 82)  # Password stays masked until explicit reveal.
+            root_click(win, 360, y + 82, left)
+            wait_for(lambda: detail_ink(820, 82))
             drag(646, 700)
             y += 54
             wait_for(lambda: status() == 0x18A058)
@@ -796,7 +823,7 @@ def check_sim_share(win, pixmap, left, tmp, native):
         publish(0)
         wait_for(lambda: track() == off and status() == white)
         assert not select.select([daemon, info], [], [], 0)[0]
-        drag(620, 700)
+        drag(506, 700)
         wait_for(lambda: pixel(pixmap, 1030, 290) == off and pixel(pixmap, 1030, 404) == on)
     Path(tmp, "sock").unlink()
     print("OK: SIM sharing, old daemon, confirmations, waiting, active and configuration errors")

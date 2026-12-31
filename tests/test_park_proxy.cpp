@@ -215,7 +215,15 @@ void exchange(CURL* easy, Case mode) {
     CHECK(tunnel.configure(easy, proxy, url, [&] {
         return mode == Case::Stall && Clock::now() >= start + 100ms;
     }));
+    if (mode == Case::OriginTLS) {
+        // Minimal test images have a certificate directory but no CA bundle.
+        // A missing bundle can terminate curl before the relay forwards the
+        // ClientHello. Keep origin verification on and use the CA directory.
+        CHECK(!curl_easy_setopt(easy, CURLOPT_CAINFO, static_cast<const char*>(nullptr)));
+        CHECK(!curl_easy_setopt(easy, CURLOPT_CAPATH, "/etc/ssl/certs"));
+    }
     const auto code = curl_easy_perform(easy);
+    if (mode == Case::OriginTLS) CHECK(code != CURLE_SSL_CACERT_BADFILE);
     tunnel.stop();
     if (mode == Case::Stall) CHECK(Clock::now() - start < 1s);
     if (mode == Case::Local || mode == Case::Public) {

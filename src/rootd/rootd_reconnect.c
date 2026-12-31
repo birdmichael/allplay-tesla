@@ -15,7 +15,8 @@
 #define DEVICE "org.bluez.Device1"
 #define LOG "allplay-rootd: reconnect "
 #define HANDOFF_MS 90000 // allow the full initial iAP2 timeout plus Wi-Fi setup
-#define STATION_LATCH_MS 12000 // ignore brief ARP/TCP gaps while the phone roams
+#define STATION_LATCH_MS 12000 // debounce brief ARP/TCP gaps
+#define DIRECT_GRACE_MS 6000 // one opportunity for direct AirPlay per association
 typedef char DevicePath[DEVICE_PATH_SIZE];
 
 // The dispatcher alone touches the D-Bus connection and iAP2 sessions.
@@ -31,11 +32,11 @@ static struct {
     long long due, deadline, handoff;
     unsigned failures;
     int receiver;
-    bool was_enabled, refused, client, hotspot_changed, station_logged;
-    long long station_until;
+    bool was_enabled, refused, client, hotspot_changed, grace_logged;
+    long long station_until, direct_until;
     DevicePath manual, removing, error;
     long long error_until;
-    DevicePath target, last_attempt, link, preferred;
+    DevicePath target, last_attempt, link, preferred, primary;
     DevicePath disconnected;
     FrontBlock block;
     long long retry_after;
@@ -105,17 +106,26 @@ void rootd_reconnect_hotspot_changed(void) {
     pthread_mutex_lock(&lock);
     rootd_iap2_hotspot_changed();
     state.hotspot_changed = true;
-    state.station_until = 0;
+    state.station_until = state.direct_until = 0;
     pthread_mutex_unlock(&lock);
 }
 
-// A phone that already joined the AllPlay hotspot can reach AirPlay directly.
-// Paging it over Bluetooth again only churns the link and can retrigger
-// playback, so remember the association for a short grace period.
+// A neighbour or TCP entry can belong to another hotspot client, or to
+// the previous service generation. Refresh presence but never extend the
+// direct-connect deadline on each poll. Only the receiver knows if a phone
+// is actually presenting or negotiating.
 void rootd_reconnect_station(bool present) {
     pthread_mutex_lock(&lock);
-    if (present) state.station_until = now_ms() + STATION_LATCH_MS;
+    if (present) {
+        const long long now = now_ms();
+        if (state.station_until <= now) state.direct_until = now + DIRECT_GRACE_MS;
+        state.station_until = now + STATION_LATCH_MS;
+    }
     pthread_mutex_unlock(&lock);
+}
+
+static bool waiting_for_direct(long long now) {
+    return state.station_until > now && state.direct_until > now;
 }
 
 void rootd_reconnect_start(DBusConnection *connection, const char *owner, bool client,
@@ -176,7 +186,8 @@ static void request(const char *path) {
         if (dial) {
             strcpy(state.target, path);
             strcpy(state.last_attempt, path);
-            fputs(LOG "requesting paired phone iAP2 service\n", stderr);
+            fprintf(stderr, LOG "requesting paired phone iAP2 service source=%s station=%d mono_ms=%lld\n",
+                    state.manual[0] ? "manual" : "auto", state.station_until > now_ms(), now_ms());
         }
     } else failed();
     dbus_message_unref(m);
@@ -226,9 +237,8 @@ static void path_for(DevicePath path, const AllplayAdapter *adapter, const char 
 static void choose(DBusMessage *m) {
     PairedDevices phones;
     if (!devices_parse(m, &phones, &state.adapter)) { failed(); return; }
-    // An automatic listing that overlapped the phone joining the hotspot must
-    // not turn into a directed page. Explicit user selections still dial.
-    if (!state.manual[0] && state.station_until > now_ms()) {
+    // A fresh station can arrive while the inventory call is in flight.
+    if (!state.manual[0] && waiting_for_direct(now_ms())) {
         wait_ms(2000);
         return;
     }
@@ -241,10 +251,10 @@ static void choose(DBusMessage *m) {
         path_for(path, &state.adapter, phone->id);
         if (!strcmp(path, state.removing)) continue;
         if (state.manual[0] && strcmp(state.manual, path)) continue;
-        // First prefer a live ACL and the last successful phone. After
+        // First prefer the selected bond, then live ACL and last success. After
         // an unanswered page walk all candidates in stable path order.
         int rank = state.last_attempt[0] ? (strcmp(path, state.last_attempt) > 0) :
-            2 * !!(phone->flags & DEVICE_CONNECTED) + !strcmp(path, state.preferred);
+            4 * !strcmp(path, state.primary) + 2 * !!(phone->flags & DEVICE_CONNECTED) + !strcmp(path, state.preferred);
         if (rank > score) {
             strcpy(best, path);
             score = rank;
@@ -287,6 +297,18 @@ void rootd_reconnect_status(PairedDevices *list, const AllplayAdapter *adapter) 
             row->flags |= DEVICE_CONNECT_FAILED;
     }
     pthread_mutex_unlock(&lock);
+}
+
+bool rootd_reconnect_primary(const char *id, const AllplayAdapter *adapter, bool prefer) {
+    if (!adapter || !device_id_valid(id)) return false;
+    pthread_mutex_lock(&lock);
+    bool ok = same_adapter(adapter);
+    if (ok) {
+        if (prefer) path_for(state.primary, adapter, id);
+        else state.primary[0] = 0;
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
 }
 
 bool rootd_reconnect_manual(const char *id, const AllplayAdapter *adapter) {
@@ -370,11 +392,18 @@ static void sync_receiver(int rx) {
         state.link[0] = 0;
         state.handoff = 0;
     }
+    // After an established session ends the sender may reconnect directly.
+    // Repeated RX_IDLE heartbeats never restart this grace period.
+    if (state.receiver == RX_ACTIVE && rx == RX_IDLE) {
+        const long long now = now_ms();
+        if (state.station_until > now) state.direct_until = now + DIRECT_GRACE_MS;
+    }
     state.receiver = rx;
     wait_ms(2000);
 }
 
 static bool accept_connection(const char *device, bool client) {
+    if (rootd_iap2_receiver_state() == RX_PAUSED) return false;
     if (!device_on_adapter(&state.adapter, device) || !strcmp(state.removing, device)) return false;
     if (state.manual[0] && strcmp(device, state.manual)) return false;
     if (!client) {
@@ -411,6 +440,7 @@ void rootd_reconnect_link(const char *device) {
 
 static void invalidate(const char *path) {
     if (!strcmp(path, state.manual)) manual_failed();
+    if (!strcmp(path, state.primary)) state.primary[0] = 0;
     if (!strcmp(path, state.preferred)) state.preferred[0] = 0;
     if (!strcmp(path, state.link)) {
         rootd_iap2_disconnect(NULL, path);
@@ -518,17 +548,8 @@ static void tick(void) {
     const int rx = rootd_iap2_receiver_state();
     long long t = now_ms();
     const bool on = atomic_load(&enabled);
-    if (state.station_until && t >= state.station_until) state.station_until = 0;
-    const bool station = state.station_until != 0;
-    if (station != state.station_logged) {
-        state.station_logged = station;
-        if (station)
-            fputs(LOG "hotspot station present, pausing automatic reconnect\n", stderr);
-        else {
-            fputs(LOG "hotspot station gone, resuming automatic reconnect\n", stderr);
-            if (state.phase == WAIT && !state.handoff) wait_ms(2000);
-        }
-    }
+    if (state.station_until && t >= state.station_until)
+        state.station_until = state.direct_until = 0;
     if (on != state.was_enabled) {
         state.was_enabled = on;
         state.failures = 0;
@@ -537,6 +558,12 @@ static void tick(void) {
     }
     if (state.removing[0] && !strcmp(state.removing, state.link)) invalidate(state.removing);
     sync_receiver(rx);
+    const bool wait_direct = waiting_for_direct(t);
+    if (wait_direct != state.grace_logged) {
+        state.grace_logged = wait_direct;
+        fprintf(stderr, LOG "direct grace=%s station=%d rx=%d mono_ms=%lld\n",
+                wait_direct ? "start" : "end", state.station_until > t, rx, t);
+    }
     if (state.handoff && t >= state.handoff && rx != RX_ACTIVE) {
         rootd_iap2_disconnect(NULL, state.link);
         state.link[0] = 0;
@@ -561,7 +588,7 @@ static void tick(void) {
     if (!state.client || (state.refused && !state.manual[0])) return;
     if (state.phase != WAIT) {
         if (t >= state.deadline) failed();
-    } else if ((state.manual[0] || (state.due && t >= state.due && !station)) && idle())
+    } else if ((state.manual[0] || (state.due && t >= state.due && !wait_direct)) && idle())
         request(NULL);
 }
 

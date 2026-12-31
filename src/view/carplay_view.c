@@ -1,5 +1,6 @@
 // Native X11 video surface for a separate receiver. No QtCar or phone protocol dependency.
 #define _POSIX_C_SOURCE 200809L
+#include "../../core/common/product_name.h"
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
@@ -51,7 +52,7 @@ typedef struct {
     Pixmap frame;
     Atom atom;
     int64_t deadline, next, controls_until;
-    int mode, pressed, position, duration;
+    int mode, pressed, position, duration, rate, sync, fit, preview;
 } ParkOverlay;
 
 typedef struct {
@@ -84,6 +85,7 @@ typedef struct {
     int source_crop;
     AllPlaySettings settings;
     SettingsAction settings_action;
+    bool press_lit;
     bool settings_scrolled;
     Picture overlay;
     ViewStats stats;
@@ -185,8 +187,9 @@ static void update_overlay(View *v) {
     if (v->overlay) XRenderFreePicture(v->d, v->overlay);
     settings_place(&v->settings, v->qtcar_native, v->window.w, content_height(v),
                    v->fit.x, v->fit.y, v->fit.h);
-    int w = v->settings.open ? v->window.w : v->settings.bar.w;
-    int h = v->settings.open ? content_height(v) : v->settings.bar.h;
+    bool page = v->settings.open || settings_home_visible(&v->settings);
+    int w = page ? v->window.w : v->settings.bar.w;
+    int h = page ? content_height(v) : v->settings.bar.h;
     Display *d = v->d;
     XRenderPictFormat *fmt = XRenderFindStandardFormat(d, PictStandardARGB32);
     if (!fmt) {
@@ -286,11 +289,15 @@ static void layout(View *v, Size size, bool resize) {
 
 // Change the exposed margins and the toolbar together, only at a complete
 // frame boundary. Leave the shared video pixmap and its transform untouched.
-static void status_page(View *v, bool active) {
+static void status_page(View *v, bool active, bool relayout) {
     if (v->settings.status_page == active) return;
     v->settings.status_page = active;
-    XSetWindowBackground(v->d, v->win, active ? 0xffffff : 0);
-    if (!v->settings.open) update_overlay(v);
+    XSetWindowBackground(v->d, v->win, active ? (v->settings.dark ? 0x14171a : 0xffffff) : 0);
+    if (!v->settings.open) {
+        v->settings_action = SETTINGS_NONE;
+        // A layout change already rebuilds the overlay at the new size.
+        if (!relayout || v->swap) update_overlay(v);
+    }
     if (!v->allplay) XClearWindow(v->d, v->win);
 }
 
@@ -302,7 +309,7 @@ static void submit_region(const View *v, int x, int y, int w, int h) {
 
 static void fill_background(const View *v, int x, int y, int w, int h) {
     if (w <= 0 || h <= 0) return;
-    unsigned short level = v->settings.status_page ? 0xffff : 0;
+    unsigned short level = v->settings.status_page ? (v->settings.dark ? 0x1616 : 0xffff) : 0;
     XRenderColor color = {level, level, level, 0xffff};
     XRenderFillRectangle(v->d, PictOpSrc, v->back, &color, x, y, w, h);
 }
@@ -315,7 +322,7 @@ static void compose_toolbar(const View *v) {
 
 static void fill_background_to(const View *v, Picture target, int x, int y, int w, int h) {
     if (w <= 0 || h <= 0) return;
-    unsigned short level = v->settings.status_page ? 0xffff : 0;
+    unsigned short level = v->settings.status_page ? (v->settings.dark ? 0x1616 : 0xffff) : 0;
     XRenderColor color = {level, level, level, 0xffff};
     XRenderFillRectangle(v->d, PictOpSrc, target, &color, x, y, w, h);
 }
@@ -347,7 +354,7 @@ enum { HUD_WIDTH = 272, HUD_MARGIN = 14, HUD_CHART_HEIGHT = 104, HUD_ROW_HEIGHT 
 
 static bool hud_visible(const View *v) {
     return !v->park.mode && v->settings.show_stats && v->allplay && v->mapped && v->ready &&
-           !v->area_deadline && !v->swap && !v->settings.open && !v->await_remap_frame &&
+           !v->area_deadline && !v->swap && !v->settings.open && !settings_home_visible(&v->settings) && !v->await_remap_frame &&
            v->window.w >= HUD_WIDTH + 2 * HUD_MARGIN && content_height(v) >= HUD_HEIGHT + 2 * HUD_MARGIN;
 }
 
@@ -519,7 +526,8 @@ static void present(View *v) {
     // The receiver may already be writing the next area into its shared
     // pixmap. Preserve the composited window, even on Expose, until notified.
     if (!v->ready || !v->mapped || v->area_deadline || v->swap) return;
-    if (v->settings.open) {
+    v->press_lit = false;
+    if (v->settings.open || (v->allplay && !v->park.mode && settings_home_visible(&v->settings))) {
         XRenderComposite(v->d, PictOpSrc, v->overlay, None, v->target,
                          0, 0, 0, 0, 0, 0, v->window.w, content_height(v));
         return;
@@ -627,7 +635,14 @@ static void cancel_swap(View *v) {
         ? monotonic_ms() + AREA_WAIT_MS : 0;
 }
 
+static void clear_press_light(View *v) {
+    if (!v->press_lit) return;
+    v->press_lit = false;
+    if (v->allplay && (v->settings.open || settings_home_visible(&v->settings))) present(v);
+}
+
 static void cancel_touch(View *v) {
+    clear_press_light(v);
     if (v->swap == SWAP_PRESSED || v->swap == SWAP_WAIT_VIDEO) cancel_swap(v);
     v->control = NO_CONTROL;
     v->settings_action = SETTINGS_NONE;
@@ -724,7 +739,7 @@ static void read_native_layout(View *v, bool initial) {
             host.w = (int)values[0];
             host.h = (int)values[1];
             flags = values[2] & (ALLPLAY_CONTROLS | ALLPLAY_CAN_EXPAND | ALLPLAY_WIDE |
-                                 ALLPLAY_MULTITOUCH | ALLPLAY_KEEP_WIDE_VIDEO | ALLPLAY_ASSIST_RETURN);
+                                 ALLPLAY_MULTITOUCH | ALLPLAY_KEEP_WIDE_VIDEO | ALLPLAY_ASSIST_RETURN | ALLPLAY_BACKGROUND);
             valid = true;
         }
     }
@@ -773,7 +788,7 @@ static void read_native_layout(View *v, bool initial) {
         bool shrinking = v->window.w == WIDE && v->window.h == VIEWPORT_H &&
                          host.w == NARROW && host.h == VIDEO_H;
         if (!retained && !granted && v->mapped && v->saw_compact && v->video.w == WIDE && !v->settings.open &&
-            ((expanding && v->compact) || (shrinking && !v->compact))) {
+            !settings_home_visible(&v->settings) && ((expanding && v->compact) || (shrinking && !v->compact))) {
             v->area_deadline = monotonic_ms() + AREA_WAIT_MS;
             return;
         }
@@ -892,13 +907,23 @@ static bool settings_touch(View *v, int phase, long x, long y) {
     SettingsAction hit = settings_hit(&v->settings, v->window.w, content_height(v), x, y);
     const bool page = v->settings.open;
     if (phase == DOWN) {
+        v->settings.pressed_at = monotonic_ms();
         // Blank space between rows can start a scroll, too.
         v->settings_action = page && hit == SETTINGS_NONE ? SETTINGS_DISABLED : hit;
         v->start_x = (int)x;
         v->start_y = (int)y;
+        if (v->mapped && hit != SETTINGS_NONE && hit != SETTINGS_DISABLED &&
+            ((page && v->settings.quick) || settings_home_visible(&v->settings))) {
+            cairo_surface_t *surface = cairo_xlib_surface_create(v->d, v->win,
+                DefaultVisual(v->d, DefaultScreen(v->d)), v->window.w, v->window.h);
+            cairo_t *c = cairo_create(surface);
+            v->press_lit = settings_press_light(c, &v->settings, v->window.w, content_height(v), hit, x, y);
+            cairo_destroy(c);
+            cairo_surface_destroy(surface);
+        }
         // Start the phone work on press. Keep both the visible window and
         // toolbar at the old size until release AND the first matching frame.
-        if (v->qtcar_native && v->saw_compact && v->video.w == WIDE &&
+        if (v->qtcar_native && v->saw_compact && v->video.w == WIDE && !settings_home_visible(&v->settings) &&
             v->window.w == v->host.w && v->window.h == v->host.h &&
             ((hit == SETTINGS_EXPAND && v->compact && v->host.w == NARROW && v->host.h == VIDEO_H) ||
              (hit == SETTINGS_SHRINK && !v->compact && v->host.w == WIDE && v->host.h == VIEWPORT_H))) {
@@ -912,18 +937,29 @@ static bool settings_touch(View *v, int phase, long x, long y) {
     // Once a drag starts, never turn the release into a tap, even if the
     // finger returns to its starting point or the page reaches the end.
     if (page && (v->settings_action == SETTINGS_SCROLL || labs(y - v->start_y) >= 12)) {
+        clear_press_light(v);
         scroll_settings(v, v->start_y - (int)y);
         v->start_y = (int)y;
         v->settings_action = phase == UP ? SETTINGS_NONE : SETTINGS_SCROLL;
         return true;
     }
     if (hit != v->settings_action || labs(x - v->start_x) >= 40 || labs(y - v->start_y) >= 40) {
+        clear_press_light(v);
         cancel_swap(v);
         v->settings_action = page && phase != UP ? SETTINGS_DISABLED : SETTINGS_NONE;
     } else if (phase == UP) {
         v->settings_action = SETTINGS_NONE;
         if (hit == SETTINGS_DISABLED) return true;
+        if (hit == SETTINGS_OPEN && v->settings.drive >= 0 &&
+            monotonic_ms()-v->settings.pressed_at >= 550) hit = SETTINGS_QUICK;
         if (hit == SETTINGS_EXPAND || hit == SETTINGS_SHRINK) {
+            clear_press_light(v);
+            drive_size(&v->settings, hit == SETTINGS_EXPAND);
+            if (v->settings.quick) {
+                settings_activate(&v->settings, SETTINGS_BACK);
+                update_overlay(v);
+                present(v);
+            }
             if (v->swap == SWAP_PRESSED) {
                 if (v->compact == (hit == SETTINGS_SHRINK)) request_prepared_size(v);
                 else {
@@ -984,6 +1020,7 @@ static void touch(View *v, int slot, long phase, long x, long y, long width, lon
         if (!slot && !v->fingers[1].pressed) cancel_touch(v);
         else if (finger->pressed) return;
         if (slot && !v->fingers[0].pressed) {
+            clear_press_light(v);
             cancel_swap(v);
             v->settings_action = SETTINGS_NONE;
             return;
@@ -1189,6 +1226,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                     v->await_remap_frame = true;
                     if (!v->swap) report_native_viewport(v);
                 }
+                if (!v->mapped && settings_home_visible(&v->settings)) update_overlay(v);
                 v->mapped = true;
                 present(v);
                 break;
@@ -1201,6 +1239,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 if (v->qtcar_native) fprintf(stderr, "[AllPlayLayer] viewer=unmap xid=%lu\n", v->win);
                 v->mapped = false;
                 if (v->settings.open) {
+                    v->settings.reveal = v->settings.qr = false;
                     settings_clear_hotspot_info(&v->settings);
                     update_overlay(v);
                 }
@@ -1226,6 +1265,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                                    ev.xbutton.x, ev.xbutton.y, ev.xbutton.x_root, ev.xbutton.y_root);
                 else if (v->settings.open && ev.type == ButtonPress &&
                          (ev.xbutton.button == Button4 || ev.xbutton.button == Button5)) {
+                    clear_press_light(v);
                     v->settings_action = SETTINGS_NONE;
                     scroll_settings(v, ev.xbutton.button == Button4 ? -80 : 80);
                 }
@@ -1263,14 +1303,14 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 if (direct && v->ready && ev.xclient.message_type == direct &&
                     (uint32_t)m[0] == v->frame) {
                     if (m[2] != 0 && !(m[2] == 1 && v->video.w == WIDE)) break;
-                    status_page(v, false);
+                    bool compact = m[2] == 1;
+                    bool area_changed = compact != v->compact;
+                    status_page(v, false, area_changed);
                     v->frame565_active = false;
                     v->direct_video = true;
                     v->decoder = CARPLAY_DECODE_HARDWARE; // Direct pixmaps require a VAAPI frame.
                     v->codec = carplay_frame_codec(m[3]);
                     v->await_remap_frame = false;
-                    bool compact = m[2] == 1;
-                    bool area_changed = compact != v->compact;
                     if (area_changed) native_area(v, compact);
                     // The receiver has synchronized its writes to this pixmap.
                     if (!v->park.mode && (!v->settings.open || area_changed)) present(v);
@@ -1297,14 +1337,26 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
             }
         }
         const bool refreshed = v->mapped && v->settings.open && settings_refresh(&v->settings);
-        if (refreshed || (v->settings.open && v->settings_scrolled)) {
+        const bool foreground = v->mapped && !(v->settings.layout_flags & ALLPLAY_BACKGROUND);
+        bool statusChanged = drive_tick(&v->settings, !foreground || v->settings.open || v->park.mode);
+        if (v->settings.launch) {
+            if (v->qtcar_native && !foreground && v->settings.live.stage==2)
+                request(v, ALLPLAY_ON_CONNECT);
+            v->settings.launch = false;
+        }
+        if (v->settings.restore_width && foreground && v->settings.auto_restore &&
+            v->settings.layout_flags & ALLPLAY_CONTROLS && !v->swap && !v->area_deadline) {
+            request(v,v->settings.restore_width == 1 ? ALLPLAY_PROFILE_RIGHT : ALLPLAY_PROFILE_FULL);
+            v->settings.restore_width = 0;
+        }
+        if (refreshed || (v->mapped && statusChanged) || (v->settings.open && v->settings_scrolled)) {
             // A refreshed list may place a different phone under the finger.
-            if (refreshed && v->settings_action >= SETTINGS_CONNECT) v->settings_action = SETTINGS_NONE;
+            if (refreshed && v->settings_action >= SETTINGS_PRIMARY) v->settings_action = SETTINGS_NONE;
             update_overlay(v);
             present(v);
         }
         v->settings_scrolled = false;
-        int timeout = v->settings.open ? 250 : -1;
+        int timeout = v->settings.open ? 250 : v->settings.drive>=0 ? 500 : -1;
         if (v->restore_row_at) {
             const int64_t remaining = v->restore_row_at - monotonic_ms();
             if (remaining <= 0) {
@@ -1490,7 +1542,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
             if (color_frame) ack = v->upload.connection ? CARPLAY_COLOR_DONE : CARPLAY_COLOR_OFF;
             printf("slot %u %d\n", v->epoch, ack);
         }
-        status_page(v, incoming_status);
+        status_page(v, incoming_status, v->qtcar_native && (source_changed || area_changed));
         v->direct_video = v->await_remap_frame = false;
         v->decoder = incoming_status ? CARPLAY_DECODE_UNKNOWN : incoming_decoder;
         v->codec = incoming_status ? CARPLAY_CODEC_UNKNOWN : incoming_codec;
@@ -1561,7 +1613,7 @@ int main(int argc, char **argv) {
         else {
             fprintf(stderr, "Usage: %s [--raw WIDTHxHEIGHT] [--size WIDTHxHEIGHT] [--offscreen | --parent XID]\n"
                             "          [--host-rect WIDTHxHEIGHT+X+Y] [--trace-touch] [--layout] [--allplay | --standalone | --qtcar-native] [--heartbeat-fd FD]\n"
-                            "--allplay enables AllPlay settings in the QEMU layout.\n"
+                            "--allplay enables " BM_CARPLAY_NAME " settings in the QEMU layout.\n"
                             "--standalone uses a private test window without QtCar root properties.\n"
                             "--qtcar-native requires --offscreen --layout and starts AllPlayView at 1180x1020.\n"
                             "--parent requires a rectangle in the parent window's coordinates.\n"
@@ -1596,6 +1648,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    drive_init(&v.settings);
     Display *d = v.d = XOpenDisplay(NULL);
     if (!d) { fprintf(stderr, "Cannot open X11 display\n"); return 1; }
     int screen = DefaultScreen(d), event, error;
@@ -1638,7 +1691,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    v.settings.status_page = v.qtcar_native;
+    v.settings.status_page = v.qtcar_native && v.settings.drive < 0;
     v.win = XCreateSimpleWindow(d, parent ? parent : RootWindow(d, screen),
                                 x, y, v.window.w, v.window.h, 0, 0,
                                 v.settings.status_page ? 0xffffff : 0);
@@ -1651,7 +1704,12 @@ int main(int argc, char **argv) {
         XSetWMNormalHints(d, v.win, &hints);
     }
     char *name = v.qtcar_native ? "AllPlayView" : standalone ? "AllPlayLab" : "CarPlayView";
+    // WM_NAME is the offscreen surface lookup key. Window managers display
+    // the UTF-8 title, which can change without breaking host discovery.
     XStoreName(d, v.win, name);
+    XChangeProperty(d, v.win, XInternAtom(d, "_NET_WM_NAME", False),
+                    XInternAtom(d, "UTF8_STRING", False), 8, PropModeReplace,
+                    (const unsigned char *)BM_CARPLAY_NAME, sizeof BM_CARPLAY_NAME - 1);
     if (v.qtcar_native) {
         XClassHint cls = {.res_name = name, .res_class = name};
         XWMHints hints = {.flags = InputHint, .input = False};

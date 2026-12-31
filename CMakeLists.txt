@@ -1,5 +1,16 @@
 cmake_minimum_required(VERSION 3.16)
-project(allplay-tesla VERSION 0.1.0 LANGUAGES C CXX)
+project("Bm Carplay" VERSION 0.1.0 LANGUAGES C CXX)
+
+# QtCar reads an installed manifest while the two launcher components look
+# the app up by name. A mismatch builds cleanly but hides the launcher.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "assets/app.conf" "core/common/product_name.h")
+file(STRINGS "assets/app.conf" bm_manifest_name REGEX "^name=")
+file(STRINGS "core/common/product_name.h" bm_header_name REGEX "^#define BM_CARPLAY_NAME ")
+if(NOT bm_manifest_name STREQUAL "name=\"${PROJECT_NAME}\"" OR
+   NOT bm_header_name STREQUAL "#define BM_CARPLAY_NAME \"${PROJECT_NAME}\"")
+    message(FATAL_ERROR "Project, app.conf and BM_CARPLAY_NAME must match")
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

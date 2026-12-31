@@ -1,0 +1,34 @@
+#pragma once
+#include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+// One anonymous snapshot per supervisor generation. No location,
+// title or phone identity is written to a named file or global X property.
+#define DRIVE_BYTES 32768
+#define DRIVE_ART 80
+#define DRIVE_FD "ALLPLAY_DRIVE_FD"
+typedef struct {
+    char instruction[160], lane[96], title[128], artist[96];
+    int next_m, remaining_m, remaining_s;
+} DriveCards;
+typedef struct {
+    int64_t stamp, connected_since;
+    int stage, night, path, fps, slow, cpu, rss, paused, buffered, failure;
+    DriveCards cards;
+    unsigned art;
+} DriveStatus;
+
+static inline int drive_fd(void) {
+    const char *env = getenv(DRIVE_FD);
+    if (!env || !*env) return -1;
+    char *end;
+    long fd = strtol(env, &end, 10);
+    struct stat st;
+    if (*end || fd < 3 || fd > 1048576 || fstat((int)fd, &st) ||
+        !S_ISREG(st.st_mode) || st.st_size != DRIVE_BYTES || st.st_nlink) return -1;
+    fcntl((int)fd, F_SETFD, FD_CLOEXEC);
+    return (int)fd;
+}

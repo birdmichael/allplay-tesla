@@ -118,7 +118,7 @@ static void heartbeat(const char *line, pid_t pid, bool *confirmed) {
         }
         return;
     }
-    int state = !strcmp(line, "rx active") ? RX_ACTIVE :
+    int state = !strcmp(line, "rx paused") ? RX_PAUSED : !strcmp(line, "rx active") ? RX_ACTIVE :
                 !strcmp(line, "rx connecting") ? RX_CONNECTING :
                 !strcmp(line, "rx idle") ? RX_IDLE : RX_STOPPED;
     if (state == RX_STOPPED) return;
@@ -207,9 +207,10 @@ static void receive_one(bool *confirmed) {
         heartbeat(cmd, cred.pid, confirmed);
         return;
     }
-    if (!strncmp(cmd, "connect ", 8) || !strncmp(cmd, "forget ", 7)) {
+    const int priority = !strncmp(cmd, "prefer ", 7) ? 1 : !strncmp(cmd, "normal ", 7) ? -1 : 0;
+    if (priority || !strncmp(cmd, "connect ", 8) || !strncmp(cmd, "forget ", 7)) {
         bool forget = *cmd == 'f';
-        char *adapter = cmd + (forget ? 7 : 8);
+        char *adapter = cmd + (forget || priority ? 7 : 8);
         char *id = strchr(adapter, ' ');
         if (!id) return;
         *id++ = 0;
@@ -222,6 +223,7 @@ static void receive_one(bool *confirmed) {
             strcpy(device.id, id);
             strcpy(device.adapter, adapter);
             device.forget = forget;
+            device.priority = priority;
             device_expires = now + COMMAND_SECONDS; // discard stale clicks after a slow radio change
             notify(wake);
         }

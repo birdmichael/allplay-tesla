@@ -12,6 +12,7 @@
 //   -> create Session -> start RTSP server (auto +1 if the port is taken) -> mDNS advertise _airplay._tcp
 // M3: Session implements pair-setup/verify, auth-setup, SETUP; control encryption is installed on RTSP after pair-verify.
 #pragma once
+#include "../../../common/product_name.h"
 
 #include "airplay/info.h"
 #include "airplay/rtsp.h"
@@ -29,7 +30,7 @@
 namespace core::airplay {
 
 struct ReceiverConfig {
-    std::string name     = "AllPlay";
+    std::string name     = BM_CARPLAY_NAME;
     std::string ifname;                     ///< empty = choose automatically (first non-lo interface with IPv4)
     /// Explicit local bind address. **Empty = wildcard** (that is how the wireless path works: mDNS advertisement + the phone finds us).
     /// Required for wired: the phone gets the address from 0x4301 and connects directly; binding to wildcard means advertising the wrong address.
@@ -67,6 +68,7 @@ public:
 
     bool start(const ReceiverConfig& cfg, const core::PlatformServices& services, std::string* err);
     void stop();
+    void pauseConnections(bool paused) { if (rtsp_) rtsp_->pauseConnections(paused); }
     bool running() const { return rtsp_ != nullptr; }
 
     uint16_t            port() const { return rtsp_ ? rtsp_->port() : 0; }

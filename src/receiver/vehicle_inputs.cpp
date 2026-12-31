@@ -157,6 +157,7 @@ void VehicleInputs::poll(core::airplay::Receiver &rx) {
             if (parkRequested && link.ready()) observePark(state.motion);
             if (state.rightHandDrive == 0 || state.rightHandDrive == 1)
                 rhd = state.rightHandDrive != 0;
+            if (state.night == 0 || state.night == 1) observedNight = state.night;
             if (current && state.night >= 0 && state.night <= 1 && night != state.night &&
                 rx.setNightMode(state.night != 0, current)) night = state.night;
             if (wantFix || requestedFields || wantMotion) {

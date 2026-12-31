@@ -337,6 +337,18 @@ public:
     }
 
     Action update(WindowState s, unsigned request, long long now) {
+        // One-shot connection actions. Unlike manual toolbar requests these
+        // may never dismiss a warning or displace another app.
+        if (request >= ALLPLAY_ON_CONNECT && request <= ALLPLAY_PROFILE_FULL) {
+            if (!s.connected || s.screen != ScreenState::Ready || !s.allowed || s.otherApp ||
+                s.covered || s.needsCluster() || s.gear != Gear::Park || s.assumedPark ||
+                camera || reversing || !canShowRight(s)) return Action::Idle;
+            if (request == ALLPLAY_ON_CONNECT)
+                return !s.active && !wake.pending ? Action::Select : Action::Idle;
+            if (s.active && s.settled && autoRestore)
+                resumeLayout(request == ALLPLAY_PROFILE_FULL ? Layout::Full : Layout::Right);
+            request = 0;
+        }
         if (s.screen == ScreenState::Inactive) {
             resumeLayout(saved);
             return Action::Idle;

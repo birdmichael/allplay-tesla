@@ -122,7 +122,7 @@ struct Link {
         uint16_t id;
         const auto params = next(id);
         CHECK(id == 0x1d01);
-        CHECK(findParam(params, 0) && paramString(*findParam(params, 0)) == "AllPlay");
+        CHECK(findParam(params, 0) && paramString(*findParam(params, 0)) == "Bm Carplay");
         CHECK(findParam(params, 3) && paramString(*findParam(params, 3)) == expected);
         const auto *bluetooth = findParam(params, 17);
         std::vector<Param> transport;

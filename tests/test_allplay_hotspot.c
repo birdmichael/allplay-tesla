@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     struct sockaddr_in local = {.sin_family = AF_INET};
     if (!hotspot_read(HOTSPOT_PATH, &ap) || if_nametoindex(ap.ifname) != ap.index ||
         inet_pton(AF_INET, ap.ip, &local.sin_addr) != 1) {
-        fputs("No active AllPlay hotspot\n", stderr);
+        fputs("No active Bm Carplay hotspot\n", stderr);
         return 2;
     }
     if (argc == 3) {

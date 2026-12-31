@@ -14,7 +14,7 @@ add_dependencies(allplay-rootd allplay-usb)
 add_subdirectory(receiver)
 add_executable(carplay-supervisor supervisor/carplay_supervisor.c)
 target_include_directories(carplay-supervisor PRIVATE common)
-add_executable(carplay-view view/carplay_view.c view/settings.c rootd/rootd_devices.c rootd/rootd_state.c)
+add_executable(carplay-view ../third_party/qr/qrcodegen.c view/carplay_view.c view/settings.c rootd/rootd_devices.c rootd/rootd_state.c)
 target_include_directories(carplay-view PRIVATE common rootd)
 target_compile_definitions(carplay-view PRIVATE DEVICES_VIEW_ONLY ALLPLAY_PRESENT_CLOCK
     ALLPLAY_VERSION="${PROJECT_VERSION}")
@@ -24,7 +24,13 @@ set(programs allplay-rootd allplay-usb allplay-btbridge carplay-allplay carplay-
 foreach(program IN LISTS programs)
     target_compile_options(${program} PRIVATE -Wall -Wextra)
 endforeach()
-install(TARGETS ${programs} RUNTIME DESTINATION bin)
+# The default backend and the system launcher are a matched build. The
+# UI-only component must never replace either half of that pair.
+install(TARGETS carplay-supervisor carplay-allplay carplay-view
+        RUNTIME DESTINATION bin COMPONENT BmCarplayUpdate)
+install(TARGETS allplay-rootd allplay-usb allplay-btbridge RUNTIME DESTINATION bin)
+install(FILES "${PROJECT_SOURCE_DIR}/third_party/qr/LICENSE" DESTINATION licenses
+        RENAME qrcodegen.txt COMPONENT BmCarplayUpdate)
 
 if(ALLPLAY_BUILD_PLUGIN)
     add_subdirectory(plugin)

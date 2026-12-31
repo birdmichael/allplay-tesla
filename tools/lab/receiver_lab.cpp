@@ -1,5 +1,6 @@
 // Loopback receiver for the simulated phone and CarPlayView tests.
 // AllPlay owns the network/decoder threads. Only the pump writes stdout.
+#include "../../core/common/product_name.h"
 #include "airplay/server.h"
 #include "receiver_touch.h"
 #include "audio_output.h"
@@ -137,7 +138,7 @@ struct Canvas {
         if (page != Page::Video) {
             const int x = width/2, y = carplay_content_height(width)/2;
             cairo_set_source_rgb(c, .36, .92, .84);
-            carplay_label(c, "AllPlay", x, y-42, 74, true);
+            carplay_label(c, BM_CARPLAY_NAME, x, y-42, 74, true);
             cairo_set_source_rgb(c, .87, .92, .99);
             const char* status = page == Page::Error ? "Video decoder unavailable" :
                                  page == Page::Connecting ? "Connecting..." : waiting;

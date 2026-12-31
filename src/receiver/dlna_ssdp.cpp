@@ -1,3 +1,4 @@
+#include "../../core/common/product_name.h"
 #include "dlna_ssdp.h"
 
 #include <arpa/inet.h>
@@ -25,7 +26,7 @@ using namespace std::chrono_literals;
 constexpr uint16_t ssdpPort = 1900;
 constexpr char multicastHost[] = "239.255.255.250:1900";
 constexpr unsigned allTargets = (1u << 6) - 1;
-constexpr char server[] = "SERVER: POSIX/1.0 UPnP/1.0 AllPlay/1.0\r\n";
+constexpr char server[] = "SERVER: POSIX/1.0 UPnP/1.0 " BM_CARPLAY_AGENT "\r\n";
 
 bool parseIP(const std::string& text, in_addr& ip) {
     if (text.find('\0') != text.npos || inet_pton(AF_INET, text.c_str(), &ip) != 1) return false;

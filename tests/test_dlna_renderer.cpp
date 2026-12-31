@@ -91,10 +91,10 @@ std::string invoke(DlnaRenderer& r, const std::string& service, const std::strin
 void descriptions() {
     Video v;
     DlnaRenderer r(v);
-    auto doc = r.description("/description.xml","example","AllPlay <TV> & \"投屏\"");
+    auto doc = r.description("/description.xml","example","Bm Carplay <TV> & \"投屏\"");
     validXml(doc);
     assert(has(doc,"<UDN>uuid:example</UDN>") && has(doc, "MediaRenderer:1"));
-    assert(has(doc,"AllPlay &lt;TV&gt; &amp; &quot;投屏&quot;"));
+    assert(has(doc,"Bm Carplay &lt;TV&gt; &amp; &quot;投屏&quot;"));
     assert(r.description("/missing","").empty());
     for (const auto& name : {avt,rcs,cm}) {
         auto base = "/dlna/" + name;

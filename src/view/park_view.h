@@ -3,7 +3,7 @@
 // Keep the last projection frame intact, including on decoder or network failure.
 static bool park_is_visible(const View *v) {
     return v->park.mode && v->park.deadline > monotonic_ms() &&
-           v->mapped && !v->settings.open;
+           v->mapped && !(v->settings.layout_flags & ALLPLAY_BACKGROUND) && !v->settings.open;
 }
 
 static void park_time(char *s, size_t n, int ms) {
@@ -24,6 +24,12 @@ static void park_present(View *v) {
     cairo_clip(c);
     const bool image = p->mode == PARK_PLAYING || p->mode == PARK_PAUSED;
     Rect fit = fit_rect((Size){PARK_WIDTH, PARK_HEIGHT}, (Size){w, h});
+    if (p->fit == 1) fit = (Rect){0,0,w,h};
+    if (p->fit == 2) {
+        int fw = w, fh = w*9/16;
+        if (fh < h) { fh = h; fw = h*16/9; }
+        fit = (Rect){(w-fw)/2,(h-fh)/2,fw,fh};
+    }
     cairo_set_source_rgb(c, 0, 0, 0);
     if (!image) cairo_paint(c);
     else {
@@ -46,7 +52,9 @@ static void park_present(View *v) {
     if (!image) {
         cairo_set_source_rgb(c, 1, 1, 1);
         const char *hint = p->mode == PARK_LOADING ? "正在载入视频…" :
-                           p->mode == PARK_READY ? "视频已暂停" : "无法播放此视频";
+                           p->mode == PARK_READY ? "视频已暂停" :
+                           v->settings.live.failure == 1 ? "视频源或网络不可用" :
+                           v->settings.live.failure == 2 ? "视频解码失败" : "无法播放，请检查格式或视频源";
         carplay_label(c, hint, w/2, h/2, 32, true);
     }
     if (p->mode != PARK_PLAYING || now < p->controls_until) {
@@ -54,6 +62,19 @@ static void park_present(View *v) {
         carplay_rounded(c, w-94, 69, 120, 68, 34);
         cairo_fill(c);
         cairo_set_source_rgb(c, 1, 1, 1);
+        if (image && w >= 760) {
+            char rate[32], sync[32];
+            snprintf(rate, sizeof rate, "%.2f×", p->rate / 100.);
+            snprintf(sync, sizeof sync, "声音 %+d ms", p->sync);
+            const char *labels[] = {rate, sync, p->fit == 1 ? "拉伸" : p->fit == 2 ? "裁切" : "适应"};
+            for (int i=0; i<3; ++i) {
+                cairo_set_source_rgba(c, 0,0,0,.62);
+                carplay_rounded(c, 124+i*185, 69, 175, 68, 34);
+                cairo_fill(c);
+                cairo_set_source_rgb(c, 1,1,1);
+                carplay_label(c, labels[i], 124+i*185, 69, 23, true);
+            }
+        }
         carplay_label(c, "关闭", w-94, 69, 28, true);
         if (image || p->mode == PARK_READY) {
             const int mid = w / 2, y = h - 94;
@@ -71,6 +92,11 @@ static void park_present(View *v) {
             else snprintf(stamp, sizeof stamp, "直播");
             carplay_label(c, stamp, w-169, y+18, 24, false);
             double x = p->duration ? (double)p->position / p->duration : 0.;
+            if (p->pressed == PARK_SEEK) {
+                x = p->preview / 10000.;
+                park_time(stamp, sizeof stamp, (int)(x*p->duration));
+                carplay_label(c, stamp, w/2, h-175, 28, true);
+            }
             if (x > 1.) x = 1.;
             cairo_set_line_cap(c, CAIRO_LINE_CAP_ROUND);
             cairo_set_line_width(c, 6);
@@ -78,6 +104,13 @@ static void park_present(View *v) {
             cairo_move_to(c, 110, h-126);
             cairo_line_to(c, w-110, h-126);
             cairo_stroke(c);
+            if (p->duration && v->settings.live.buffered > 0) {
+                double b = (double)v->settings.live.buffered/p->duration;
+                cairo_set_source_rgba(c, 1,1,1,.55);
+                cairo_move_to(c, 110, h-126);
+                cairo_line_to(c, 110+(b>1 ? 1 : b)*(w-220), h-126);
+                cairo_stroke(c);
+            }
             cairo_set_source_rgb(c, .28, .70, 1);
             cairo_move_to(c, 110, h-126);
             cairo_line_to(c, 110 + x*(w-220), h-126);
@@ -110,6 +143,8 @@ static void park_message(View *v, const long *m) {
     if (!v->park.mode) {
         cancel_touch(v);
         v->park.pressed = 0;
+        v->park.rate = 100;
+        v->park.sync = 0;
         v->park.controls_until = now + 4200;
         fputs("[ParkVideo] view=shown\n", stderr);
     }
@@ -127,11 +162,22 @@ static void park_touch(View *v, int phase, int x, int y) {
     int hit = 0;
     if (shown && x > w-174 && y < 122) hit = PARK_CLOSE;
     else if (shown && (p->mode == PARK_PLAYING || p->mode == PARK_PAUSED || p->mode == PARK_READY)) {
-        if (p->duration && x >= 110 && x <= w-110 && abs(y - (h-126)) < 32) hit = PARK_SEEK;
+        if (p->mode != PARK_READY && w >= 760 && y >= 29 && y <= 109 && x>=32 && x<587)
+            hit = PARK_RATE + (x-32)/185;
+        else if (p->duration && x >= 110 && x <= w-110 && abs(y - (h-126)) < 32) hit = PARK_SEEK;
         else if (abs(y - (h-76)) <= 46) {
             if (abs(x - w/2) < 72) hit = PARK_TOGGLE;
             else if (abs(x - (w/2 - 162)) < 80) hit = PARK_BACK;
             else if (abs(x - (w/2 + 162)) < 80) hit = PARK_FORWARD;
+        }
+    }
+    if (phase == CANCEL) { p->pressed = 0; return; }
+    if (w > 220 && (p->pressed == PARK_SEEK || hit == PARK_SEEK)) {
+        p->preview = x < 110 ? 0 : x > w-110 ? 10000 : (x-110)*10000/(w-220);
+        if (p->pressed == PARK_SEEK) {
+            hit = PARK_SEEK;
+            p->controls_until = monotonic_ms()+4200;
+            if (phase == MOVE) park_present(v);
         }
     }
     if (phase == DOWN) {
@@ -140,18 +186,22 @@ static void park_touch(View *v, int phase, int x, int y) {
         park_present(v);
     } else if (phase == UP) {
         if (hit && hit == p->pressed) {
-            const int pos = hit == PARK_SEEK && w > 220 ? (x - 110)*10000/(w - 220) : 0;
-            printf("parkctl %d %d\n", hit, pos);
+            int pos = hit == PARK_SEEK ? p->preview : 0;
+            if (hit == PARK_RATE) pos = p->rate = p->rate >= 150 ? 75 : p->rate+25;
+            if (hit == PARK_SYNC) pos = p->sync = p->sync >= 200 ? -200 : p->sync+50;
+            if (hit == PARK_FIT) p->fit = (p->fit+1)%3;
+            else printf("parkctl %d %d\n", hit, pos);
             if (hit == PARK_CLOSE) park_hide(v);
         }
         p->pressed = 0;
+        if (hit >= PARK_RATE) park_present(v);
     }
 }
 
 static void park_tick(View *v, int *timeout) {
     if (!v->park.atom) return;
     const int64_t now = monotonic_ms();
-    bool show = v->mapped && v->ready && !v->settings.open;
+    bool show = v->mapped && !(v->settings.layout_flags & ALLPLAY_BACKGROUND) && v->ready && !v->settings.open;
     if (v->park.mode && (!show || v->park.deadline <= now || v->swap || v->area_deadline))
         park_hide(v);
     if (!show) {

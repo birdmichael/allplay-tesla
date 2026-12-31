@@ -32,7 +32,7 @@ case ${1-} in
         wait "$observer" || rc=$?
         cat <&3 || :
         rm -f "$tmp"
-        if [ "$rc" = 75 ]; then echo "AllPlay restart already in progress" >&2; fi
+        if [ "$rc" = 75 ]; then echo "Bm Carplay restart already in progress" >&2; fi
         exit "$rc"
         ;;
 esac
@@ -44,7 +44,7 @@ fi
 trap 'status=$?; echo "restart_media exit=$status"; exit "$status"' EXIT
 cd "$base/bin"
 # A USB-triggered run comes from udev without sshd's inherited XPin exception.
-# Allow the AllPlay binaries before launching them.
+# Allow the Bm Carplay binaries before launching them.
 if [ -x /usr/bin/xpin ] && [ -e /sys/kernel/security/xpin/control ]; then
     for xpin_bin in allplay-usb allplay-rootd allplay-btbridge carplay-supervisor carplay-allplay carplay-view; do
         /usr/bin/xpin exceptions add -i "$base/bin/$xpin_bin" || :
@@ -57,7 +57,7 @@ exe_matches() {
     return 1
 }
 # Keep diagnostics available even when the rest of the release cannot start.
-echo "Starting AllPlay USB diagnostics"
+echo "Starting Bm Carplay USB diagnostics"
 ./allplay-usb --background || echo "WARNING: USB diagnostics failed to start" >&2
 
 # Restore the PPID-1 whitelist in the factory runmode helper. The helper kills
@@ -86,7 +86,7 @@ patch_runmode_helper() (
     # An existing installation can have additional local exceptions. An
     # update that already has every requested entry must leave them intact.
     if grep -Fq -e "$filter" -e "$extended" "$helper"; then
-        echo "runmode_helper: AllPlay whitelist already present"
+        echo "runmode_helper: Bm Carplay whitelist already present"
         return 0
     fi
     # The current helper may still be bound to a previous temporary file.
@@ -121,7 +121,7 @@ patch_runmode_helper() (
             return 0
         }
     fi
-    echo "runmode_helper: installed AllPlay whitelist in orphaned_pids()"
+    echo "runmode_helper: installed Bm Carplay whitelist in orphaned_pids()"
 )
 # The USB task is already running even when media preflight fails.
 patch_runmode_helper allplay-usb "$@"
@@ -211,7 +211,7 @@ while [ "$n" -lt 80 ] && kill -0 "$bridge" 2>/dev/null; do
     n=$((n+1))
 done
 if [ -f /run/allplay-btbridge.ready ]; then
-    echo "AllPlay btbridge=$bridge"
+    echo "Bm Carplay btbridge=$bridge"
 else
     echo "WARNING: Bluetooth bridge not ready; continuing without org.bluez" >&2
 fi
@@ -247,7 +247,7 @@ while [ "$n" -lt 50 ] && kill -0 "$rootd" 2>/dev/null; do
 done
 [ -S /run/allplay-rootd.sock ] ||
     { echo "allplay-rootd failed. See $base/rootd.log" >&2; exit 1; }
-echo "AllPlay rootd=$rootd"
+echo "Bm Carplay rootd=$rootd"
 
 # rootd refreshes /usr/tesla/UI/apps/AllPlayView from $base/apps/AllPlayView
 # on startup.  Wait until the new plugin is in place: QtCar only loads it when
@@ -299,7 +299,7 @@ while [ "$n" -lt 60 ]; do
     n=$((n+1))
     sleep 0.1
 done
-[ "$alive" = 0 ] || { echo "Previous AllPlay workers did not exit" >&2; exit 1; }
+[ "$alive" = 0 ] || { echo "Previous Bm Carplay workers did not exit" >&2; exit 1; }
 if [ -z "${LIBVA_DRIVER_NAME+x}" ]; then
     drm_driver=$(readlink /sys/class/drm/renderD128/device/driver 2>/dev/null || :)
     case ${drm_driver##*/} in
@@ -327,7 +327,7 @@ while [ "$n" -lt 300 ] && kill -0 "$supervisor" 2>/dev/null; do
     if [ "$(readlink "/proc/$rx/exe")" = "$base/bin/carplay-allplay" ] &&
         [ "$(readlink "/proc/$view/exe")" = "$base/bin/carplay-view" ] &&
         ss -ltn | grep -q ':7000 '; then
-        echo "AllPlay supervisor=$supervisor source=$rx view=$view"
+        echo "Bm Carplay supervisor=$supervisor source=$rx view=$view"
         # QtCar keeps its libAllPlayView.so mapping for its whole lifetime.
         need_qtcar_restart=1
         case ${ALLPLAY_RESTART_QTCAR:-auto} in
@@ -355,5 +355,5 @@ while [ "$n" -lt 300 ] && kill -0 "$supervisor" 2>/dev/null; do
         exit 0
     fi
 done
-echo "AllPlay startup failed. See $base/supervisor.log" >&2
+echo "Bm Carplay startup failed. See $base/supervisor.log" >&2
 exit 1

@@ -125,7 +125,10 @@ void controls(allplay::DlnaHttp& server) {
     assert(other.read(server).empty());
     auto xml = request(server, description, 200);
     assert(xml.find("MediaRenderer") != xml.npos && xml.find(uuid) != xml.npos);
-    assert(header(xml, "SERVER") == "POSIX/1.0 UPnP/1.0 AllPlay/1.0");
+    assert(header(xml, "SERVER") == "POSIX/1.0 UPnP/1.0 BmCarplay/1.0");
+    assert(xml.find("<friendlyName>Bm Carplay</friendlyName>") != xml.npos);
+    assert(xml.find("<manufacturer>Bm Carplay</manufacturer>") != xml.npos);
+    assert(xml.find("<modelName>Bm Carplay</modelName>") != xml.npos);
     auto head = request(server, "HEAD /description.xml HTTP/1.0\r\n\r\n", 200);
     assert(header(head, "Content-Length") == header(xml, "Content-Length"));
     assert(head.find("\r\n\r\n") + 4 == head.size());

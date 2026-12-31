@@ -1,3 +1,4 @@
+#include "product_name.h"
 #include "common/log.h"
 
 #include <atomic>
@@ -90,7 +91,7 @@ void logf(Level lv, const char* file, int line, const char* fmt, ...)
             case Level::Warn:  prio = ANDROID_LOG_WARN;  break;
             case Level::Error: prio = ANDROID_LOG_ERROR; break;
         }
-        __android_log_print(prio, "AllPlay", "%s:%d  %s", baseName(file), line, msg);
+        __android_log_print(prio, BM_CARPLAY_NAME, "%s:%d  %s", baseName(file), line, msg);
 #endif
     }
 

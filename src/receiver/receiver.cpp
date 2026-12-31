@@ -2,6 +2,9 @@
 // AllPlay owns the network/decoder threads. Only the pump writes stdout.
 #define CARPLAY_CONTROLS_CAIRO
 #include "frame_transport.h"
+#include "session_cards.h"
+#include "cover_art.h"
+#include <ctime>
 #include "airplay/server.h"
 #include "receiver_touch.h"
 #include "adapter_address.h"
@@ -257,28 +260,33 @@ static void appMark(cairo_t *c, int x, int y) {
     cairo_surface_destroy(icon);
 }
 
+static bool darkPage = false, pausedPage = false;
 static void statusPage(cairo_t *c, Page page, int x, int y) {
-    cairo_set_source_rgb(c, 1, 1, 1);
+    if (darkPage) cairo_set_source_rgb(c, .08,.09,.10);
+    else cairo_set_source_rgb(c, 1, 1, 1);
     cairo_paint(c);
     if (page == Page::Waiting) y -= 65;
     appMark(c, x, y - 106);
-    cairo_set_source_rgb(c, .12, .14, .16);
-    carplay_label(c, page == Page::Error ? "无法显示 CarPlay 画面" :
+    if (darkPage) cairo_set_source_rgb(c, .94,.95,.96);
+    else cairo_set_source_rgb(c, .12, .14, .16);
+    carplay_label(c, pausedPage ? "已暂停自动连接" : page == Page::Error ? "无法显示投屏画面" :
                      page == Page::Connecting ? "正在连接 iPhone" : "等待 iPhone 连接",
                   x, y + 54, 64, true);
-    cairo_set_source_rgb(c, .35, .39, .43);
-    carplay_label(c, page == Page::Error ? "请断开后重新连接" :
+    if (darkPage) cairo_set_source_rgb(c, .73,.76,.80);
+    else cairo_set_source_rgb(c, .35, .39, .43);
+    carplay_label(c, pausedPage ? "在「手机连接」中恢复自动连接" : page == Page::Error ? "请断开后重新连接" :
                      page == Page::Connecting ? "请保持蓝牙和无线局域网开启" :
                      "已配对的 iPhone 会自动连接", x, y + 137, 36, false);
-    if (page != Page::Waiting) return;
+    if (page != Page::Waiting || pausedPage) return;
     cairo_set_source_rgb(c, .86, .89, .91);
     cairo_rectangle(c, x - 420, y + 206, 840, 2);
     cairo_fill(c);
     cairo_set_source_rgb(c, .02, .47, .35);
     carplay_label(c, "首次配对", x, y + 270, 33, true);
-    cairo_set_source_rgb(c, .23, .26, .30);
-    carplay_label(c, "先打开 iPhone 的蓝牙设置，再到 AllPlay 设置中选择「配对新手机」",
-                  x, y + 334, 34, false);
+    if (darkPage) cairo_set_source_rgb(c, .73,.76,.80);
+    else cairo_set_source_rgb(c, .23, .26, .30);
+    carplay_label(c, "打开 iPhone 蓝牙设置，再到 " BM_CARPLAY_NAME " 的「手机连接」中配对",
+                  x, y + 334, 30, false);
 }
 
 struct Canvas {
@@ -554,6 +562,54 @@ struct Pump {
     Clock::time_point refresh{}, decoded{};
     bool measure = false;
 
+    int dashboard = drive_fd();
+    unsigned artRevision = 0;
+    allplay::DisplayPolicy display{};
+    allplay::AudioMix mix{};
+    DriveStatus info{};
+    Clock::time_point nextReport{}, reconnect{}, keyframe{}, warmDeadline{};
+    int64_t count = 0, longFrames = 0;
+    clock_t cpu = std::clock();
+    bool warmed = false;
+    void publish(Page page) {
+        if (dashboard < 0) return;
+        const auto now = Clock::now();
+        int stage = page == Page::Video ? 2 : page == Page::Connecting ? 1 : page == Page::Error ? 3 : 0;
+        if (now < nextReport && info.stage == stage) return;
+        const auto ms = micros(now)/1000;
+        if (stage == 2 && info.stage != 2) info.connected_since = ms;
+        if (stage != 2) info.connected_since = info.path = 0;
+        info.stage = stage;
+        info.night = inputs.nightMode();
+        auto elapsed = std::max<int64_t>(1, ms - info.stamp);
+        const auto ticks = std::clock();
+        if (info.stamp && elapsed >= 200) {
+            info.fps = (count * 1000 + elapsed/2)/elapsed;
+            info.cpu = (ticks - cpu) * 100000LL / CLOCKS_PER_SEC / elapsed;
+        }
+        info.slow = longFrames;
+        cpu = ticks;
+        longFrames = count = 0;
+        info.stamp = ms;
+        if (FILE *f = fopen("/proc/self/statm", "r")) {
+            long pages;
+            if (fscanf(f, "%*d %ld", &pages) == 1) info.rss = pages * sysconf(_SC_PAGESIZE)/1048576;
+            fclose(f);
+        }
+        info.cards = stage == 2 ? allplay::sessionCards.read() : DriveCards{};
+        std::vector<uint8_t> cover;
+        if (allplay::sessionCards.takeCover(artRevision,cover)) {
+            uint32_t pixels[DRIVE_ART*DRIVE_ART]{};
+            const bool valid = stage==2 && allplay::sessionCards.enabled && allplay::thumbnail(cover,pixels);
+            info.art = pwrite(dashboard,pixels,sizeof pixels,4096)==sizeof pixels && valid ? artRevision : 0;
+        }
+#ifdef ALLPLAY_PARK_VIDEO
+        park.diagnostics(info);
+#endif
+        if (pwrite(dashboard, &info, sizeof info, 0) != sizeof info) dashboard = -1;
+        nextReport = now + 1s;
+    }
+
     ~Pump() { touch.reset(rx); }
 
     // Sample only fully submitted, new decoder frames. Static picture refreshes
@@ -565,6 +621,10 @@ struct Pump {
         const auto now = Clock::now();
         metrics.submit(arrival, micros(decoded), outputStart, micros(now), gpu, pipeStart);
         pacer.submitted(micros(now) - outputStart);
+        display.submitted(micros(now), micros(now)-outputStart);
+        ++count;
+        if (micros(now)-outputStart > 33333) ++longFrames;
+        info.path = !gpu ? 1 : gpu->dri3 ? 3 : 2;
         ++written;
         age += std::chrono::duration_cast<std::chrono::microseconds>(now-decoded).count();
         const bool sampling = sampleStart != Clock::time_point{};
@@ -619,7 +679,43 @@ struct Pump {
         // Simulate the same failed frame as a VA readback error on loopback.
         if (action == "test-fallback") { video.requestSoftware(video.snapshot().source); return; }
 #endif
-        if (action == "slot") {
+        if (action == "display" && (a == 0 || a == 1) && b >= 0 && b <= 2) {
+            if (display.mode != b) {
+                display.mode = b;
+                output.idle();
+                warmed = false;
+                ++layout;
+            }
+            if (display.visibility(a != 0, micros(Clock::now()))) {
+                ++layout;
+                pacer.reset();
+            }
+        } else if (action == "mix" && a >= 0 && a <= 4 && b >= 0 && b / 101 <= 100) {
+            mix = {a, b / 101, b % 101};
+            updateAudioMix(mix, false);
+        } else if (action == "theme" && darkPage != bool(a)) {
+            darkPage = a;
+            if (rendered != Page::Video) ++layout;
+        } else if (action == "cards" && (a == 0 || a == 1)) {
+            allplay::sessionCards.enabled = a != 0;
+            if (!a) allplay::sessionCards.reset();
+        } else if (action == "media" && a >= 0 && a <= 2) {
+            auto key = a == 0 ? core::MediaKey::PreviousTrack : a == 1 ?
+                core::MediaKey::PlayPause : core::MediaKey::NextTrack;
+            auto generation = rx.controlsGeneration();
+            if (generation && rx.sendMediaKey(key, true, generation)) rx.sendMediaKey(key, false, generation);
+        } else if (action == "repair" && a == 1) {
+            rx.requestKeyFrameNow();
+            ++layout;
+        } else if (action == "repair" && a == 2) {
+            updateAudioMix(mix, true);
+        } else if (action == "session" && a >= 0 && a <= 2) {
+            info.paused = pausedPage = a == 1;
+            ++layout;
+            rx.pauseConnections(a != 0);
+            reconnect = a == 2 ? Clock::now() + 1500ms : Clock::time_point{};
+            nextReport = {};
+        } else if (action == "slot") {
             canvas.slotEvent(a, b);
             if ((b == CARPLAY_SLOTS_READY || b == CARPLAY_COLOR_READY) && canvas.shared) ++layout;
         } else if (action == "timing") {
@@ -631,7 +727,7 @@ struct Pump {
             pacer.detach();
             touch.reset(rx);
             if (rendered == Page::Video) ++layout;
-            if (output.attach(a, b)) sampleStart = {};
+            if (output.attach(a, b)) { sampleStart = {}; warmed = false; }
         } else if ((action == "layout" && (a == CARPLAY_NARROW || a == CARPLAY_WIDE) &&
              (b == 0 || b == 1)) || action == "viewport") {
             touch.reset(rx);
@@ -651,6 +747,7 @@ struct Pump {
                 const auto now = micros(Clock::now());
                 metrics.hidSend.add(now - before);
                 pacer.touch(now);
+                display.boostUntil = now + 350000;
             }
         }
     }
@@ -667,16 +764,22 @@ struct Pump {
         const auto handshakeUntil = Clock::now() + 250ms;
         Clock::time_point slotDeadline{};
         while (!stopping) {
+            if (reconnect != Clock::time_point{} && Clock::now() >= reconnect) {
+                rx.pauseConnections(false);
+                reconnect = {};
+            }
             inputs.poll(rx);
 #ifdef ALLPLAY_PARK_VIDEO
             const bool parkedVideo = park.update();
 #endif
             const bool connected = rx.sessionActive();
             const bool connecting = !connected && rx.connecting();
-            status.update(connected, connecting);
+            status.update(connected, connecting, Clock::now(), info.paused);
             status.inputs(inputs.ready());
             auto pic = video.snapshot();
             if (active && !connected) {
+                allplay::sessionCards.reset();
+                warmed = false;
                 output.releaseSession();
                 canvas.quality = {};
                 std::fprintf(stderr, "video decoded=%llu written=%llu mean_decode_to_submit_us=%lld\n",
@@ -691,6 +794,34 @@ struct Pump {
             active = connected;
             Page page = !active ? (connecting ? Page::Connecting : Page::Waiting) :
                         pic.error ? Page::Error : pic.frame ? Page::Video : Page::Connecting;
+            const auto now = Clock::now();
+            if (display.releaseDue(micros(now))) {
+                output.idle();
+                if (canvas.offset == canvas.bytes.size()) {
+                    std::vector<uint8_t>().swap(canvas.bytes);
+                    std::vector<uint8_t>().swap(canvas.scaled);
+                    canvas.offset = 0;
+                }
+                warmed = false;
+            }
+            if (!display.hidden && !warmed && (connecting || connected)) {
+                output.prewarm(display.mode == 1);
+                warmed = true;
+                warmDeadline = now + 10s;
+            }
+            if (!connected && !connecting && warmed && now >= warmDeadline) {
+                output.idle();
+                warmed = false;
+            }
+            // Recover only while a session lacks a picture or reports an error.
+            // A static navigation screen is a perfectly good picture.
+            if (!connected || page == Page::Video) keyframe = {};
+            else if (keyframe == Clock::time_point{}) keyframe = now + 3s;
+            else if (!display.hidden && now >= keyframe) {
+                rx.requestKeyFrameNow();
+                keyframe = now + 10s;
+            }
+            publish(page);
             const bool previousSplit = areas.active;
             areas.sync(rx, pic, page == Page::Video);
             const bool split = areas.active;
@@ -713,12 +844,17 @@ struct Pump {
                 const bool fresh = page == Page::Video && frame != pic.number;
                 const bool redraw = rendered != page || rendering != layout;
                 if (redraw) pacer.reset();
-                if (pacing && fresh) {
+                const bool defer = page == Page::Video &&
+                    display.defer(micros(Clock::now()), touch.pressed(), redraw);
+                if (defer && !display.hidden && fresh)
+                    wake = display.last + 31000;
+                if (pacing && fresh && !defer) {
                     wake = pacer.schedule(pic.number, micros(pic.decoded), pic.frame->pts,
                                           micros(Clock::now()), touch.pressed(), redraw,
                                           canvas.epoch >= 0 && !direct);
                 }
-                if (!wake && (fresh || redraw || Clock::now() >= refresh)) {
+                if (!defer && !wake && (fresh || redraw || Clock::now() >= refresh)) {
+                    display.last = micros(Clock::now());
                     if (page == Page::Video && (rendered != page || renderedSplit != split)) {
                         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                             Clock::now() - areas.lastRequest).count();

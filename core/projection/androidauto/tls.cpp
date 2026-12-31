@@ -3,6 +3,7 @@
  * @brief  AA TLS 1.2 client implementation (OpenSSL + memory BIOs)
  */
 
+#include "../../common/product_name.h"
 #include "projection/androidauto/tls.h"
 
 #include <openssl/bio.h>
@@ -29,7 +30,7 @@ std::string opensslError(const char* what)
     return std::string(what) + ": " + buf;
 }
 
-/// Generate a self-signed RSA-2048 certificate (CN=AllPlay). Does not touch the filesystem.
+/// Generate a self-signed RSA-2048 certificate (product common name). Does not touch the filesystem.
 EVP_PKEY* generateKey(std::string* err)
 {
     EVP_PKEY_CTX* kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
@@ -63,9 +64,9 @@ X509* makeCertificate(EVP_PKEY* key, std::string* err)
     X509_NAME_add_entry_by_txt(name, "C", MBSTRING_ASC,
                                reinterpret_cast<const unsigned char*>("CN"), -1, -1, 0);
     X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC,
-                               reinterpret_cast<const unsigned char*>("AllPlay"), -1, -1, 0);
+                               reinterpret_cast<const unsigned char*>(BM_CARPLAY_NAME), -1, -1, 0);
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                               reinterpret_cast<const unsigned char*>("AllPlay"), -1, -1, 0);
+                               reinterpret_cast<const unsigned char*>(BM_CARPLAY_NAME), -1, -1, 0);
     X509_set_issuer_name(x, name);   // self-signed
 
     if (X509_set_pubkey(x, key) != 1 ||

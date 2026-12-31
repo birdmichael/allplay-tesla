@@ -18,6 +18,8 @@
 #include <time.h>
 #include <unistd.h>
 #include "frame_transport.h"
+#include "drive_status.h"
+static int drive = -1;
 #include <sys/syscall.h>
 #include <linux/memfd.h>
 #include "carplay_log.h"
@@ -90,6 +92,12 @@ static pid_t spawn(char *const argv[], int input, int output, int heartbeat, int
         snprintf(number, sizeof number, "%d", frames);
         if (!fcntl(frames, F_SETFD, 0)) setenv(CARPLAY_FRAME_FD, number, 1);
     }
+    unsetenv(DRIVE_FD);
+    if (drive >= 0) {
+        char fd[16];
+        snprintf(fd, sizeof fd, "%d", drive);
+        if (!fcntl(drive, F_SETFD, 0)) setenv(DRIVE_FD, fd, 1);
+    }
     execv(argv[0], argv);
     perror(argv[0]);
     _exit(127);
@@ -134,6 +142,13 @@ static int start_source(Source *s) {
         (s->frame && fcntl(video[0], F_SETFL, O_NONBLOCK))) {
         perror("source pipes");
     } else {
+        release(&drive);
+#ifdef SYS_memfd_create
+        if (native) {
+            drive = syscall(SYS_memfd_create, "allplay-session", MFD_CLOEXEC);
+            if (drive >= 0 && ftruncate(drive, DRIVE_BYTES)) release(&drive);
+        }
+#endif
         const char *rgb = getenv("ALLPLAY_PIXEL_565");
         if (native && rgb && !strcmp(rgb, "1")) s->frames = frame_storage();
         s->pid = spawn(s->frame ? allplay : demo, events[0], video[1], -1, s->frames);

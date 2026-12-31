@@ -113,6 +113,10 @@ int main() {
     waitFor([] { return opens == 1; });
     assert(fetched == 1 && !old.expired());
     player.play(true);
+    auto previous = clears.load();
+    player.timing(125, 999);
+    player.timing(0, -100);
+    assert(clears == previous + 2);
     player.seek(.010);
     const auto permission = player.permissionGeneration();
     assert(permission && player.state().volume == 100);
@@ -139,6 +143,9 @@ int main() {
     player.play(true);
     player.mute(true);
     player.permitUntil(0);
+    previous = clears.load();
+    player.timing(150, 0);
+    assert(clears == previous);
     waitFor([] { return closes == 2; });
     assert(!player.allowed() && !player.frame() && !player.permissionGeneration());
     player.permitUntil(nowMs() + 5000);

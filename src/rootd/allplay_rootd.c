@@ -176,6 +176,7 @@ static void clear_handoff(void) {
     next_iap2_refresh = 0;
 }
 
+#include "share_meter.h"
 static void sync_sharing(const Hotspot *ap) {
     if (share_requested && ap) {
         if (info_listener < 0) {
@@ -188,6 +189,7 @@ static void sync_sharing(const Hotspot *ap) {
         unlink(HOTSPOT_INFO_PATH);
     }
     SimShareState next = rootd_sim_share_sync(share_requested, ap, now_ms());
+    share_meter(ap, next == SIM_SHARE_ACTIVE, now_ms());
     rootd_ap_dhcp_policy(ap && rootd_ap_matches(ap), next == SIM_SHARE_ACTIVE);
     if (next != share_state) {
         const char *status = next == SIM_SHARE_OFF ? "off" :
@@ -1300,8 +1302,8 @@ static void sync_switches(void) {
     }
     const bool ap_ready = actual_hotspot == 1 && hotspot.index && radios.wifi == WIFI_READY &&
                           !(radio.repair & WAKE_AP);
-    // Once the phone is on the hotspot it owns the AirPlay path; stop
-    // Bluetooth paging/iAP2 probes until it leaves or the hotspot changes.
+    // Allow direct AirPlay first. An AP neighbour alone cannot prove that
+    // the paired phone has a live projection session.
     rootd_reconnect_station(ap_ready && rootd_wifi_station(&hotspot));
     sync_sharing(ap_ready && running && !(rootd_control_pending() & WAKE_AP) ? &hotspot : NULL);
     const bool usable = actual_bt == 1 && ap_ready;
@@ -2497,7 +2499,7 @@ static void qtcar_tick(void) {
         qtcar_injected = qtcar_launcher_loaded(pid);
         inject_fail_count = 0;
         if (qtcar_injected)
-            logmsg("QtCar pid=%ld already has the AllPlay launcher; skipping reinjection",
+            logmsg("QtCar pid=%ld already has the " BM_CARPLAY_NAME " launcher; skipping reinjection",
                    (long)pid);
         else
             logmsg("QtCar pid=%ld detected; will inject launcher after startup", (long)pid);
@@ -2874,7 +2876,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--request"))
         return send_request(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--help")) {
-        fputs("allplay-rootd: privileged AllPlay settings backend\n"
+        fputs("allplay-rootd: privileged " BM_CARPLAY_NAME " settings backend\n"
               "  [ALLPLAY_BT_ADAPTER=auto|front|rear] allplay-rootd [--check-bluetooth]\n"
               "  allplay-rootd --check-front-firmware\n"
               "  allplay-rootd --request bluetooth on|off\n"

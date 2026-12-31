@@ -31,6 +31,8 @@ public:
     void show() override;
     bool failureNotice() const;
     void play(bool playing) override;
+    void timing(int rate, int offset);
+    int lastFailure() const;
     void mute(bool muted) override;
     void volume(unsigned percent) override;
     uint64_t permissionGeneration() const;

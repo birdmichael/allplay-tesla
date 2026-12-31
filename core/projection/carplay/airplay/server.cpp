@@ -169,7 +169,7 @@ bool Receiver::start(const ReceiverConfig& cfg, const core::PlatformServices& se
             "deviceid=" + deviceId,
             std::string("features=") + feat,
             "flags=0x4",
-            "model=AllPlay1,1",
+            "model=" BM_CARPLAY_MODEL,
             "srcvers=" + std::string(kSourceVersion),
             std::string("protovers=") + kProtoVersion,
             "pi=" + identity_.pi,

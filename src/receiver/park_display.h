@@ -1,6 +1,7 @@
 #pragma once
 
 #include "park_player.h"
+#include "drive_status.h"
 #include "vehicle_inputs.h"
 #include "native_video.h"
 #include <string_view>
@@ -18,5 +19,6 @@ public:
     ~ParkDisplay();
     bool action(std::string_view key, int a, int b);
     bool update();
+    void diagnostics(DriveStatus& out);
 };
 }

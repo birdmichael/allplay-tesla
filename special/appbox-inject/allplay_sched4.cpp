@@ -1,6 +1,7 @@
 // QtCar infoz lab: schedule registration on the Qt event loop from a ptrace
 // call. The timer slot then calls the host's own UI API in a normal event
 // context (not inside the interrupted X11 ioctl).
+#include "../../core/common/product_name.h"
 #include "allplay_sched4.h"
 #include <QTimer>
 #include <QString>
@@ -57,7 +58,7 @@ void AllPlayWaker4::attempt() {
         QTimer::singleShot(1000, this, SLOT(attempt()));
         return;
     }
-    const QString name = QString::fromLatin1("AllPlay");
+    const QString name = QString::fromLatin1(BM_CARPLAY_NAME);
     int count = theAppManager->getAppCount();
     AppInfo *ai = theAppManager->getApp(name);
     logf("attempt %d: count=%d ai=%p", attempts, count, (void *)ai);

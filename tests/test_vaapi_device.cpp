@@ -166,7 +166,7 @@ namespace allplay {
 struct Dri3Video::State {};
 Dri3Video::Dri3Video() { ++sessions; }
 Dri3Video::~Dri3Video() { --sessions; }
-bool Dri3Video::open(Display*, VADisplay, unsigned long root, int w, int h) {
+bool Dri3Video::open(Display*, VADisplay, unsigned long root, int w, int h, bool) {
     assert(root == 1 && w == 1920 && h == 1080);
     ++openedDri;
     return canOpen;

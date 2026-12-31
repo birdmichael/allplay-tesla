@@ -1,4 +1,5 @@
 #include "route_guidance.h"
+#include "session_cards.h"
 
 #include <algorithm>
 #include <atomic>
@@ -441,12 +442,14 @@ void RouteGuidance::lane(const Fields& f, uint64_t now)
 
 void RouteGuidance::receive(uint16_t id, const std::vector<uint8_t>& body, uint64_t now)
 {
-    // Production links subscribe normally but have no diagnostic sink.
-    // Discard navigation frames before parsing or formatting their contents.
-    if (!subscribed_ || !sink_) return;
+    if (!subscribed_ || (!sink_ && !(projection_ && sessionCards.enabled))) return;
     const bool known = id == state || id == maneuver || id == lanes;
     Fields f;
     const bool parsed = body.size() <= 65529 && parseParams(body.data(), body.size(), &f);
+    if (!sink_) {
+        if (known && parsed && valid(id, f)) sessionCards.navigation(id, f);
+        return;
+    }
     // Resolve the source before printing any field in the frame. Most AMap
     // deltas and all maneuver/lane messages omit the source name.
     const auto* source = id == state ? findParam(f, 19) : nullptr;
@@ -499,6 +502,7 @@ void RouteGuidance::finish(uint64_t now)
 {
     if (!subscribed_) return;
     subscribed_ = false;
+    if (!sink_ && projection_) sessionCards.reset();
     if (!sink_) return;
     summary(now, "close");
     emit(now, "closed states=" + std::to_string(updates_) + " maneuvers=" + std::to_string(turns_) +

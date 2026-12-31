@@ -143,7 +143,7 @@ std::string response(allplay::DlnaSsdp& service, const Socket& sender) {
         CHECK(packet.find("EXT:\r\n") != packet.npos);
         CHECK(packet.find(location) != packet.npos);
         CHECK(packet.find("CACHE-CONTROL: max-age=180\r\n") != packet.npos);
-        CHECK(packet.find("UPnP/1.0 AllPlay/1.0\r\n") != packet.npos);
+        CHECK(packet.find("UPnP/1.0 BmCarplay/1.0\r\n") != packet.npos);
         return type(packet, "ST");
     } while (Clock::now() < limit);
     CHECK(false);

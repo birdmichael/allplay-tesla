@@ -1,3 +1,4 @@
+#include "../../core/common/product_name.h"
 #include "dlna_http.h"
 #include "dlna_renderer.h"
 
@@ -26,7 +27,7 @@ using Text = std::string_view;
 constexpr size_t maxClients = 12, maxSubscriptions = 8;
 constexpr size_t maxHeaders = 16384, maxBody = 256 * 1024;
 constexpr unsigned leaseSeconds = 1800;
-constexpr char server[] = "POSIX/1.0 UPnP/1.0 AllPlay/1.0";
+constexpr char server[] = "POSIX/1.0 UPnP/1.0 " BM_CARPLAY_AGENT;
 
 struct Socket {
     int fd = -1;
@@ -343,7 +344,7 @@ struct DlnaHttp::Impl {
 
     void dispatch(Client& c, Time now) {
         if (c.method == "GET" || c.method == "HEAD") {
-            auto doc = renderer.description(c.path, uuid, "AllPlay");
+            auto doc = renderer.description(c.path, uuid);
             if (c.path == "/description.xml" || c.path == "/dlna/device.xml")
                 log("description", doc.empty() ? 404 : 200, now);
             if (doc.empty()) return c.reply(404);

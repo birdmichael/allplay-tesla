@@ -16,6 +16,7 @@
 // Everything platform-specific is injected via constructor arguments (WiredPorts + controllerAddress/currentSSID);
 // no platform headers appear in core.
 #pragma once
+#include "../../common/product_name.h"
 
 #include "projection/backend.h"
 #include "wired_port.h"
@@ -29,7 +30,7 @@ namespace core::projection::carplay {
 
 struct CarPlayBackendOptions {
     // -- Media / identity (same meaning as airplay::ReceiverConfig) --
-    std::string name      = "AllPlay";
+    std::string name      = BM_CARPLAY_NAME;
     std::string ifname;                       ///< NIC to bind for wireless; empty = automatic
     uint16_t    port      = 7000;
     int         width     = 1280;

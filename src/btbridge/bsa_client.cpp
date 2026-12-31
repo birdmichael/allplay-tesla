@@ -536,7 +536,7 @@ std::optional<PairedBtDevice> BsaClient::listen_for_pair(const std::optional<BdA
     if (clear_mac) remove_device(*clear_mac);
 
     set_visibility(true, true);
-    LOGI(kTag, "Adapter is now DISCOVERABLE as 'Tesla Model 3' — tap it on iPhone Settings -> Bluetooth!");
+    LOGI(kTag, "Adapter is now discoverable in iPhone Bluetooth settings");
 
     std::optional<PairedBtDevice> res;
     {

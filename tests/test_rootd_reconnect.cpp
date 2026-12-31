@@ -462,11 +462,47 @@ void deviceActions(const Fixture &fixture) {
 
 int main(int argc, char **argv) {
     if (!usePrivateBus(argc, argv)) return 2;
-    alarm(60);
+    alarm(90);
     Fixture fixture;
+    {
+        // The station signal is refreshed every three seconds even when the
+        // only evidence is a cached neighbour. No manual connect is issued.
+        Reconnect b;
+        b.start(fixture, true);
+        rootd_reconnect_ready(true);
+        for (int i = 0; i < 3; ++i) {
+            rootd_iap2_receiver(RX_IDLE);
+            rootd_reconnect_station(true);
+            b.wait(3s, true);
+            if (!i) CHECK(!b.attemptsToConnect);
+            if (b.peer >= 0) break;
+        }
+        CHECK(b.attemptsToConnect == 1 && b.peer >= 0);
+        rootd_iap2_receiver(RX_ACTIVE);
+        rootd_reconnect_station(true);
+        b.wait(250ms);
+        CHECK(b.attemptsToConnect == 1);
+        b.stop();
+        std::puts("PASS repeated hotspot samples do not starve automatic reconnect");
+    }
     timeoutBlock();
     hotspotHandoff(fixture);
     deviceActions(fixture);
+    {
+        // Two eligible bonds. The configured phone (#01) wins over #00.
+        // connectPhone checks the actual BlueZ destination.
+        Reconnect b;
+        b.second = true;
+        b.start(fixture,true);
+        rootd_iap2_receiver(RX_PAUSED);
+        rootd_reconnect_ready(true);
+        CHECK(!rootd_reconnect_accept(device, false));
+        CHECK(rootd_reconnect_primary("02_00_00_00_00_01",&testAdapter,true));
+        rootd_iap2_receiver(RX_IDLE);
+        b.wait(6s,true);
+        CHECK(b.attemptsToConnect == 1 && b.peer >= 0);
+        b.stop();
+    }
     {
         Reconnect b;
         b.start(fixture, false);
@@ -519,8 +555,25 @@ int main(int argc, char **argv) {
         b.stop();
     }
     {
-        // A phone already attached to the AllPlay hotspot must not be paged
-        // again over Bluetooth until the hotspot changes or the station leaves.
+        // A station cannot override an explicit pause or an ongoing negotiation,
+        // even after its initial grace expires. Resuming is enough to retry.
+        Reconnect b;
+        b.start(fixture, true);
+        rootd_reconnect_ready(true);
+        for (int rx : {RX_PAUSED, RX_CONNECTING, RX_ACTIVE, RX_PAUSED}) {
+            rootd_iap2_receiver(rx);
+            rootd_reconnect_station(true);
+            b.wait(2100ms);
+            CHECK(!b.attemptsToConnect);
+        }
+        rootd_iap2_receiver(RX_IDLE);
+        b.wait(4s, true);
+        CHECK(b.attemptsToConnect == 1 && b.peer >= 0);
+        b.stop();
+    }
+    {
+        // A new station gets the initial grace. Replacing the hotspot
+        // invalidates that grace immediately.
         Reconnect b;
         b.start(fixture, true);
         rootd_iap2_receiver(RX_IDLE);

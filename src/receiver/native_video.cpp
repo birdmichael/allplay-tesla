@@ -1,4 +1,5 @@
 #include "native_video.h"
+#include "drive_policy.h"
 #include "dri3_video.h"
 
 extern "C" {
@@ -111,7 +112,8 @@ struct NativeVideo::State {
     GC copy = nullptr;
     std::unique_ptr<allplay::Dri3Video> dri;
     AVFrame* stalled = nullptr;
-    bool tryDri = false;
+    bool tryDri = false, capable = false, doubleBuffer = false, raw = false;
+    allplay::RetryDri retry{};
     unsigned slowFrames = 0;
     VAImage readImage{};
     void* mapped = nullptr;
@@ -196,7 +198,30 @@ Display* NativeVideo::parkConnection() {
     return state->x;
 }
 
+void NativeVideo::idle() {
+    releaseReadback();
+    state->dri.reset();
+    state->releaseBacking();
+    state->slowFrames = 0;
+}
+
+void NativeVideo::prewarm(bool dual) {
+    auto& s = *state;
+    s.doubleBuffer = dual;
+    if (!s.pixmap || !s.tryDri || s.dri || s.stalled) return;
+    s.releaseBacking();
+    s.dri = std::make_unique<allplay::Dri3Video>();
+    if (!s.dri->open(s.x, s.va, s.root, s.width, s.height, dual)) {
+        s.dri.reset();
+        s.tryDri = false;
+    }
+}
+
 void NativeVideo::releaseSession() {
+    state->retry = {};
+    state->tryDri = state->capable;
+    state->raw = false;
+    state->releaseBacking();
     releaseReadback();
     state->dri.reset();
     av_frame_free(&state->stalled);
@@ -207,7 +232,9 @@ void NativeVideo::detach() {
     // Viewer restarts may occur before the decoder session has ended.
     state->dri.reset();
     state->slowFrames = 0;
-    state->tryDri = false;
+    state->retry = {};
+    state->raw = false;
+    state->capable = state->tryDri = false;
     state->window = None;
     state->pixmap = None;
     state->reported = false;
@@ -239,7 +266,7 @@ bool NativeVideo::attach(unsigned long window, unsigned long pixmap) {
     s.viewerTarget = s.firstBinding && i965;
     const auto* mode = std::getenv("ALLPLAY_DRI3");
     const auto* color = std::getenv("ALLPLAY_COLOR");
-    s.tryDri = i965 && (!mode || !std::strcmp(mode, "auto") || !std::strcmp(mode, "1")) &&
+    s.capable = s.tryDri = i965 && (!mode || !std::strcmp(mode, "auto") || !std::strcmp(mode, "1")) &&
                (!color || std::strcmp(color, "565"));
     s.firstBinding = false;
     s.window = window;
@@ -262,6 +289,16 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
     const int width = compact ? frame->width : s.width;
     const int height = compact ? frame->height : s.height;
     if (frame->width * height != frame->height * width) return false;
+    const auto nowUs = [] {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    if (!s.stalled && s.retry.ready(nowUs())) {
+        s.tryDri = s.capable;
+        s.raw = false;
+        s.slowFrames = 0;
+    }
+    if (s.raw) return false;
     const unsigned errors = xErrors.load();
     const auto id = VASurfaceID(reinterpret_cast<uintptr_t>(frame->data[3]));
     unsigned flags = frame->colorspace == AVCOL_SPC_BT709 ? VA_SRC_BT709 : VA_SRC_BT601;
@@ -288,7 +325,7 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
         if (cold) {
             s.releaseBacking();
             s.dri = std::make_unique<allplay::Dri3Video>();
-            if (!s.dri->open(s.x, s.va, s.root, s.width, s.height)) s.dri.reset();
+            if (!s.dri->open(s.x, s.va, s.root, s.width, s.height, s.doubleBuffer)) s.dri.reset();
         }
         // Both phone layouts start at (0,0). Don't shade the invisible
         // margins, even if the decoder continues sending full-HD frames.
@@ -312,6 +349,8 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
                                  result == Result::CopyFailed ? "copy failed" : "NV12 import failed";
             std::fprintf(stderr, "AllPlay DRI3 %s, reverting to VAAPI for this viewer\n", reason);
             s.dri.reset();
+            // Only retry performance fallback, never re-use a lost fence.
+            if (drew) s.retry.backoff(nowUs());
             s.tryDri = false;
             s.reported = false;
         }
@@ -358,7 +397,10 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
     if (!sent || errors != xErrors.load()) {
         std::fprintf(stderr, "AllPlay VAAPI pixmap unavailable (stage=%s status=%d), using raw output\n",
                      !synced ? "sync" : status != VA_STATUS_SUCCESS ? "put" : "notify", status);
-        detach();
+        if (s.retry.due && synced && status != VA_STATUS_SUCCESS && errors == xErrors.load()) {
+            s.raw = true;
+            s.releaseBacking();
+        } else detach();
         return false;
     }
     releaseReadback();

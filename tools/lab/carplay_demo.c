@@ -2,6 +2,7 @@
 // cc -std=c11 -O2 carplay_demo.c $(pkg-config --cflags --libs cairo) -lm -o carplay-demo
 #define _POSIX_C_SOURCE 200809L
 #define CARPLAY_CONTROLS_CAIRO 1
+#include "../../core/common/product_name.h"
 #include "carplay_controls.h"
 #include <errno.h>
 #include <math.h>
@@ -172,7 +173,7 @@ static void welcome(cairo_t *c, const State *s, double t) {
     cairo_arc(c, x, y + 54, 5, 0, tau);
     cairo_fill(c);
     cairo_set_source_rgb(c, .97, .99, 1);
-    carplay_label(c, "CarPlay", x, y + 315, 76, true);
+    carplay_label(c, BM_CARPLAY_NAME, x, y + 315, 64, true);
     cairo_set_source_rgb(c, .72, .81, .90);
     carplay_label(c, "未连接 iPhone", x, y + 394, 32, false);
     if (s->input) button(c, s, START, x, 856, 420, 96, "开始触控测试");

@@ -1,4 +1,5 @@
 #include "iap2/wireless_client.h"
+#include "session_cards.h"
 
 #include "common/log.h"
 #include "iap2/hid.h"
@@ -179,6 +180,11 @@ void WirelessTrigger::sendIdentification()
             sent.insert(sent.end(), {kStartCallStateUpdates, 0x4156});
             received.push_back(0x4155);
         }
+        musicOffered_ = extended_ && ::allplay::sessionCards.enabled;
+        if (musicOffered_) {
+            sent.push_back(kStartNowPlayingUpdates);
+            received.push_back(0x5001);
+        }
         offer(sent, received); // 0x52xx precedes the status and location IDs
         if (cfg_.vehicleStatus) {
             sent.push_back(Status::update);
@@ -335,6 +341,11 @@ void WirelessTrigger::sendStartSession()
 
 void WirelessTrigger::handleMessage(uint16_t msgId, const std::vector<uint8_t>& body)
 {
+    if (msgId == 0x5001) {
+        if (musicSubscribed_ && sessionIdentified_ && sessionAuthenticated_)
+            ::allplay::sessionCards.playing(body);
+        return;
+    }
     // Parse call metadata only on the subscribed projection channel.
     if (msgId == 0x4155) {
         if (callsSubscribed_ && sessionIdentified_ && sessionAuthenticated_ &&
@@ -356,6 +367,8 @@ void WirelessTrigger::handleMessage(uint16_t msgId, const std::vector<uint8_t>& 
             if (callsSubscribed_ && cfg_.projectionServices.phone)
                 cfg_.projectionServices.phone(::allplay::PhoneState::None);
             if (cfg_.projectionServices.resetMotion) cfg_.projectionServices.resetMotion();
+            musicOffered_ = musicSubscribed_ = false;
+            ::allplay::sessionCards.reset();
             calls_ = {};
             callsSubscribed_ = false;
             sessionOffered_ = sessionIdentified_ = false;
@@ -655,6 +668,13 @@ bool WirelessTrigger::run()
             }
         }
 
+        if (musicOffered_ && !musicSubscribed_ && sessionIdentified_ && sessionAuthenticated_ &&
+            link_.ready() && link_.outputDrained()) {
+            Params item;
+            item.voidv(1).voidv(4);
+            sendMessage(kStartNowPlayingUpdates, Params().group(0, item));
+            musicSubscribed_ = true;
+        }
         if (extended_ && sessionIdentified_ && sessionAuthenticated_ &&
             cfg_.projectionServices.phone && !callsSubscribed_ &&
             link_.ready() && link_.outputDrained()) {

@@ -11,6 +11,7 @@
 // displays/HID/audio formats...). Most field values need **real-device calibration** (see PROTOCOL-NOTES §7/§8);
 // these are structurally correct initial values aligned with protocol behavior, to be tuned item by item during M3 integration.
 #pragma once
+#include "../../../common/product_name.h"
 
 #include "bplist/bplist.h"
 #include <cstdint>
@@ -21,7 +22,7 @@
 namespace core::airplay {
 
 struct DeviceInfo {
-    std::string name       = "AllPlay";
+    std::string name       = BM_CARPLAY_NAME;
     std::string deviceId;            ///< AA:BB:CC:DD:EE:FF (NIC MAC)
     std::string btMac;               ///< local Bluetooth MAC (bluetoothIDs, used for audio routing)
     std::string pi;                  ///< pairing uuid

@@ -31,7 +31,8 @@ enum {
     ALLPLAY_EXPAND_ONLY = 0x200
 };
 
-enum { ALLPLAY_EXPAND = 1, ALLPLAY_SHRINK };
+enum { ALLPLAY_EXPAND = 1, ALLPLAY_SHRINK,
+       ALLPLAY_ON_CONNECT = 10, ALLPLAY_PROFILE_RIGHT, ALLPLAY_PROFILE_FULL };
 enum {
     ALLPLAY_CONTROLS = 1, ALLPLAY_CAN_EXPAND = 2, ALLPLAY_WIDE = 4,
     ALLPLAY_MULTITOUCH = 8,
@@ -40,5 +41,6 @@ enum {
     // Toggle on each actual return for a parking or driver warning.
     // The viewer can detect a round trip even if X coalesces
     // both layout updates into one property read. Not a permission flag.
-    ALLPLAY_ASSIST_RETURN = 32
+    ALLPLAY_ASSIST_RETURN = 32,
+    ALLPLAY_BACKGROUND = 64
 };

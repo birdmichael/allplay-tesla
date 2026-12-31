@@ -28,6 +28,8 @@ public:
     static unsigned xErrorCount();
     void detach();
     void releaseSession();
+    void idle();
+    void prewarm(bool doubleBuffer);
     bool attach(unsigned long window, unsigned long pixmap);
     bool present(const AVFrame* frame, bool fresh, bool split,
                  int64_t arrivalUs = 0, Timings* timings = nullptr,

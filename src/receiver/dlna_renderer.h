@@ -1,4 +1,5 @@
 #pragma once
+#include "../../core/common/product_name.h"
 
 #include "park_video.h"
 
@@ -21,7 +22,7 @@ public:
     explicit DlnaRenderer(ParkVideo& video, std::string phoneIP = {}, std::string localIP = {});
     static std::string_view service(std::string_view path);
     std::string description(std::string_view path, std::string_view uuid,
-                            std::string_view name = "AllPlay") const;
+                            std::string_view name = BM_CARPLAY_NAME) const;
     DlnaReply soap(std::string_view path, std::string_view soapAction, std::string_view body);
     std::string event(std::string_view path);
     void tick();

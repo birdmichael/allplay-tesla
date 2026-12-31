@@ -200,6 +200,7 @@ void RtspServer::acceptLoop()
         auto sh = std::shared_ptr<core::ITcpStream>(std::move(stream));
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (paused_ || stop_.load()) { sh->close(); continue; }
             connStreams_.push_back(sh);
         }
         LOG_INFO("Connection accepted");

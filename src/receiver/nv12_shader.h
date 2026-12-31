@@ -89,9 +89,11 @@ public:
     }
     void release(const GLuint planes[2]) { glDeleteTextures(2, planes); }
 
-    bool target(GLuint texture) {
+    void select(GLuint fbo) { glBindFramebuffer(GL_FRAMEBUFFER, fbo); }
+    bool target(GLuint texture, GLuint *save = nullptr) {
         GLuint fbo;
         glGenFramebuffers(1, &fbo);
+        if (save) *save = fbo;
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
         return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&

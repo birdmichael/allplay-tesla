@@ -9,6 +9,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "../../core/common/product_name.h"
 #include "bsa_client.h"
 #include "log.h"
 
@@ -272,7 +273,7 @@ std::deque<struct Event> g_events;
 std::map<std::string, Dev> g_devs;
 WirelessBtStore g_store;
 std::string g_adapter_addr;
-std::string g_adapter_name = "Tesla Model 3";
+std::string g_adapter_name = BM_CARPLAY_NAME;
 bool g_adapter_ready = false;
 bool g_powered = true, g_pairable = true, g_discoverable = true;
 std::atomic<bool> g_discovering{false};

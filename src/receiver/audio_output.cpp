@@ -23,6 +23,18 @@ extern "C" {
 #include <vector>
 
 namespace {
+std::atomic<int> mixBits{100 << 8 | 100 << 16};
+std::atomic<unsigned> audioRevision{0};
+allplay::AudioMix currentMix() {
+    const int bits = mixBits.load();
+    return {bits & 255, (bits >> 8) & 255, bits >> 16};
+}
+}
+void updateAudioMix(allplay::AudioMix mix, bool reset) {
+    mixBits.store(mix.mode | mix.media << 8 | mix.prompt << 16);
+    if (reset) ++audioRevision;
+}
+namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Codec = core::AudioCodec;
@@ -162,6 +174,8 @@ class Player {
         int peak = 0;
         auto report = Clock::time_point{};
         bool prebuffer = true;
+        unsigned revision = audioRevision.load();
+        int level = 100;
         while (!stopping.load()) {
             Block block;
             {
@@ -170,7 +184,10 @@ class Player {
                 // even when no new audio arrives.
                 ready.wait_for(lock, 250ms, [&]{ return stopping.load() || !queue.empty(); });
                 if (stopping.load()) break;
-                if (!carAudioEnabled()) {
+                const auto mix = currentMix();
+                const unsigned wanted = audioRevision.load();
+                if (revision != wanted || !carAudioEnabled() || !mix.gain(alternate, music, false)) {
+                    revision = wanted;
                     dropped += queued / queueChannels;
                     queue.clear();
                     queued = 0;
@@ -212,6 +229,15 @@ class Player {
                 for (size_t i = 0; i < frames; ++i)
                     block[i] = int16_t((int(block[2*i]) + int(block[2*i+1])) / 2);
                 block.resize(frames);
+            }
+            // Attenuate this stream only. Ramp over a short interval so the
+            // prompt and settings transitions don't step the master volume.
+            const int gain = currentMix().gain(alternate, music, outputs.activity && outputs.activity->active());
+            if (gain != 100 || level != gain) {
+                for (size_t i = 0; i < block.size(); ++i) {
+                    if (i % (sink->channels * 10) == 0) level += (gain > level) - (gain < level);
+                    block[i] = int16_t(int(block[i]) * level / 100);
+                }
             }
             auto previousUnderruns = pcm.underruns;
             const int n = opened ? pcm.write(block, stopping) : -ENODEV;
@@ -258,7 +284,7 @@ public:
         worker = std::thread([this] { run(); });
     }
     void enqueue(Block block) {
-        if (block.empty() || !worker.joinable() || !carAudioEnabled()) return;
+        if (block.empty() || !worker.joinable() || !carAudioEnabled() || !currentMix().gain(alternate, music, false)) return;
         // Two AAC bursts fit even if the playback thread is descheduled.
         const size_t limit = rate * queueChannels * (music ? 900 : 250) / 1000;
         std::lock_guard<std::mutex> lock(mutex);

@@ -161,9 +161,9 @@ std::vector<uint8_t> buildInfoPlist(const DeviceInfo& info, const VideoPlaybackO
     std::vector<Ptr> displays = {dict(std::move(display))};
 
     std::vector<Ptr> hidDevices = {
-        hidDevice(0x2a2a2a2a, "AllPlay Touchscreen", multitouchDescriptor(width, height), kMainDisplayUuid),
-        hidDevice(0x2a2a2a2c, "AllPlay Media",       mediaDescriptor(),                  kMainDisplayUuid),
-        hidDevice(0x2a2a2a2d, "AllPlay Telephony",   telephonyDescriptor(),              kMainDisplayUuid),
+        hidDevice(0x2a2a2a2a, BM_CARPLAY_NAME " Touchscreen", multitouchDescriptor(width, height), kMainDisplayUuid),
+        hidDevice(0x2a2a2a2c, BM_CARPLAY_NAME " Media",       mediaDescriptor(),                  kMainDisplayUuid),
+        hidDevice(0x2a2a2a2d, BM_CARPLAY_NAME " Telephony",   telephonyDescriptor(),              kMainDisplayUuid),
     };
 
     Ptr modes = dict({
@@ -228,8 +228,8 @@ std::vector<uint8_t> buildInfoPlist(const DeviceInfo& info, const VideoPlaybackO
         {"sourceVersion", str(kSourceVersion)},
         {"features",      u(info.features | offer.additionalFeatures)},
         {"statusFlags",   u(4)},
-        {"model",         str("AllPlay1,1")},
-        {"manufacturer",  str("AllPlay")},
+        {"model",         str(BM_CARPLAY_MODEL)},
+        {"manufacturer",  str(BM_CARPLAY_NAME)},
         {"name",          str(info.name)},
         {"deviceID",      str(info.deviceId)},
         {"pi",            str(info.pi)},

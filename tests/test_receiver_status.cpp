@@ -31,6 +31,8 @@ int main() {
     const auto t = std::chrono::steady_clock::now();
     {
         allplay::ReceiverStatus status;
+        status.update(false,false,t,true);
+        expect("rx paused");
         status.update(false, false, t);
         expect("rx idle");
         status.inputs(false,t);

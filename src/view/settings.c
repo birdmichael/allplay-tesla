@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
+#include "../../core/common/product_name.h"
 #include "settings.h"
 #define CARPLAY_CONTROLS_CAIRO
 #include "carplay_controls.h"
 #include "car_audio.h"
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,7 +92,7 @@ static bool valid_hotspot_text(const char *text, size_t capacity) {
 // refresh so the settings page never waits for rootd or the radio service.
 static bool refresh_hotspot_info(AllPlaySettings *s, long long now) {
     bool visible = s->hotspot_info.value.ssid[0] != 0;
-    if (!s->open || s->search.phones.adapter[0] || s->confirm_id[0] ||
+    if (!s->open || (s->quick && s->tab!=PANEL_HOTSPOT) || s->search.phones.adapter[0] || s->confirm_id[0] ||
         s->sim_share.state <= 0 || s->sim_share.wait_until || !s->hotspot.on ||
         s->hotspot.pending || s->hotspot.unknown || s->hotspot.wait_until ||
         s->radios.wifi != WIFI_READY || !hotspot_valid(&s->network)) {
@@ -113,6 +115,7 @@ static bool refresh_hotspot_info(AllPlaySettings *s, long long now) {
                      valid_hotspot_text(next.password, sizeof next.password);
         if (valid) {
             bool changed = memcmp(&s->hotspot_info.value, &next, sizeof next) != 0;
+            if (changed) s->reveal = s->qr = false;
             settings_clear_hotspot_info(s);
             s->hotspot_info.value = next;
             s->hotspot_info.next_request = now + 5000;
@@ -181,7 +184,11 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
         if (!hotspot_read(path && *path ? path : HOTSPOT_PATH, &network)) network = (Hotspot){0};
     }
     bool new_network = !hotspot_equal(&s->network, &network);
-    if (new_network) settings_clear_hotspot_info(s);
+    if (new_network) {
+        s->reveal = s->qr = false;
+        s->no_clients = 0;
+        settings_clear_hotspot_info(s);
+    }
     bool changed = s->radios.hci != next.radios.hci || s->radios.role != next.radios.role ||
                    s->radios.wifi != next.radios.wifi || s->mfi_missing != next.mfi_missing || new_network;
     s->mfi_missing = next.mfi_missing;
@@ -261,7 +268,7 @@ static int advanced_height(const AllPlaySettings *s) {
 // The original settings page defines the initial scale and top inset.
 // New rows extend below it without shrinking controls on a short display.
 static int scroll_limit(const AllPlaySettings *s, int w, int h) {
-    if (!s->open || searching(s)) return 0;
+    if (!s->open || searching(s) || s->quick) return 0;
     double scale = page_scale(w, h);
     int bottom = advanced_top(s) + advanced_height(s) + BOTTOM_PAD;
     double overflow = (h - PAGE_H * scale) / 2 + bottom * scale - h;
@@ -385,6 +392,10 @@ bool settings_refresh(AllPlaySettings *s) {
     }
     if (refresh_search(s, now)) changed = true;
     if (s->page >= pages(s)) s->page = pages(s) ? pages(s) - 1 : 0;
+    if ((s->qr || s->reveal) && (now>=s->reveal_until || !*s->hotspot_info.value.ssid)) {
+        s->qr=s->reveal=false;
+        changed=true;
+    }
     if (s->notice && now >= s->notice_until) {
         s->notice = NULL;
         changed = true;
@@ -404,6 +415,19 @@ static void device_request(AllPlaySettings *s, const PairedDevice *d, bool forge
                 forget ? "已发送取消配对请求" : "已发送连接请求";
     s->notice_until = now_ms() + 3500;
 }
+
+static SettingsAction car_audio_action(const AllPlaySettings *s);
+typedef enum { HOME_WAIT, HOME_NEW, HOME_CONNECTING, HOME_ERROR, HOME_PAUSED } HomeState;
+
+static HomeState home_state(const AllPlaySettings *s) {
+    if (s->live.paused) return HOME_PAUSED;
+    if (s->live.stage == 3) return HOME_ERROR;
+    if (s->live.stage == 1 || s->live.stage == 2) return HOME_CONNECTING;
+    if (s->devices_available && s->devices.ready && !s->devices.count) return HOME_NEW;
+    return HOME_WAIT;
+}
+
+#include "drive_preferences.h"
 
 // Placement, painting and touch use the same local coordinates. The native
 // phone image stays intact even when the controls sit on the left dock.
@@ -458,7 +482,7 @@ static SettingsAction advanced_action(const AllPlaySettings *s, double x, double
     if (y < ADVANCED_ROW_H) return confirmed_action(s, false);
     if (y < 2 * ADVANCED_ROW_H) return confirmed_action(s, true);
     y -= hotspot_info_height(s);
-    if (y < 2 * ADVANCED_ROW_H) return SETTINGS_DISABLED;
+    if (y < 2 * ADVANCED_ROW_H) return SETTINGS_REVEAL;
     if (y < 3 * ADVANCED_ROW_H) return SETTINGS_FIXED_SIZE;
     if (y < 4 * ADVANCED_ROW_H) return SETTINGS_AUTO_RESTORE;
     if (y < 5 * ADVANCED_ROW_H) {
@@ -473,8 +497,10 @@ static SettingsAction advanced_action(const AllPlaySettings *s, double x, double
     return SETTINGS_DISABLED;
 }
 
+static SettingsAction panel_hit(const AllPlaySettings *s, int w, int h, double x, double y);
+
 SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long y) {
-    if (!s->open) {
+    if (!s->open && !settings_home_visible(s)) {
         const SettingsBar *bar = &s->bar;
         x -= bar->x;
         y -= bar->y;
@@ -491,6 +517,7 @@ SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long
     double scale = page_scale(w, h);
     double px = (x - w / 2.) / scale + PAGE_W / 2.;
     double py = (y - h / 2.) / scale + PAGE_H / 2.;
+    if (s->qr) return SETTINGS_QR;
     if (s->confirm_id[0]) {
         if (py >= CONFIRM_Y-40 && py < CONFIRM_Y+40) {
             if (px >= KEEP_X-153 && px < KEEP_X+153) return SETTINGS_KEEP;
@@ -498,9 +525,11 @@ SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long
         }
         return SETTINGS_DISABLED;
     }
+    if (s->quick || settings_home_visible(s)) return panel_hit(s,w,h,px,py);
     if (py >= BACK_Y-48 && py < HEADER_H) {
         if (px >= BACK_X-48 && px < BACK_X+48)
             return searching(s) ? SETTINGS_CANCEL_SEARCH : SETTINGS_BACK;
+        if (s->drive>=0 && px>=620 && px<814 && !searching(s)) return SETTINGS_QUICK;
         if (s->native && px >= STATS_X-24 && px < PAGE_W-MARGIN) return SETTINGS_STATS;
     }
     if (py < HEADER_H || px < MARGIN || px >= PAGE_W - MARGIN) return SETTINGS_NONE;
@@ -532,8 +561,9 @@ SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long
                     return can_pair(s, d) ? SETTINGS_PAIR + row : SETTINGS_DISABLED;
                 return SETTINGS_NONE;
             }
+            if (s->drive>=0 && px>=565 && px<702) return SETTINGS_PRIMARY+row;
             if (px >= CONNECT_X-86 && px < CONNECT_X+86)
-                return can_connect(s, d) ? SETTINGS_CONNECT + row : SETTINGS_DISABLED;
+                return can_connect(s, d) || switching_possible(s,d) ? SETTINGS_CONNECT + row : SETTINGS_DISABLED;
             if (px >= FORGET_X-92 && px < FORGET_X+92)
                 return can_forget(d) ? SETTINGS_FORGET + row : SETTINGS_DISABLED;
         }
@@ -542,6 +572,62 @@ SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long
 }
 
 void settings_activate(AllPlaySettings *s, SettingsAction action) {
+    if (settings_home_visible(s)) {
+        if (action == SETTINGS_PHONES) action=SETTINGS_TAB+PANEL_PHONES;
+        if (action>=SETTINGS_TAB && action<SETTINGS_THEME)
+            settings_activate(s, SETTINGS_OPEN);
+        if (action == SETTINGS_RESUME) {
+            if (s->live.paused) drive_action(s, action);
+            return;
+        }
+    }
+    if (action==SETTINGS_AUTO_OPEN) {
+        s->prefs.auto_open=!s->prefs.auto_open;
+        drive_save(s);
+        return;
+    }
+    if (action==SETTINGS_QR) { s->qr=false; return; }
+    if (action==SETTINGS_REVEAL) {
+        s->reveal=!s->reveal;
+        s->reveal_until=now_ms()+30000;
+        return;
+    }
+    if (action==SETTINGS_QUICK) {
+        if (!s->open) settings_activate(s,SETTINGS_OPEN);
+        if (s->drive>=0 && !searching(s) && !s->confirm_id[0]) {
+            s->quick=true;
+            s->tab=PANEL_HOME;
+            s->scroll_y=0;
+        }
+        return;
+    }
+    if (s->quick && action>=SETTINGS_TAB && action<SETTINGS_THEME) {
+        if (s->confirm_id[0]) return;
+        if (searching(s)) end_search(s,true);
+        s->tab=(PanelPage)(action-SETTINGS_TAB);
+        s->reveal=s->qr=false;
+        s->notice=NULL;
+        s->page=0;
+        if (s->tab!=PANEL_HOTSPOT) settings_clear_hotspot_info(s);
+        return;
+    }
+    if (s->quick && action>=SETTINGS_THEME && action<SETTINGS_PRIMARY) {
+        drive_action(s,action);
+        return;
+    }
+    if (action>=SETTINGS_PRIMARY && action<SETTINGS_PRIMARY_END) {
+        size_t i=s->page*SETTINGS_ROWS+action-SETTINGS_PRIMARY;
+        if (i>=s->devices.count || searching(s)) return;
+        const PairedDevice *d=&s->devices.items[i];
+        bool prefer=strcmp(d->id,s->prefs.primary) || strcmp(s->prefs.adapter,s->devices.adapter);
+        if (phone_request(s,d,prefer?"prefer":"normal")) {
+            strcpy(s->prefs.primary,prefer?d->id:"");
+            strcpy(s->prefs.adapter,s->devices.adapter);
+            s->next_primary=now_ms()+60000;
+            drive_save(s);
+        }
+        return;
+    }
     if (action == SETTINGS_DISCOVER || (action >= SETTINGS_PAIR && action < SETTINGS_PAIR + SETTINGS_ROWS)) {
         // A new snapshot can arrive between the last repaint and release.
         // As on a refresh during a press, discard a stale row selection.
@@ -585,11 +671,21 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
         if (forget && can_forget(d)) {
             settings_clear_hotspot_info(s);
             strcpy(s->confirm_id, d->id);
+        } else if (!forget && switching_possible(s,d)) {
+            strcpy(s->pending_phone,d->id);
+            strcpy(s->pending_adapter,s->devices.adapter);
+            s->switch_until=now_ms()+15000;
+            printf("session %d 0\n",s->live.paused ? 0 : 2);
+            s->notice="正在切换，等待当前连接结束";
+            s->notice_until=s->switch_until;
         } else if (!forget && can_connect(s, d)) device_request(s, d, false);
         return;
     }
     switch (action) {
     case SETTINGS_OPEN:
+        s->quick=s->drive>=0;
+        s->tab=PANEL_HOME;
+        s->reveal=s->qr=false;
         s->open = true;
         s->next_refresh = 0;
         settings_refresh(s);
@@ -600,6 +696,8 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
         break;
     case SETTINGS_CANCEL_SEARCH: end_search(s, true); break;
     case SETTINGS_BACK:
+        if (s->quick && searching(s)) { end_search(s,true); break; }
+        s->quick=s->reveal=s->qr=false;
         s->scroll_y = 0;
         if (searching(s)) end_search(s, true);
         else {
@@ -680,7 +778,24 @@ enum {
     CONNECTED = 0x18a058, PENDING = 0xd58a15, FAILED = 0xd64545
 };
 
+static bool dark_palette;
 static void color(cairo_t *c, unsigned rgb) {
+    if (dark_palette) {
+        switch (rgb) {
+        case PAGE_BG: rgb=0x101214; break;
+        case SURFACE: rgb=0x202326; break;
+        case SUBTLE: rgb=0x32373d; break;
+        case INK: rgb=0xf3f5f8; break;
+        case ICON: case SECTION: rgb=0xdce1e8; break;
+        case SECONDARY: rgb=0xb2bbc7; break;
+        case DIVIDER: rgb=0x383d43; break;
+        case MUTED: rgb=0x9ca6b2; break;
+        case 0xe5f5eb: rgb=0x173f34; break;
+        case 0x117440: case CONNECTED: rgb=0x66e1ad; break;
+        case 0xffeeee: rgb=0x45292d; break;
+        case 0xb52d2d: case FAILED: rgb=0xff9999; break;
+        }
+    }
     cairo_set_source_rgb(c, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255.);
 }
 
@@ -811,8 +926,8 @@ static void wireless_row(cairo_t *c, bool bluetooth, const AllPlaySettings *s) {
         disc(c, 0, 13, 3, ICON);
     }
     cairo_restore(c);
-    label(c, bluetooth ? "CarPlay 蓝牙" : "Wi-Fi 热点", 188, y-18, 30, true, INK);
-    label(c, bluetooth ? "开启后，已配对的 iPhone 靠近时自动重连" : "为无线 CarPlay 提供网络连接",
+    label(c, bluetooth ? "投屏蓝牙" : "Wi-Fi 热点", 188, y-18, 30, true, INK);
+    label(c, bluetooth ? "开启后，已配对的 iPhone 靠近时自动重连" : "为无线投屏提供网络连接",
           188, y+23, 22, false, SECONDARY);
     const RootdRadios r = s->radios;
     char name[40];
@@ -888,7 +1003,7 @@ static void car_audio_row(cairo_t *c, const AllPlaySettings *s) {
     cairo_stroke(c);
     cairo_restore(c);
     label(c, "蓝牙连接时，音频在车机播放", 188, y - 18, 30, true, INK);
-    label(c, "关闭后 CarPlay 保持连接，车机不播放声音", 188, y + 23, 22, false, SECONDARY);
+    label(c, "关闭后投屏保持连接，车机不播放声音", 188, y + 23, 22, false, SECONDARY);
     if (s->car_audio.wait_until)
         label(c, "切换中", SWITCH_X - 178, y - 14, 22, false, SECONDARY);
     else if (s->car_audio.error)
@@ -955,7 +1070,7 @@ static void device_row(cairo_t *c, const AllPlaySettings *s, const PairedDevice 
         if (waiting) tint = PENDING;
         else if (f & DEVICE_BLOCKED) tint = FAILED;
     } else if (f & DEVICE_ACTIVE) {
-        status = "CarPlay 已连接";
+        status = "投屏已连接";
         tint = CONNECTED;
     } else if (f & DEVICE_REMOVING) {
         status = "正在取消配对";
@@ -964,7 +1079,7 @@ static void device_row(cairo_t *c, const AllPlaySettings *s, const PairedDevice 
         status = "蓝牙已阻止";
         tint = FAILED;
     } else if (f & DEVICE_CONNECTING) {
-        status = "CarPlay 连接中";
+        status = "正在连接投屏";
         tint = PENDING;
     } else if (f & DEVICE_CONNECTED) {
         status = "蓝牙已连接";
@@ -974,16 +1089,16 @@ static void device_row(cairo_t *c, const AllPlaySettings *s, const PairedDevice 
     if (!scan) {
         if (f & DEVICE_ACTIVE) detail = " · 请先结束投屏再取消配对";
         else if (f & (DEVICE_REMOVE_FAILED | DEVICE_CONNECT_FAILED)) {
-            detail = f & DEVICE_REMOVE_FAILED ? " · 取消配对失败" : " · CarPlay 连接失败";
+            detail = f & DEVICE_REMOVE_FAILED ? " · 取消配对失败" : " · 投屏连接失败";
             tint = FAILED;
-        } else if (!(f & DEVICE_IAP)) detail = " · 无 CarPlay 服务";
+        } else if (!(f & DEVICE_IAP)) detail = " · 无车载投屏服务";
     }
 
     color(c, PAGE_BG);
     carplay_rounded(c, 128, y, 66, 66, 18);
     cairo_fill(c);
     phone(c, 128, y, .88);
-    device_name(c, d, 188, y-20, 504, false);
+    device_name(c,d,188,y-20,s->drive>=0 && !scan ? 360 : 504,false);
     disc(c, 193, y+21, 5, tint);
     char line[160];
     snprintf(line, sizeof line, "%s  ·  %.2s:%.2s%s", status, d->id+12, d->id+15, detail);
@@ -992,8 +1107,12 @@ static void device_row(cairo_t *c, const AllPlaySettings *s, const PairedDevice 
         button(c, FORGET_X, y, 168, 66, waiting ? "等待确认" : "配对", 0xe5f5eb, 0x117440, eligible);
         return;
     }
-    const char *connect = f & DEVICE_ACTIVE ? "已连接" : f & DEVICE_CONNECTING ? "连接中" : "连接";
-    button(c, CONNECT_X, y, 156, 66, connect, 0xe5f5eb, 0x117440, can_connect(s, d));
+    if (s->drive>=0) {
+        bool primary=!strcmp(d->id,s->prefs.primary) && !strcmp(s->prefs.adapter,s->devices.adapter);
+        button(c,634,y,132,62,primary?"主力手机":"设主力",primary?0xe5f5eb:SUBTLE,primary?0x117440:INK,true);
+    }
+    const char *connect = switching_possible(s,d) ? "切换" : f & DEVICE_ACTIVE ? "已连接" : f & DEVICE_CONNECTING ? "连接中" : "连接";
+    button(c, CONNECT_X, y, 156, 66, connect, 0xe5f5eb, 0x117440, can_connect(s,d) || switching_possible(s,d));
     button(c, FORGET_X, y, 168, 66, "取消配对", 0xffeeee, 0xb52d2d, can_forget(d));
 }
 
@@ -1087,7 +1206,7 @@ static void draw_sim_share(cairo_t *c, const AllPlaySettings *s, int y) {
     label(c, "连接热点的设备上网时会消耗车载流量", 188, y+18, 21, false, SECONDARY);
     if (hotspot_info_height(s)) {
         hotspot_detail(c, y+51, "热点名称", s->hotspot_info.value.ssid);
-        hotspot_detail(c, y+82, "热点密码", s->hotspot_info.value.password);
+        hotspot_detail(c, y+82, "热点密码", s->reveal ? s->hotspot_info.value.password : "••••••••    轻触显示");
     }
     draw_confirmed_switch(c, y, &s->sim_share);
     if (s->sim_share.wait_until || s->sim_share.error) return;
@@ -1218,7 +1337,7 @@ static void devices(cairo_t *c, const AllPlaySettings *s) {
         button(c, SEARCH_X, DEVICES_Y, SEARCH_W, 60, waiting || failed ? "返回列表" : "取消搜索",
                SUBTLE, INK, true);
         color(c, SECONDARY);
-        carplay_label(c, waiting ? "请在 iPhone 上确认配对并允许 CarPlay。返回列表不会取消已发起的配对。" :
+        carplay_label(c, waiting ? "请在 iPhone 上确认配对并允许使用车载投屏。返回列表不会取消已发起的配对。" :
                       "让 iPhone 停留在「设置 → 蓝牙」页面。在车机上点「配对」，不要在手机上点车机。",
                       PAGE_W/2, PAGE_H-40, 22, false);
     } else {
@@ -1250,7 +1369,7 @@ static void devices(cairo_t *c, const AllPlaySettings *s) {
         color(c, SECTION);
         const char *title = s->devices_available ? "暂无已配对设备" : "暂时无法读取设备列表";
         const char *detail = can_discover(s) ? "点击「配对新手机」开始搜索" :
-                             "请确认 CarPlay 蓝牙已开启，稍后重试";
+                             "请确认 投屏蓝牙已开启，稍后重试";
         if (scan) {
             title = failed ? (s->search.requested[0] ? "配对未成功" : "无法开始搜索") :
                     s->search.wait_until ? "正在启动搜索" : "正在搜索附近的手机";
@@ -1268,10 +1387,42 @@ static void devices(cairo_t *c, const AllPlaySettings *s) {
     }
 }
 
+#include "projection_style.h"
+#include "drive_panel.h"
+
+// A one-shot, local response to contact. The rest of the page, including
+// its glass and shadows, stays cached. Never sample the projected video.
+bool settings_press_light(cairo_t *c, const AllPlaySettings *s, int w, int h, SettingsAction a, int x, int y) {
+    if (!settings_home_visible(s) && !(s->open && s->quick && !s->qr && !s->confirm_id[0]))
+        return false;
+    double scale=page_scale(w,h);
+    cairo_translate(c,(w-PAGE_W*scale)/2,(h-PAGE_H*scale)/2);
+    cairo_scale(c,scale,scale);
+    if (settings_home_visible(s) && (a==SETTINGS_PHONES || a==SETTINGS_RESUME)) {
+        carplay_rounded(c,HOME_CENTER,HOME_ACTION_Y,home_button_width(home_state(s)),92,46);
+    } else {
+        Dock d=dock_layout(w,h);
+        double px=x, py=y;
+        cairo_device_to_user(c,&px,&py);
+        // Other controls may share the same action as a dock icon.
+        if (px<d.x-54 || px>=d.x+54 || a==SETTINGS_DISABLED) return false;
+        int slot=DOCK_SIZE;
+        while (slot<=DOCK_EXIT && dock_action(s,slot)!=a) ++slot;
+        if (slot>DOCK_EXIT) return false;
+        cairo_arc(c,d.x,dock_y(d,slot),41,0,tau);
+    }
+    bool light=s->dark;
+    cairo_clip(c);
+    cairo_identity_matrix(c);
+    light_pool(c,x,y,210,light?0xe3efff:0x132e4e,light?.36:.23);
+    return true;
+}
+
 void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h) {
+    dark_palette=s->dark && (s->open || s->status_page);
     cairo_set_line_cap(c, CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(c, CAIRO_LINE_JOIN_ROUND);
-    if (!s->open) {
+    if (!s->open && !settings_home_visible(s)) {
         cairo_set_operator(c, CAIRO_OPERATOR_CLEAR);
         cairo_paint(c);
         cairo_set_operator(c, CAIRO_OPERATOR_OVER);
@@ -1294,15 +1445,27 @@ void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h) {
         cairo_pattern_destroy(glyphs);
         return;
     }
-    color(c, PAGE_BG);
-    cairo_paint(c);
+    // The dock and its page paint an opaque backdrop over the full viewport.
+    if (s->qr || (!s->quick && !settings_home_visible(s))) {
+        color(c, PAGE_BG);
+        cairo_paint(c);
+    }
     double scale = page_scale(w, h);
     cairo_translate(c, (w - PAGE_W*scale)/2, (h - PAGE_H*scale)/2);
     cairo_scale(c, scale, scale);
+    if (s->qr) { draw_wifi_code(c,&s->hotspot_info.value); return; }
+    if (s->quick || settings_home_visible(s)) {
+        panel_draw(c,s,w,h);
+        const PairedDevice *d=confirmation(s);
+        if (d) confirm_forget(c,d);
+        return;
+    }
     disc(c, BACK_X, BACK_Y, 36, SURFACE);
     arrow(c, BACK_X - 1, BACK_Y, -12, true);
-    label(c, "AllPlay 设置", 146, BACK_Y, 38, true, INK);
-    label(c, "版本 " ALLPLAY_VERSION, 420, BACK_Y, 20, false, MUTED);
+    if (s->drive>=0 && !searching(s))
+        button(c,715,BACK_Y,176,62,"快捷控制",SUBTLE,INK,true);
+    label(c, BM_CARPLAY_NAME " 设置", 146, BACK_Y, 34, true, INK);
+    label(c, "版本 " ALLPLAY_VERSION, 485, BACK_Y, 20, false, MUTED);
     if (s->native) {
         label(c, "调试信息", STATS_X, BACK_Y, 26, true, SECTION);
         draw_switch(c, BACK_Y, s->show_stats);

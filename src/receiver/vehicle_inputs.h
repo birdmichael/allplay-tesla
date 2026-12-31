@@ -33,7 +33,7 @@ class VehicleInputs {
     unsigned gpsSnapshots = 0, fixSnapshots = 0;
     VehicleStatus status;
     uint64_t generation = 0;
-    int night = -1;
+    int night = -1, observedNight = -1;
     bool mediaDown = false, voiceDown = false;
     std::shared_ptr<ParkVideo> player;
     bool viewVisible = false, parkKeyDown = false;
@@ -43,6 +43,7 @@ class VehicleInputs {
 
     void clear();
 public:
+    int nightMode() const { return observedNight; }
     PromptActivity prompt;
     void configure(core::airplay::ReceiverConfig &config);
     void poll(core::airplay::Receiver &receiver);

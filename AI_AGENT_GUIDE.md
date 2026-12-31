@@ -1,6 +1,6 @@
-# allplay-tesla AI agent 指南
+# Bm Carplay AI agent 指南
 
-本文件面向已经拿到目标车机 root shell、并要在该固件上生成/验证 allplay-tesla 发布包的 AI agent。  
+本文件面向已经拿到目标车机 root shell、并要在该固件上生成/验证 Bm Carplay 发布包的 AI agent。
 这里只描述**提取指纹 → 编译 → 打包 → 部署 → 验收**。偏移量的定义和常规说明见 [OFFSETS.md](OFFSETS.md)。
 
 **不要从版本号猜值，也不要把 200.11 的值套到别的固件上。** 先确认实际运行的文件，再提取、
@@ -213,7 +213,7 @@ nm -D --defined-only build/release/inject/allplay_sched4.so | grep ' allplay_sch
 
 ## 6. 在构建机编译
 
-指纹配置准备好后，在 `allplay-tesla` 项目根目录执行下面的流程。
+指纹配置准备好后，在 Bm Carplay 项目根目录执行下面的流程。
 
 ### 6.1 一次性依赖
 
@@ -307,7 +307,7 @@ tar -C dist -czf allplay-tesla-deploy.tar.gz allplay-tesla
 **部署目标路径固定为 `/tmp/allplay-tesla`，不要改名。**
 发布包内的 `restart_media.sh` 和 `allplay-rootd` 都以这个路径为基准。
 
-### 8.1 干净部署（刚重启，没有旧 AllPlay 实例）
+### 8.1 干净部署（刚重启，没有旧 Bm Carplay 实例）
 
 传输 `allplay-tesla-deploy.tar.gz` 到 `/tmp` 后，在 root shell 执行：
 
@@ -327,7 +327,7 @@ sv restart qtcar
 `restart_media.sh` 会启动 `allplay-rootd` 和 supervisor。看到：
 
 ```text
-AllPlay supervisor=<pid> source=<pid> view=<pid>
+Bm Carplay supervisor=<pid> source=<pid> view=<pid>
 ```
 
 只表示服务进程起来了，还要等 rootd 完成对 `sv restart qtcar` 后新 QtCar 的注入和
@@ -376,5 +376,5 @@ grep ' /usr/tesla/UI/apps ' /proc/mounts 2>/dev/null || true
   `QtCar factory AppArmor restored and verified`。
 - 设置页中的蓝牙和热点没有红字；首次使用需要在设置页打开两项，必要时上面两条
   `--request ... on` 命令已足够触发。
-- 应用栏出现 AllPlay，点击后 `AppView_AllPlay` 展开；插入/投射能看到视频。
+- 应用栏出现 Bm Carplay，点击后应用窗口展开；插入/投射能看到视频。
 - 需要回退时，重启车机即可清掉 `/tmp/allplay-tesla` 和临时 bind mount。

@@ -16,6 +16,7 @@
 //   0x4E0E -> resend 0x5703 once (up to 2 times)
 // Transport is abstracted as IByteStream (real device = RFCOMM; tests = in-memory pair).
 #pragma once
+#include "../../../common/product_name.h"
 
 #include "iap2/link.h"
 #include "location.h"
@@ -37,9 +38,9 @@ namespace core::iap2 {
 
 struct WirelessTriggerConfig {
     // identification identity (0x1D01)
-    std::string name         = "AllPlay";
-    std::string model        = "AllPlay1,1";
-    std::string manufacturer = "AllPlay";
+    std::string name         = BM_CARPLAY_NAME;
+    std::string model        = BM_CARPLAY_MODEL;
+    std::string manufacturer = BM_CARPLAY_NAME;
     std::string serial       = "000000000000";
     std::string firmware     = "1.0";
     std::string hardware     = "1.0";
@@ -146,7 +147,7 @@ private:
     bool guidanceOffered_ = false;
     bool guidanceIdentified_ = false;
     bool sessionOffered_ = false;
-    bool sessionIdentified_ = false;
+    bool sessionIdentified_ = false, musicOffered_ = false, musicSubscribed_ = false;
     bool sessionAuthenticated_ = false;
     std::unique_ptr<mfi::IMfiIdentity> ownedMfi_;   ///< present only when loaded from mfiDir
     const mfi::IMfiIdentity*           mfi_ = nullptr;   ///< points to ownedMfi_ or an externally injected identity

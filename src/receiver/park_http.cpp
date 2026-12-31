@@ -1,3 +1,4 @@
+#include "../../core/common/product_name.h"
 #include "park_http.h"
 #include "park_video.h"
 #include "park_proxy.h"
@@ -347,7 +348,7 @@ int Stream::request() {
         curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L) ||
         curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, progress) ||
         curl_easy_setopt(easy, CURLOPT_XFERINFODATA, this) ||
-        curl_easy_setopt(easy, CURLOPT_USERAGENT, "AllPlay/1.0"))
+        curl_easy_setopt(easy, CURLOPT_USERAGENT, BM_CARPLAY_AGENT))
         return AVERROR(EIO);
     if (pos > INT64_MAX - origin) return AVERROR(EINVAL);
     if (origin + pos || bounded) {

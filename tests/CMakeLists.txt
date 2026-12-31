@@ -18,6 +18,11 @@ function(allplay_test name)
 endfunction()
 
 allplay_test(allplay-layout test_layout.cpp)
+if(ALLPLAY_BUILD_PLUGIN)
+    add_test(NAME registered-app-update COMMAND python3 -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_registered_app_update.py"
+        "${CMAKE_COMMAND}" "${CMAKE_BINARY_DIR}")
+endif()
 allplay_test(update-prompt test_update_prompt.cpp)
 add_test(NAME install-identity COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_install_identity.py"
     "${CMAKE_COMMAND}")
@@ -26,6 +31,9 @@ allplay_test(frame-relay test_frame_relay.c)
 find_program(ALLPLAY_XVFB_RUN xvfb-run)
 find_program(ALLPLAY_XDOTOOL xdotool)
 if(ALLPLAY_XVFB_RUN AND ALLPLAY_XDOTOOL)
+    add_test(NAME drive-x11 COMMAND "${ALLPLAY_XVFB_RUN}" -a -s "-screen 0 1920x1200x24"
+        python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/test_drive_x11.py" $<TARGET_FILE:carplay-view>)
+    set_tests_properties(drive-x11 PROPERTIES TIMEOUT 30)
     add_test(NAME frame-display COMMAND "${ALLPLAY_XVFB_RUN}" -a -s "-screen 0 1920x1200x24"
         python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_frame_display.py" $<TARGET_FILE:carplay-view>)
     set_tests_properties(frame-display PROPERTIES TIMEOUT 25 ENVIRONMENT "ALLPLAY_XSHM=0")
@@ -315,3 +323,11 @@ target_link_libraries(test-allplay-hotspot PRIVATE adapter_address)
 add_executable(iap2-fd-test EXCLUDE_FROM_ALL "${lab}/iap2_fd_test.cpp")
 target_compile_options(iap2-fd-test PRIVATE -Wall -Wextra)
 target_link_libraries(iap2-fd-test PRIVATE allplay_core)
+
+allplay_test(drive-policy test_drive_policy.cpp)
+target_link_libraries(test-drive-policy PRIVATE allplay_core PkgConfig::MEDIA PkgConfig::CAIRO)
+allplay_test(drive-panel test_drive_panel.c "${src}/view/settings.c"
+    "${rootd}/rootd_devices.c" "${rootd}/rootd_state.c" "${PROJECT_SOURCE_DIR}/third_party/qr/qrcodegen.c")
+target_compile_definitions(test-drive-panel PRIVATE DEVICES_VIEW_ONLY ALLPLAY_VERSION="${PROJECT_VERSION}")
+target_link_libraries(test-drive-panel PRIVATE adapter_address PkgConfig::CAIRO)
+add_test(NAME release-slots COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/test_release_slots.py")

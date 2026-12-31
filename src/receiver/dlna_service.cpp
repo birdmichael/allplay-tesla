@@ -20,6 +20,7 @@ using Clock = std::chrono::steady_clock;
 
 // A stable, service-specific UUIDv8. Never advertise the CarPlay ID itself.
 std::string deviceUuid(const std::string& id) {
+    // This private namespace is part of existing devices' stable UUID.
     const auto name = "AllPlay/MediaRenderer/1/" + id;
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned length = 0;

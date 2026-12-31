@@ -487,8 +487,8 @@ std::string DlnaRenderer::description(Text path, Text uuid, Text name) const {
         "<root xmlns=\"urn:schemas-upnp-org:device-1-0\" xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">"
         "<specVersion><major>1</major><minor>0</minor></specVersion><device>"
         "<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>" + element("friendlyName",name) +
-        "<manufacturer>AllPlay</manufacturer><modelDescription>AllPlay Media Renderer</modelDescription>"
-        "<modelName>AllPlay</modelName><modelNumber>1</modelNumber><UDN>uuid:" + escape(uuid) +
+        element("manufacturer", BM_CARPLAY_NAME) + element("modelDescription", BM_CARPLAY_NAME) +
+        element("modelName", BM_CARPLAY_NAME) + "<modelNumber>1</modelNumber><UDN>uuid:" + escape(uuid) +
         "</UDN><dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC><serviceList>";
     for (const auto& s : services) {
         const auto base = pathFor(s.name);

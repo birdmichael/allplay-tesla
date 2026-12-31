@@ -740,7 +740,7 @@ static void exercise(Window source, const QString &scenario) {
     theCenterDisplay = &center;
     AppManager apps(&center);
     theAppManager = &apps;
-    const QString name("AllPlay");
+    const QString name("Bm Carplay");
     if (source) checkCollisionChime();
     // Compare fresh processes. Explicit directory selection belongs solely
     // to this independent test host. It is not a QtCar command-line option.

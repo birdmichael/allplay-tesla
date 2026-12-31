@@ -47,8 +47,8 @@ public:
         }
     }
 
-    void update(bool active, bool connecting, Clock::time_point now = Clock::now()) {
-        const std::string_view message = active ? "rx active" : connecting ? "rx connecting" : "rx idle";
+    void update(bool active, bool connecting, Clock::time_point now = Clock::now(), bool paused = false) {
+        const std::string_view message = paused ? "rx paused" : active ? "rx active" : connecting ? "rx connecting" : "rx idle";
         if (message == previous && now < next) return;
         previous = message;
         next = now + std::chrono::seconds(2);
