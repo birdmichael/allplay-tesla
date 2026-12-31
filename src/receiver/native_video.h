@@ -15,7 +15,7 @@ class NativeVideo {
     std::unique_ptr<State> state;
 public:
     struct Timings {
-        bool dri3 = false;
+        bool dri3 = false, linearChroma = false;
         int64_t vaSyncUs = 0, vaPutUs = 0, xSyncUs = 0, notifyUs = 0;
     };
     // Negotiated phone image size, independent of the current QtCar window.

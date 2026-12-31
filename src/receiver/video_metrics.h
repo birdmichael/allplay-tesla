@@ -14,7 +14,7 @@ struct VideoMetrics {
     Times receiveDecode, queue, output, total, interval;
     Times vaSync, vaPut, xSync, notify, rawRender, rawPipe, hidSend;
     int64_t lastSubmit = 0;
-    unsigned ptsFrames = 0, slowIntervals = 0, slowOutput = 0;
+    unsigned ptsFrames = 0, slowIntervals = 0, slowOutput = 0, linearFrames = 0;
     rusage cpu{};
 
     void submit(int64_t received, int64_t decoded, int64_t start, int64_t done,
@@ -32,6 +32,7 @@ struct VideoMetrics {
         output.add(done - start);
         if (done - start > 16667) ++slowOutput;
         if (gpu) {
+            if (gpu->linearChroma) ++linearFrames;
             vaSync.add(gpu->vaSyncUs);
             vaPut.add(gpu->vaPutUs);
             xSync.add(gpu->xSyncUs);
@@ -55,14 +56,15 @@ struct VideoMetrics {
                 "rx_decode_ms=%s queue_ms=%s output_ms=%s rx_submit_ms=%s submit_gap_ms=%s "
                 "va_sync_ms=%s va_put_ms=%s x_sync_ms=%s notify_ms=%s render_ms=%s pipe_ms=%s "
                 "hid_send_ms=%s hid_events=%zu gap_gt25=%u output_gt16=%u "
-                "replaced_pending=%u sync_frames=%u cpu_pct=%.1f involuntary_cs=%ld\n",
+                "replaced_pending=%u sync_frames=%u cpu_pct=%.1f involuntary_cs=%ld chroma_linear=%u\n",
                 (long long)(now / 1000), output.count,
                 receiveDecode.format().c_str(), queue.format().c_str(), output.format().c_str(),
                 total.format().c_str(), interval.format().c_str(), vaSync.format().c_str(),
                 vaPut.format().c_str(), xSync.format().c_str(), notify.format().c_str(),
                 rawRender.format().c_str(), rawPipe.format().c_str(), hidSend.format().c_str(),
                 hidSend.count, slowIntervals, slowOutput, pacing.replaced, pacing.syncFrames,
-                (cpuUs(usage) - cpuUs(cpu)) / (seconds * 10000.), usage.ru_nivcsw - cpu.ru_nivcsw);
+                (cpuUs(usage) - cpuUs(cpu)) / (seconds * 10000.), usage.ru_nivcsw - cpu.ru_nivcsw,
+                linearFrames);
         }
         *this = {};
         lastSubmit = now;

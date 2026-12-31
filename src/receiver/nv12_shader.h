@@ -2,17 +2,22 @@
 
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
+extern "C" {
+#include <libavutil/pixfmt.h>
+}
 
 namespace allplay {
-// One program per private ES3 context. No texture filtering or intermediate
-// RGB565 quantization, even on the edges of the phone's split viewport.
+// One program per private ES3 context. Preserve every luma sample. Only
+// the half-resolution UV plane needs reconstruction.
 class Nv12Shader {
     void* library = nullptr;
-    GLint levels = -1, matrix = -1;
+    GLint levels = -1, matrix = -1, sampling = -1;
+    int lastColor = -1, lastWidth = 0, lastHeight = 0;
+    AVChromaLocation lastLocation = AVCHROMA_LOC_UNSPECIFIED;
 #define ALLPLAY_GL_FUNCTIONS(X) \
     X(glCreateProgram) X(glCreateShader) X(glShaderSource) X(glCompileShader) \
     X(glAttachShader) X(glDeleteShader) X(glLinkProgram) X(glGetProgramiv) X(glUseProgram) \
-    X(glGetUniformLocation) X(glUniform1i) X(glUniform3f) X(glUniform4f) \
+    X(glGetUniformLocation) X(glUniform1i) X(glUniform2f) X(glUniform4f) \
     X(glGenTextures) X(glBindTexture) X(glTexParameteri) X(glDeleteTextures) \
     X(glGenFramebuffers) X(glBindFramebuffer) X(glFramebufferTexture2D) \
     X(glCheckFramebufferStatus) X(glGetError) X(glGetString) X(glDisable) \
@@ -49,20 +54,37 @@ public:
             glDeleteShader(shader);
         };
         attach(GL_VERTEX_SHADER, R"(#version 300 es
+            uniform highp sampler2D chroma;
+            uniform vec4 sampling;
+            out vec2 uvPosition;
+            flat out vec2 uvLimit;
             void main() {
                 vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
                 gl_Position = vec4(2.0 * p - 1.0, 0.0, 1.0);
+                // Normalize at the three vertices, including when a cropped
+                // viewport is backed by a larger decoder surface.
+                vec2 scale = 0.5 / vec2(textureSize(chroma, 0));
+                uvPosition = (p * sampling.zw + sampling.xy) * scale;
+                uvLimit = (2.0 * ceil(sampling.zw * 0.5) - 1.0) * scale;
             })");
         attach(GL_FRAGMENT_SHADER, R"(#version 300 es
             precision highp float;
             uniform highp sampler2D luma, chroma;
-            uniform vec3 levels;
-            uniform vec4 coeff;
+            uniform vec2 levels;
+            uniform vec4 coeff, sampling;
+            in vec2 uvPosition;
+            flat in vec2 uvLimit;
             out vec4 color;
             void main() {
                 ivec2 p = ivec2(gl_FragCoord.xy);
                 float y = (texelFetch(luma, p, 0).r - levels.x) * levels.y;
-                vec2 uv = (texelFetch(chroma, p / 2, 0).rg - 128.0 / 255.0) * levels.z;
+                vec2 uv;
+                if (sampling.z == 0.0) {
+                    uv = texelFetch(chroma, p / 2, 0).rg;
+                } else {
+                    uv = texture(chroma, min(uvPosition, uvLimit)).rg;
+                }
+                uv -= 128.0 / 255.0;
                 color = vec4(y + coeff.x * uv.y, y + dot(coeff.yz, uv), y + coeff.w * uv.x, 1.0);
             })");
         glLinkProgram(program);
@@ -75,16 +97,21 @@ public:
         glUniform1i(glGetUniformLocation(program, "chroma"), 1);
         levels = glGetUniformLocation(program, "levels");
         matrix = glGetUniformLocation(program, "coeff");
-        return levels >= 0 && matrix >= 0 && glGetError() == GL_NO_ERROR;
+        sampling = glGetUniformLocation(program, "sampling");
+        return levels >= 0 && matrix >= 0 && sampling >= 0 && glGetError() == GL_NO_ERROR;
     }
 
     template<class Bind>
-    bool texture(GLuint& id, Bind bind) {
+    bool texture(GLuint& id, Bind bind, bool chroma = false) {
         glGenTextures(1, &id);
         glBindTexture(GL_TEXTURE_2D, id);
         bind();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, chroma ? GL_LINEAR : GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, chroma ? GL_LINEAR : GL_NEAREST);
+        if (chroma) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
         return glGetError() == GL_NO_ERROR;
     }
     void release(const GLuint planes[2]) { glDeleteTextures(2, planes); }
@@ -100,16 +127,36 @@ public:
                glGetError() == GL_NO_ERROR;
     }
 
-    GLsync draw(const GLuint planes[2], int w, int h, bool hd, bool full) {
-        if (full) glUniform3f(levels, 0, 1, 1);
-        else glUniform3f(levels, 16.f/255, 255.f/219, 255.f/224);
-        if (hd) glUniform4f(matrix, 1.5748f, -.187324f, -.468124f, 1.8556f);
-        else glUniform4f(matrix, 1.402f, -.344136f, -.714136f, 1.772f);
+    GLsync draw(const GLuint planes[2], int w, int h, bool hd, bool full,
+                AVChromaLocation location = AVCHROMA_LOC_UNSPECIFIED) {
+        // Fold the UV range into the matrix once per color change.
+        const int color = 2 * hd + full;
+        if (color != lastColor) {
+            const float s = full ? 1.f : 255.f/224;
+            glUniform2f(levels, full ? 0.f : 16.f/255, full ? 1.f : 255.f/219);
+            if (hd) glUniform4f(matrix, 1.5748f*s, -.187324f*s, -.468124f*s, 1.8556f*s);
+            else glUniform4f(matrix, 1.402f*s, -.344136f*s, -.714136f*s, 1.772f*s);
+            lastColor = color;
+        }
+        if (w != lastWidth || h != lastHeight || location != lastLocation) {
+            // Offsets are in luma pixels relative to centered 4:2:0.
+            const bool left = location == AVCHROMA_LOC_LEFT || location == AVCHROMA_LOC_TOPLEFT ||
+                              location == AVCHROMA_LOC_BOTTOMLEFT;
+            const bool top = location == AVCHROMA_LOC_TOPLEFT || location == AVCHROMA_LOC_TOP;
+            const bool bottom = location == AVCHROMA_LOC_BOTTOMLEFT || location == AVCHROMA_LOC_BOTTOM;
+            if (left || top || bottom || location == AVCHROMA_LOC_CENTER)
+                glUniform4f(sampling, left ? .5f : 0.f, top ? .5f : bottom ? -.5f : 0.f, w, h);
+            else
+                glUniform4f(sampling, 0, 0, 0, 0);
+            glViewport(0, 0, w, h);
+            lastLocation = location;
+            lastWidth = w;
+            lastHeight = h;
+        }
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, planes[0]);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, planes[1]);
-        glViewport(0, 0, w, h);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         glFlush();

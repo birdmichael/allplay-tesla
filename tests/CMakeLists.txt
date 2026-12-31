@@ -64,7 +64,8 @@ target_link_libraries(test-nv12-bgr0 PRIVATE native_video)
 pkg_check_modules(TEST_GL REQUIRED IMPORTED_TARGET egl glesv2)
 allplay_test(nv12-shader test_nv12_shader.cpp)
 target_link_libraries(test-nv12-shader PRIVATE native_video PkgConfig::TEST_GL)
-set_tests_properties(nv12-shader PROPERTIES TIMEOUT 20
+add_test(NAME nv12-shader-hd COMMAND test-nv12-shader --full-hd)
+set_tests_properties(nv12-shader nv12-shader-hd PROPERTIES TIMEOUT 45
     ENVIRONMENT "EGL_PLATFORM=surfaceless;LIBGL_ALWAYS_SOFTWARE=1;LP_NUM_THREADS=2")
 allplay_test(vaapi-device test_vaapi_device.cpp)
 target_link_libraries(test-vaapi-device PRIVATE native_video)

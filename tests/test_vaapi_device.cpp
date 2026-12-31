@@ -162,6 +162,8 @@ Status XSendEvent(Display *, Window win, Bool, long, XEvent *event) {
 // geometry, teardown and same-frame fallback on the mocked VA device.
 static int sessions, openedDri, draws, drawWidth, drawHeight;
 static bool canOpen = true, canDraw = true, fenceLost = false, slow = false;
+static bool filtered;
+static unsigned drawDelayUs;
 namespace allplay {
 struct Dri3Video::State {};
 Dri3Video::Dri3Video() { ++sessions; }
@@ -171,8 +173,11 @@ bool Dri3Video::open(Display*, VADisplay, unsigned long root, int w, int h, bool
     ++openedDri;
     return canOpen;
 }
-Dri3Video::Result Dri3Video::present(const AVFrame& f, unsigned long target, int w, int h) {
+Dri3Video::Result Dri3Video::present(const AVFrame& f, unsigned long target, int w, int h,
+                                    bool linearChroma) {
     assert(target == 3 && f.width >= w && f.height >= h);
+    filtered = linearChroma;
+    if (drawDelayUs) usleep(drawDelayUs);
     ++draws;
     drawWidth = w;
     drawHeight = h;
@@ -185,6 +190,7 @@ Dri3Video::Result Dri3Video::present(const AVFrame& f, unsigned long target, int
 int main() {
     unsetenv("ALLPLAY_COLOR");
     unsetenv("ALLPLAY_DRI3");
+    unsetenv("ALLPLAY_CHROMA");
     auto probe = [](const char *drm, const char *va, bool usable) {
         driver = drm;
         vendor = va;
@@ -268,8 +274,10 @@ int main() {
     const int submitted = notices;
     assert(gpu.attach(2, 3) && gpu.present(&frame, true, false, 0, &time));
     assert(time.dri3 && sessions == 1 && openedDri == 1 && draws == 1 && presents == 6);
+    assert(!filtered && !time.linearChroma); // Unknown chroma position
     assert(drawWidth == 1920 && drawHeight == 1080 && notices == submitted + 1);
-    assert(gpu.present(&frame, true, true));
+    frame.chroma_location = AVCHROMA_LOC_LEFT;
+    assert(gpu.present(&frame, true, true, 0, &time) && filtered && time.linearChroma);
     assert(drawWidth == 1180 && drawHeight == 1020);
     frame.width = 1188;
     frame.height = 1028;
@@ -324,6 +332,20 @@ int main() {
         assert(gpu.present(&frame, true, false, 0, &time) && time.dri3);
     }
     assert(!sessions && gpu.present(&frame, true, false, 0, &time) && !time.dri3);
+    // An expensive filter first drops to native point sampling on the same
+    // GPU. No VA fallback, lost frame or extra context is needed.
+    slow = false;
+    assert(gpu.attach(2, 3) && gpu.present(&frame, true, false) && filtered);
+    drawDelayUs = 35000;
+    assert(gpu.present(&frame, true, false, 0, &time) && filtered);
+    drawDelayUs = 0;
+    const auto previous = openedDri;
+    assert(gpu.present(&frame, true, false, 0, &time) && time.dri3 && !time.linearChroma);
+    assert(!filtered && openedDri == previous);
+    gpu.releaseSession();
+    assert(gpu.present(&frame, true, false) && filtered);
+    setenv("ALLPLAY_CHROMA", "nearest", 1);
+    assert(gpu.attach(2, 3) && gpu.present(&frame, true, false) && !filtered);
     setenv("ALLPLAY_RENDER", "download", 1);
     NativeVideo download(1920, 1080);
     assert(download.device() && download.supportsHevc() && !download.attach(2, 3));

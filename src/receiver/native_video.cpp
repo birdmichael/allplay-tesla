@@ -1,6 +1,7 @@
 #include "native_video.h"
 #include "drive_policy.h"
 #include "dri3_video.h"
+#include "video_quality.h"
 
 extern "C" {
 #include <libavutil/hwcontext.h>
@@ -114,6 +115,8 @@ struct NativeVideo::State {
     AVFrame* stalled = nullptr;
     bool tryDri = false, capable = false, doubleBuffer = false, raw = false;
     allplay::RetryDri retry{};
+    bool enhanceChroma = true;
+    allplay::VideoQuality chromaBudget;
     unsigned slowFrames = 0;
     VAImage readImage{};
     void* mapped = nullptr;
@@ -222,6 +225,7 @@ void NativeVideo::releaseSession() {
     state->tryDri = state->capable;
     state->raw = false;
     state->releaseBacking();
+    state->chromaBudget = {};
     releaseReadback();
     state->dri.reset();
     av_frame_free(&state->stalled);
@@ -229,6 +233,7 @@ void NativeVideo::releaseSession() {
 }
 
 void NativeVideo::detach() {
+    state->chromaBudget = {};
     // Viewer restarts may occur before the decoder session has ended.
     state->dri.reset();
     state->slowFrames = 0;
@@ -266,6 +271,8 @@ bool NativeVideo::attach(unsigned long window, unsigned long pixmap) {
     s.viewerTarget = s.firstBinding && i965;
     const auto* mode = std::getenv("ALLPLAY_DRI3");
     const auto* color = std::getenv("ALLPLAY_COLOR");
+    const auto* chroma = std::getenv("ALLPLAY_CHROMA");
+    s.enhanceChroma = !chroma || !std::strcmp(chroma, "auto");
     s.capable = s.tryDri = i965 && (!mode || !std::strcmp(mode, "auto") || !std::strcmp(mode, "1")) &&
                (!color || std::strcmp(color, "565"));
     s.firstBinding = false;
@@ -304,6 +311,10 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
     unsigned flags = frame->colorspace == AVCOL_SPC_BT709 ? VA_SRC_BT709 : VA_SRC_BT601;
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
+    const auto asUs = [](Clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(t.time_since_epoch()).count();
+    };
+    const auto frameStart = asUs(start);
     auto elapsedUs = [&] {
         const auto now = Clock::now();
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - start);
@@ -313,6 +324,7 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
     auto status = vaSyncSurface(s.va, id);
     if (timings) {
         timings->dri3 = false;
+        timings->linearChroma = false;
         timings->vaSyncUs = elapsedUs();
     }
     const bool synced = status == VA_STATUS_SUCCESS;
@@ -333,9 +345,17 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
         const int h = split ? CARPLAY_HEIGHT : height;
         const auto before = Clock::now();
         using Result = allplay::Dri3Video::Result;
-        const auto result = s.dri ? s.dri->present(*frame, s.pixmap, w, h) : Result::ImportFailed;
+        const bool linear = s.enhanceChroma && frame->chroma_location > AVCHROMA_LOC_UNSPECIFIED &&
+                            frame->chroma_location < AVCHROMA_LOC_NB && s.chromaBudget.active(frameStart);
+        const auto result = s.dri ? s.dri->present(*frame, s.pixmap, w, h, linear) : Result::ImportFailed;
         drew = result == Result::Presented;
-        if (timings) timings->dri3 = drew;
+        if (timings) {
+            timings->dri3 = drew;
+            timings->linearChroma = drew && linear;
+        }
+        // Ignore context startup and heartbeat redraws. Under pressure shed
+        // only the optional filter before considering the existing VA fallback.
+        if (drew && linear && fresh && !cold) s.chromaBudget.begin(frameStart);
         if (drew && !cold && Clock::now() - before > std::chrono::microseconds(33333))
             ++s.slowFrames;
         else
@@ -394,6 +414,7 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
                 XSendEvent(s.x, s.window, False, NoEventMask, &event);
     XSync(s.x, False);
     if (timings) timings->notifyUs = elapsedUs();
+    if (drew) s.chromaBudget.finish(asUs(timings ? start : Clock::now()), 33333);
     if (!sent || errors != xErrors.load()) {
         std::fprintf(stderr, "AllPlay VAAPI pixmap unavailable (stage=%s status=%d), using raw output\n",
                      !synced ? "sync" : status != VA_STATUS_SUCCESS ? "put" : "notify", status);

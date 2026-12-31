@@ -185,7 +185,7 @@ struct Dri3Video::State {
         };
         auto image = createImage(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
         if (!image) return false;
-        const bool ok = shader.texture(texture, [&] { bindImage(GL_TEXTURE_2D, image); });
+        const bool ok = shader.texture(texture, [&] { bindImage(GL_TEXTURE_2D, image); }, plane == 1);
         destroyImage(display, image);
         return ok;
     }
@@ -282,7 +282,8 @@ bool Dri3Video::open(Display* x, VADisplay va, unsigned long root, int w, int h,
     return true;
 }
 
-Dri3Video::Result Dri3Video::present(const AVFrame& frame, unsigned long pixmap, int w, int h) {
+Dri3Video::Result Dri3Video::present(const AVFrame& frame, unsigned long pixmap, int w, int h,
+                                    bool linearChroma) {
     auto& s = *state;
     const auto* planes = s.planes(frame);
     if (!planes) return Result::ImportFailed;
@@ -293,7 +294,8 @@ Dri3Video::Result Dri3Video::present(const AVFrame& frame, unsigned long pixmap,
     const auto& target = s.outputs[s.cursor++ % s.count];
     s.shader.select(target.fbo);
     auto fence = s.shader.draw(planes, w, h, frame.colorspace == AVCOL_SPC_BT709,
-                               frame.color_range == AVCOL_RANGE_JPEG);
+                               frame.color_range == AVCOL_RANGE_JPEG,
+                               linearChroma ? frame.chroma_location : AVCHROMA_LOC_UNSPECIFIED);
     if (!fence) return Result::FenceFailed;
     // i915 orders the X server's read of the shared dma-buf after the
     // flushed GPU write. Queue that read before waiting on the CPU.

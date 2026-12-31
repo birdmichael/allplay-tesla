@@ -17,6 +17,6 @@ public:
     ~Dri3Video();
     bool open(_XDisplay* x, VADisplay va, unsigned long root, int w, int h, bool dual = false);
     enum class Result { Presented, ImportFailed, FenceFailed, CopyFailed };
-    Result present(const AVFrame& frame, unsigned long pixmap, int w, int h);
+    Result present(const AVFrame& frame, unsigned long pixmap, int w, int h, bool linearChroma);
 };
 } // namespace allplay

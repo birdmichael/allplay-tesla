@@ -67,6 +67,48 @@ static void clockAndSpikes() {
     }
 }
 
+// The decoder finishes 4 ms into each refresh. At 10 ms per output, the
+// old 7.5 ms lead consistently missed scanout despite ample time to submit.
+static void loadedDisplay() {
+    VideoPacing p;
+    unsigned missed = 0;
+    for (int i = 0; i < 600; ++i) {
+        const int64_t pts = (i * 1000000LL + 30) / 60;
+        const auto blank = base + pts, decoded = blank + 4000;
+        if (i % 30 == 0) p.vblank(blank, decoded);
+        const auto due = p.schedule(i+1, decoded, pts, decoded, false, false);
+        if (due) CHECK(!p.schedule(i+1, decoded, pts, due, false, false));
+        const auto start = due ? due : decoded;
+        if (start + 10000 > blank + 16667) ++missed;
+        p.submitted(10000);
+    }
+    std::printf("60 Hz simulated 10 ms output: missed %u/600, max hold %lld us\n",
+                missed, (long long)p.sample.maxWait);
+    CHECK(!missed && p.sample.maxWait <= 667);
+    // A spike bypasses pacing. Once the cost decays, normal smoothing resumes.
+    p.submitted(16000);
+    p.vblank(base + 10000000, base + 10004000);
+    CHECK(!p.schedule(601, base + 10004000, 10000000, base + 10004000, false, false));
+    for (int i = 0; i < 10; ++i) p.submitted(3000);
+    CHECK(p.schedule(602, base + 10020667, 10016667, base + 10020667, false, false)
+          == base + 10025833);
+
+    // Repeated overload is a poor time to rephase the output. Return to
+    // adaptive lead only after a stable run inside the frame budget.
+    p.reset();
+    CHECK(!p.schedule(1, base + 10004000, 0, base + 10004000, false, false));
+    p.submitted(18000);
+    for (int i = 1; i <= 15; ++i) {
+        p.submitted(10000);
+        const int64_t pts = (i * 1000000LL + 30) / 60;
+        const auto decoded = base + 10004000 + pts;
+        const auto due = p.schedule(i+1, decoded, pts, decoded, false, false);
+        if (i == 14) CHECK(due - decoded == 4666);
+        if (i == 15) CHECK(due - decoded == 667);
+        if (due) CHECK(!p.schedule(i+1, decoded, pts, due, false, false));
+    }
+}
+
 static void replay(bool present) {
     VideoPacing p;
     int64_t previous = 0, before = 0, after = 0;
@@ -122,6 +164,7 @@ int main() {
     colorBudget();
     interaction();
     clockAndSpikes();
+    loadedDisplay();
     replay(false);
     replay(true);
     const auto tag = carplay_raw_timing(true, 8191000) | CARPLAY_SPLIT_FRAME | CARPLAY_WIDE;

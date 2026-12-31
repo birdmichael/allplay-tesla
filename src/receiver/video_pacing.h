@@ -11,11 +11,12 @@ namespace allplay {
 // event pipe live, without retaining extra VA surfaces.
 class VideoPacing {
     static constexpr int64_t second = 1000000;
-    static constexpr int64_t lead = 7500; // VA sync + pixmap and compositor headroom
+    static constexpr int64_t lead = 7500, compositor = 2000;
     static constexpr int64_t jitter = 2000;
     int64_t blank = -1, epoch = 0, lastDecoded = -1, lastPts = -1, predicted = 0;
     int64_t touchUntil = 0;
     int64_t outputCost = 0;
+    unsigned recovery = 0;
     uint64_t pending = 0;
     int64_t due = 0, started = 0;
 
@@ -33,6 +34,8 @@ class VideoPacing {
         lastDecoded = decoded;
         lastPts = pts;
         if (restart) {
+            recovery = 0;
+            outputCost = 0;
             epoch = decoded + jitter;
             predicted = decoded;
             return decoded; // First frame after startup or an idle period.
@@ -51,14 +54,18 @@ class VideoPacing {
         const int64_t target = predicted + jitter;
         // Leave headroom for a slow GPU or pipe. Never build a standing queue
         // just to smooth input when the last output already took a full tick.
-        const int64_t budget = second / hz - outputCost - 2000;
+        const int64_t budget = second / hz - outputCost - compositor;
         if (budget <= 0) return decoded;
         if (synced(now)) {
             // Merge jitter correction and scanout alignment into ONE deadline.
             // Never defer a late picture past an imminent refresh for smoothing.
             const int64_t next = blank + (((now - blank) * hz / second + 1) * second + hz/2) / hz;
             const auto slot = nearestTick(blank - lead, target);
-            return std::min({slot, next - lead, decoded + std::min(budget, maxSyncWait)});
+            // A frame decoded partway through a refresh has less than a full
+            // tick left. Keep the phase stable, but start expensive output
+            // earlier so its measured cost still fits before that vblank.
+            const auto reserve = recovery ? lead : std::max(lead, outputCost + compositor);
+            return std::min({slot, next - reserve, decoded + std::min(budget, maxSyncWait)});
         }
         // No display clock (including the software/pipe path). Preserve slower,
         // non-divisor PTS cadences instead of rounding 25 ms to 16 or 33 ms.
@@ -77,9 +84,15 @@ public:
     void reset() {
         lastDecoded = lastPts = -1;
         outputCost = 0;
+        recovery = 0;
         pending = 0;
     }
     void submitted(int64_t duration) {
+        // Above one tick the cost is a poor predictor of the next scanout.
+        // Keep the original phase while the pipeline drains. Resume adaptive
+        // lead after a quarter second of on-budget frames at 60 Hz.
+        if (duration > (second + hz/2) / hz) recovery = hz / 4;
+        else if (recovery) --recovery;
         // Respond to a spike immediately, then decay its influence over a few frames.
         outputCost = std::max(std::clamp<int64_t>(duration, 0, 33333), outputCost * 7 / 8);
     }
