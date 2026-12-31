@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -12,12 +13,15 @@
 // route until the last PCM closes. A route provided by another app is borrowed.
 class MediaRoute {
 public:
-    enum class Playback { unknown, paused, playing, otherSource };
+    enum class Playback { unknown, paused, playing, transitioning, otherSource };
     using ReadPlayback = Playback (*)();
-    explicit MediaRoute(const char* socketPath, ReadPlayback read = nullptr, bool mixerOnly = false)
-        : path(socketPath), readPlayback(read), nativeMixerOnly(mixerOnly) {}
+    using PauseNative = bool (*)();
+    using MusicStart = std::function<bool()>;
+    explicit MediaRoute(const char* socketPath, ReadPlayback read = nullptr, bool mixerOnly = false,
+                        PauseNative pause = nullptr)
+        : path(socketPath), readPlayback(read), nativeMixerOnly(mixerOnly), pauseNative(pause) {}
     ~MediaRoute();
-    bool acquire(const char** device = nullptr);
+    bool acquire(const char** device = nullptr, const MusicStart& start = {});
     void musicWritten(uint64_t generation);
     bool takePause(uint64_t generation);
     bool blocked() const { return held.load(); }
@@ -36,15 +40,17 @@ private:
         std::string owner;
         bool native = false;
         bool takeover = false;
+        bool canPause = false;
     };
     using Clock = std::chrono::steady_clock;
     const std::string path;
     const ReadPlayback readPlayback;
     const bool nativeMixerOnly;
+    const PauseNative pauseNative;
     std::mutex mutex;
     unsigned users = 0;
     Snapshot active;
-    Clock::time_point retryAfter{};
+    Clock::time_point retryAfter{}, nextPause{};
     std::atomic<bool> fault{false}, revoked{true};
     std::atomic<bool> held{false};
     std::atomic<uint64_t> musicGeneration{0}, pauseGeneration{0};
@@ -62,3 +68,4 @@ private:
 
 bool nativeMixerAvailable();
 MediaRoute::Playback nativePlayback();
+bool pauseNativePlayback();

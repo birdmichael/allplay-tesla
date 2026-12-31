@@ -18,6 +18,7 @@
 
 // Run the real PCM workers against a private daemon and null output only.
 // Never connect to a factory bus, even when this test is run on Atom.
+bool pauseNativePlayback() { std::abort(); }
 bool nativeMixerAvailable() { return false; }
 MediaRoute::Playback nativePlayback() { std::abort(); }
 static sockaddr_un endpoint{};
@@ -209,13 +210,13 @@ void webPlayback(Daemon& daemon) {
     daemon.extra = "stream: chromium-app\nowner: master-source-controller\n"
                    "role: ROLE_MUSIC\nenabled: 1\npcm: chromium-app\nsink: SINK_CABIN\n"
                    "sink_dev: SINK_DEV_MEDIA0\n";
-    for (auto state : {Playback::unknown, Playback::playing, Playback::otherSource}) {
+    for (auto state : {Playback::unknown, Playback::playing, Playback::transitioning, Playback::otherSource}) {
         player = state;
         MediaRoute route(endpoint.sun_path, sample, true);
         const char *pcm = "mediaserver";
         CHECK(!route.acquire(&pcm) && route.blocked() && !route.takePause(7));
     }
-    for (auto state : {Playback::playing, Playback::otherSource, Playback::unknown}) {
+    for (auto state : {Playback::playing, Playback::transitioning, Playback::otherSource, Playback::unknown}) {
         player = Playback::paused;
         MediaRoute route(endpoint.sun_path, sample, true);
         const char *pcm = "mediaserver";
@@ -247,6 +248,51 @@ void webPlayback(Daemon& daemon) {
         const char *pcm = "mediaserver";
         CHECK(!MediaRoute(endpoint.sun_path,sample).acquire(&pcm));
     }
+    static int pauses = 0;
+    static Playback afterPause = Playback::paused;
+    auto pause = [] { ++pauses; player = afterPause; return true; };
+    const auto start = [] { return true; };
+    const char *pcm = "mediaserver";
+    constexpr auto safe = "music_active: 1\na2dp_active:0\ncall_active:0\necall_active:0\n"
+                          "soc_call_active:0\nbt_headset_active:0\n";
+    player = Playback::playing;
+    for (auto flags : {"music_active:1\na2dp_active:0\n", "a2dp_active:1\n",
+                       "a2dp_active:0\ncall_active:1\nmusic_active:1\necall_active:0\n"
+                       "soc_call_active:0\nbt_headset_active:0\n"}) {
+        daemon.flags = flags;
+        CHECK(!MediaRoute(endpoint.sun_path, sample, true, pause).acquire(&pcm, start));
+    }
+    daemon.flags = safe;
+    CHECK(!MediaRoute(endpoint.sun_path, sample, true, pause).acquire(&pcm));
+    CHECK(!MediaRoute(endpoint.sun_path, sample, true, pause).acquire(&pcm, [] {return false;}));
+    for (auto state : {Playback::transitioning, Playback::unknown, Playback::otherSource}) {
+        player = state;
+        CHECK(!MediaRoute(endpoint.sun_path, sample, true, pause).acquire(&pcm, start));
+    }
+    CHECK(!pauses);
+    for (auto next : {Playback::playing, Playback::unknown, Playback::otherSource, Playback::paused}) {
+        player = Playback::playing;
+        afterPause = next;
+        int before = pauses;
+        MediaRoute route(endpoint.sun_path, sample, true, pause);
+        CHECK(route.acquire(&pcm, start) == (next == Playback::paused));
+        CHECK(pauses == before + 1);
+        if (next == Playback::paused) {
+            CHECK(!std::strcmp(pcm, "chromium_app"));
+            route.musicWritten(9);
+            player = Playback::playing;
+            for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
+            CHECK(!route.valid() && route.takePause(9) && !route.takePause(9));
+            route.release();
+        }
+        CHECK(!route.acquire(&pcm, start) && pauses == before + 1);
+    }
+    player = Playback::playing;
+    CHECK(!MediaRoute(endpoint.sun_path, sample, true, [] { return false; }).acquire(&pcm, start));
+    CHECK(!MediaRoute(endpoint.sun_path, sample, true, pause).acquire(&pcm, [] {
+        return player == Playback::playing; // phone stopped during handoff
+    }));
+    std::puts("OK: explicit bidirectional pause, confirmation, stale intent and cooldown");
     CHECK(daemon.enables == starts && daemon.disables == stops);
     daemon.extra = "";
     daemon.flags = "a2dp_active: 0\n";

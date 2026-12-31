@@ -7,7 +7,7 @@
 #include "drive_policy.h"
 void updateAudioMix(allplay::AudioMix mix, bool reset);
 // Receiver control thread only. Pause events are scoped to one phone session.
-bool takeMusicPause(uint64_t generation);
+bool takeMusicPause(uint64_t generation, bool controlsReady);
 int musicOutputState();
 
 // The navigation PCM itself stays enabled even when no prompt is playing.

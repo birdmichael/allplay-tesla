@@ -80,6 +80,7 @@ MediaRoute::Snapshot MediaRoute::status() const {
     int enabled = -1;
     bool list = false, state = false, nativeMusic = false, bluetooth = false;
     bool web = false, otherMusic = false, priority = false;
+    unsigned callFlags = 0;
     int musicActive = -1, bluetoothActive = -1;
     // The state block follows the stream list. Never return early on seeing
     // our name: a native call or Bluetooth source may now own cabin playback.
@@ -147,7 +148,9 @@ MediaRoute::Snapshot MediaRoute::status() const {
                 } else {
                     const auto playback = readPlayback();
                     result.native = playback != Playback::paused;
-                    result.takeover = playback == Playback::playing || playback == Playback::otherSource;
+                    result.takeover = playback == Playback::playing || playback == Playback::transitioning ||
+                                      playback == Playback::otherSource;
+                    result.canPause = playback == Playback::playing && musicActive == 1 && callFlags == 15;
                     if (!result.native) result.state = State::web;
                 }
             }
@@ -166,7 +169,13 @@ MediaRoute::Snapshot MediaRoute::status() const {
                 if (value != "0" && value != "1") return {};
                 if (key == "music_active:") musicActive = value == "1";
                 else if (key == "a2dp_active:") bluetoothActive = value == "1";
-                else if (value == "1") priority = true;
+                else {
+                    if (value == "1") priority = true;
+                    if (key == "call_active:") callFlags |= 1;
+                    if (key == "ecall_active:") callFlags |= 2;
+                    if (key == "soc_call_active:") callFlags |= 4;
+                    if (key == "bt_headset_active:") callFlags |= 8;
+                }
             }
         } else if (!name.empty()) {
             if (key == "owner:") owner = value;
@@ -183,7 +192,7 @@ MediaRoute::Snapshot MediaRoute::status() const {
     return {};
 }
 
-bool MediaRoute::acquire(const char** device) {
+bool MediaRoute::acquire(const char** device, const MusicStart& start) {
     std::lock_guard<std::mutex> lock(mutex);
     if (fault.load()) return false;
     if (users) {
@@ -197,6 +206,30 @@ bool MediaRoute::acquire(const char** device) {
     }
     if (Clock::now() < retryAfter) return false;
     auto route = status();
+    // Only a fresh main AAC stream may interrupt the native web player.
+    // The worker offers this intent once. Retries can only observe state.
+    if (nativeMixerOnly && device && route.canPause && pauseNative && start &&
+        Clock::now() >= nextPause && start()) {
+        const auto begin = Clock::now();
+        nextPause = begin + std::chrono::seconds(2);
+        const bool accepted = pauseNative();
+        const auto deadline = begin + std::chrono::milliseconds(500);
+        while (accepted && start() && Clock::now() < deadline) {
+            const auto playback = readPlayback();
+            if (playback == Playback::paused) {
+                route = status(); // verify mixer, priority flags and both player fields again
+                break;
+            }
+            if (playback != Playback::playing && playback != Playback::transitioning) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        const bool confirmed = route.state == State::web && !route.native && !fault.load() &&
+                               Clock::now() < deadline && start();
+        std::fprintf(stderr, "native media pause accepted=%d confirmed=%d elapsed_ms=%lld\n",
+                     int(accepted), int(confirmed), (long long)std::chrono::duration_cast<
+                         std::chrono::milliseconds>(Clock::now() - begin).count());
+        if (!confirmed) route = {};
+    }
     // A disappearing factory stream is normal during a source transition.
     // On the Atom mixer never treat that gap as permission to enable media.
     if ((nativeMixerOnly && route.state != State::web) ||
@@ -285,7 +318,8 @@ void MediaRoute::watch() {
         if (sharedWeb && Clock::now() < nextDump) {
             const auto playback = readPlayback();
             if (playback != Playback::paused)
-                revoke(playback == Playback::playing || playback == Playback::otherSource);
+                revoke(playback == Playback::playing || playback == Playback::transitioning ||
+                       playback == Playback::otherSource);
             continue;
         }
         auto live = status();

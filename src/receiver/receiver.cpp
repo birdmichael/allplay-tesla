@@ -772,8 +772,8 @@ struct Pump {
             }
             inputs.poll(rx);
             const auto controls = rx.controlsGeneration();
-            if (takeMusicPause(controls) && inputs.canPauseMusic() && rx.sessionActive() &&
-                !info.paused && rx.sendMediaKey(core::MediaKey::Pause, true, controls)) {
+            const bool musicControls = inputs.canPauseMusic() && rx.sessionActive() && !info.paused;
+            if (takeMusicPause(controls, musicControls) && rx.sendMediaKey(core::MediaKey::Pause, true, controls)) {
                 const bool released = rx.sendMediaKey(core::MediaKey::Pause, false, controls);
                 std::fprintf(stderr, "media source takeover: pause requested released=%d\n", int(released));
             }

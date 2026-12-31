@@ -27,8 +27,10 @@ namespace {
 // The Atom configuration routes chromium_app through ALSA's shared mixer.
 // Do not request a second mediaserver route on this system.
 const bool atomMixer = nativeMixerAvailable();
-MediaRoute cabinRoute("/var/run/audiod/audiod.sock", atomMixer ? nativePlayback : nullptr, atomMixer);
+MediaRoute cabinRoute("/var/run/audiod/audiod.sock", atomMixer ? nativePlayback : nullptr, atomMixer,
+                      atomMixer ? pauseNativePlayback : nullptr);
 std::atomic<uint64_t> controlGeneration{0};
+std::atomic<int64_t> musicControlsUntil{0};
 std::atomic<int64_t> lastOutput{0}, lastInput{0};
 int64_t audioNowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -109,14 +111,14 @@ public:
         if (active && active->route) active->route->release();
         active = nullptr;
     }
-    bool open(const Sink& sink) {
+    bool open(const Sink& sink, const MediaRoute::MusicStart& start = {}) {
         if (handle) return active == &sink && valid();
         const char* device = sink.name.c_str();
         // Enable the audiod route before attaching the ALSA client. Opening
         // the media PCM while its stream is not enabled makes audiod report
         // "awe_in_media: Broken pipe" and repump the audio graph, which can
         // stop the A2B clock and hang the UI.
-        if (sink.route && (!carAudioEnabled() || !sink.route->acquire(&device))) return false;
+        if (sink.route && (!carAudioEnabled() || !sink.route->acquire(&device, start))) return false;
         int rc = snd_pcm_open(&handle, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
         if (rc >= 0 && !std::strcmp(device, "chromium_app") &&
             snd_pcm_type(handle) != SND_PCM_TYPE_DMIX) rc = -ENODEV;
@@ -197,6 +199,7 @@ class Player {
     std::thread worker;
     uint64_t dropped = 0;
     bool music = false;
+    std::atomic<bool> mutedStart{false};
 
     // Loopback tests have no rootd. Both real sinks share the same switch.
     bool enabled() const { return !outputs.media.route || carAudioEnabled(); }
@@ -210,6 +213,9 @@ class Player {
         bool prebuffer = true;
         unsigned revision = audioRevision.load();
         int level = 100;
+        const auto session = controlGeneration.load();
+        const auto expires = Clock::now() + 1500ms;
+        bool starting = atomMixer && music && !alternate && sink->route;
         while (!stopping.load()) {
             Block block;
             {
@@ -253,7 +259,22 @@ class Player {
                 continue;
             }
             const size_t frames = block.size() / queueChannels;
-            bool opened = pcm.open(*sink);
+            MediaRoute::MusicStart start;
+            if (starting) {
+                // Ignore the AAC priming packets. A network stall, a route
+                // retry or the tail after a phone pause cannot rearm this.
+                if (std::none_of(block.begin(), block.end(), [](int16_t v) { return v > 8 || v < -8; }))
+                    continue;
+                starting = false;
+                start = [&] {
+                    bool on = false;
+                    return session && session == controlGeneration.load() && !stopping.load() &&
+                           !mutedStart.load() && Clock::now() < expires && revision == audioRevision.load() &&
+                           musicControlsUntil.load() > audioNowMs() && currentMix().gain(false, true, false) &&
+                           !(outputs.activity && outputs.activity->active()) && car_audio_read(nullptr, &on) && on;
+                };
+            }
+            bool opened = pcm.open(*sink, start);
             if (!opened && sink == &outputs.prompt) {
                 if (outputs.activity) outputs.activity->clear();
                 // Keep this prompt audible on systems missing the navigation PCM.
@@ -332,13 +353,17 @@ public:
     void start(bool aac) {
         if (outputs.media.name.empty()) return;
         music = aac;
+        mutedStart = false;
         stopping = false;
         worker = std::thread([this] { run(); });
     }
     void enqueue(Block block) {
         if (block.empty() || !worker.joinable()) return;
         if (music && !alternate && outputs.media.route) lastInput = audioNowMs();
-        if (!enabled() || !currentMix().gain(alternate, music, false)) return;
+        if (!enabled() || !currentMix().gain(alternate, music, false)) {
+            mutedStart = true;
+            return;
+        }
         // Two AAC bursts fit even if the playback thread is descheduled.
         const size_t limit = rate * queueChannels * (music ? 900 : 250) / 1000;
         std::lock_guard<std::mutex> lock(mutex);
@@ -512,12 +537,13 @@ public:
 };
 } // namespace
 
-bool takeMusicPause(uint64_t generation) {
+bool takeMusicPause(uint64_t generation, bool controlsReady) {
     if (controlGeneration.load() != generation) {
         controlGeneration = generation;
         lastOutput = lastInput = 0;
     }
-    return cabinRoute.takePause(generation) && carAudioEnabled() &&
+    musicControlsUntil = controlsReady && generation ? audioNowMs() + 250 : 0;
+    return cabinRoute.takePause(generation) && controlsReady && carAudioEnabled() &&
            currentMix().gain(false, true, false);
 }
 

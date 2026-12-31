@@ -49,20 +49,53 @@ struct Reader {
         return ok;
     }
 };
+thread_local Reader reader;
 }
 
 MediaRoute::Playback nativePlayback() {
     using Playback = MediaRoute::Playback;
-    thread_local Reader reader;
     std::string source, music, gui;
     if (!reader.get("AUDIO_audioSource", source)) return Playback::unknown;
     if (source == "1") return Playback::otherSource;
     if (source != "0" || !reader.get("MUSIC_playbackState", music) ||
         !reader.get("GUI_mediaPlaybackStatus", gui)) return Playback::unknown;
-    if (!strcasecmp(music.c_str(), "playing") || !strcasecmp(gui.c_str(), "playing"))
-        return Playback::playing;
+    const bool mediaPlaying = !strcasecmp(music.c_str(), "playing");
+    const bool guiPlaying = !strcasecmp(gui.c_str(), "playing");
+    if (mediaPlaying && guiPlaying) return Playback::playing;
+    if (mediaPlaying || guiPlaying) return Playback::transitioning;
     auto idle = [](const std::string& s) {
         return !strcasecmp(s.c_str(), "paused") || !strcasecmp(s.c_str(), "stopped");
     };
     return idle(music) && idle(gui) ? Playback::paused : Playback::unknown;
+}
+
+// Only called after a matching player snapshot on this worker. Use the
+// factory player's explicit pause action. Never toggle or auto-start it.
+bool pauseNativePlayback() {
+    if (!reader.bus || !dbus_connection_get_is_connected(reader.bus)) return false;
+    const char* service = "com.tesla.CarAssistMedia";
+    DBusMessage* msg = dbus_message_new_method_call(service, "/CarAssistMedia", service, "mediaControl");
+    if (!msg) return false;
+    dbus_message_set_auto_start(msg, FALSE);
+    const char *context = "{}", *key = "action", *action = "pause";
+    DBusMessageIter args, dict, entry, variant;
+    dbus_message_iter_init_append(msg, &args);
+    const bool built =
+        dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &context) &&
+        dbus_message_iter_open_container(&args, DBUS_TYPE_ARRAY, "{sv}", &dict) &&
+        dbus_message_iter_open_container(&dict, DBUS_TYPE_DICT_ENTRY, nullptr, &entry) &&
+        dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key) &&
+        dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s", &variant) &&
+        dbus_message_iter_append_basic(&variant, DBUS_TYPE_STRING, &action) &&
+        dbus_message_iter_close_container(&entry, &variant) &&
+        dbus_message_iter_close_container(&dict, &entry) &&
+        dbus_message_iter_close_container(&args, &dict);
+    DBusMessage* reply = built ? dbus_connection_send_with_reply_and_block(reader.bus, msg, 180, nullptr) : nullptr;
+    dbus_message_unref(msg);
+    if (!reply) return false;
+    dbus_int32_t result = -1;
+    const bool ok = dbus_message_has_signature(reply, "i") &&
+        dbus_message_get_args(reply, nullptr, DBUS_TYPE_INT32, &result, DBUS_TYPE_INVALID) && result == 0;
+    dbus_message_unref(reply);
+    return ok;
 }
