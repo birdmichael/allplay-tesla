@@ -17,7 +17,9 @@ assert display
 fd = os.memfd_create("test-frame-display")
 size = 1920 * 1080 * 2
 os.ftruncate(fd, size * 2)
-env = dict(os.environ, ALLPLAY_FRAME_FD=str(fd), ALLPLAY_VIEW_EPOCH="7",
+# This test checks the exact slot/ACK stream. Clock feedback on the same
+# pipe is asynchronous and is exercised separately by the pacing tests.
+env = dict(os.environ, ALLPLAY_FRAME_FD=str(fd), ALLPLAY_VIEW_EPOCH="7", ALLPLAY_PACING="off",
            ALLPLAY_FRAME_VERSION="2", ALLPLAY_COLOR="auto",
            ALLPLAY_PIXEL_565="1", ALLPLAY_COMPACT_PIPE="1", ALLPLAY_RAW_TIMING="1")
 args = [sys.argv[1], "--qtcar-native", "--offscreen", "--layout", "--size", "1180x1020",
@@ -55,9 +57,18 @@ with mmap.mmap(fd, size * 2) as pixels, subprocess.Popen(
         gc = c.c_void_p(x.XCreateGC(display, source, 0, None))
         x.XSetForeground(display, gc, 0x00ff00)
         x.XFillRectangle(display, source, gc, 0, 0, 1920, 1080)
-        x.XFreeGC(display, gc)
         ui.host_message(win, b"_ALLPLAY_FRAME_V1", (source, 1, 0, 1, 0))
         ui.wait_for(lambda: ui.pixel(target, 590, 510) == 0x00ff00)
+        # Switch from scaled full HD to a 1:1 crop. Include the very last
+        # visible column and a differently colored pixel in the hidden margin.
+        edge = [0xff0000, 0x0000ff] * 12
+        for i, rgb in enumerate(edge + [0xffffff]):
+            x.XSetForeground(display, gc, rgb)
+            x.XDrawPoint(display, source, gc, 1180-len(edge)+i, 510)
+        x.XFreeGC(display, gc)
+        ui.host_message(win, b"_ALLPLAY_FRAME_V1", (source, 1, 1, 1, 0))
+        ui.wait_for(lambda: ui.pixel(target, 1179, 510) == edge[-1])
+        assert [ui.pixel(target, 1180-len(edge)+i, 510) for i in range(len(edge))] == edge
         pixels[size:] = b"\x1f\0" * (size // 2)
         send(2048 + 7 * 2 + 1 | 0x10000 | 0x4000)
         ui.expect(proc, "slot 7 1")

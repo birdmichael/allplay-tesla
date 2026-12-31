@@ -192,18 +192,20 @@ int fail(const char* message) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const auto* usage = "usage: test-native-video [--wide] [--hevc] [--require-dri3] video-test.bin";
-    bool wide = false, hevc = false, requireDri = false;
+    const auto* usage = "usage: test-native-video [--wide] [--hevc] [--dual] [--require-dri3] [--require-overlap] video-test.bin";
+    bool wide = false, hevc = false, dual = false, requireDri = false, requireOverlap = false;
     for (int i = 1; i < argc - 1; ++i) {
         if (!wide && !std::strcmp(argv[i], "--wide")) wide = true;
         else if (!hevc && !std::strcmp(argv[i], "--hevc")) hevc = true;
+        else if (!dual && !std::strcmp(argv[i], "--dual")) dual = true;
         else if (!requireDri && !std::strcmp(argv[i], "--require-dri3")) requireDri = true;
+        else if (!requireOverlap && !std::strcmp(argv[i], "--require-overlap")) requireOverlap = true;
         else return fail(usage);
     }
     if (argc < 2 || argv[argc - 1][0] == '-') return fail(usage);
     const char* mode = std::getenv("ALLPLAY_RENDER");
     const bool downloadOnly = mode && !std::strcmp(mode, "download");
-    if (downloadOnly && requireDri) return fail(usage);
+    if (downloadOnly && (requireDri || requireOverlap || dual)) return fail(usage);
     const auto codec = hevc ? core::VideoCodec::HEVC : core::VideoCodec::H264;
     const auto tag = hevc ? CARPLAY_CODEC_HEVC : CARPLAY_CODEC_H264;
     const int width = wide ? 1920 : 1180, height = wide ? 1080 : 1020;
@@ -215,6 +217,7 @@ int main(int argc, char** argv) {
     if (!video.device()) return fail("no native VAAPI device");
     Target target(video, width, height);
     if (!downloadOnly && !target.open()) return fail("cannot attach unmapped 24-bit X11 target");
+    if (dual) video.prewarm(true);
     allplay::FfmpegVideoDecoder decoder;
     decoder.setHardwareDevice(video.device(), video.supportsHevc());
     if (hevc && !decoder.canDecodeHevc()) return fail("no FFmpeg VAAPI HEVC decoder");
@@ -233,6 +236,7 @@ int main(int argc, char** argv) {
         return true;
     };
     int decoded = 0, presented = 0, notified = 0, previousChanges = 0, driFrames = 0;
+    int queued = 0, filtered = 0, deferred = 0;
     std::vector<double> decodeMs, presentMs, totalMs;
     auto start = Clock::now();
     for (int i = 0; i < frames; ++i) {
@@ -256,7 +260,18 @@ int main(int argc, char** argv) {
         } else {
             if (!video.present(last.get(), true, split, 0, &timing, tag)) break;
             if (timing.dri3) ++driFrames;
-            else if (requireDri) return fail("DRI3 inactive or fell back");
+            else if (requireDri || requireOverlap) return fail("DRI3 inactive or fell back");
+            if (timing.queued) ++queued;
+            if (timing.linearChroma) ++filtered;
+            if (timing.deferred) {
+                if (!hevc || !dual || !timing.queued || i % viewerFrames < 2)
+                    return fail("unexpected second pending input");
+                ++deferred;
+            }
+            // Every viewer starts with one synchronous draw, including
+            // when the server has recycled the previous viewer's XID.
+            if (requireOverlap && timing.queued != (i % viewerFrames != 0))
+                return fail("unexpected fence handoff");
             ++presented;
         }
         auto shown = Clock::now();
@@ -277,6 +292,7 @@ int main(int argc, char** argv) {
             previousChanges = target.changed;
             if (!downloadOnly && i+1 < frames && !target.restart(i+1 == 2 * viewerFrames))
                 return fail("cannot reattach restarted viewer");
+            if (dual && i+1 < frames) video.prewarm(true);
         }
     }
 
@@ -288,6 +304,8 @@ int main(int argc, char** argv) {
                 decoded, presented, notified, target.samples, target.changed,
                 downloaded ? "ok" : "failed", copy ? copy->width : 0, copy ? copy->height : 0,
                 hevc ? "hevc" : "h264", downloads, driFrames);
+    if (!downloadOnly) std::printf("overlap_frames=%d chroma_linear=%d hevc_deferred=%d\n",
+                                  queued, filtered, deferred);
     report("decode", decodeMs);
     report(downloadOnly ? "download" : "present", presentMs);
     report(downloadOnly ? "decode_to_download" : "decode_to_notification", totalMs);

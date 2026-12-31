@@ -29,6 +29,18 @@ int main() {
     parser.feed(frame.data()+2,frame.size()-2);
     assert(parser.next(&parsed) && parsed.channel==aa::Channel::Video && parsed.payload.size()==5);
     DisplayPolicy d;
+    d.mode = 1;
+    d.last = 1000000;
+    assert(d.refineStill(3000000, false, false, false));
+    assert(!d.refineStill(2999999, false, false, false));
+    assert(!d.refineStill(3000000, true, false, false));
+    assert(!d.refineStill(3000000, false, true, false));
+    assert(!d.refineStill(3000000, false, false, true));
+    d.boostUntil = 3000001;
+    assert(!d.refineStill(3000000, false, false, false));
+    d.hidden = true;
+    assert(!d.refineStill(4000000, false, false, false));
+    d = {};
     for (int i=0;i<6;++i) d.submitted(20000*i,18000);
     d.last=100000;
     assert(d.defer(115000,false,false) && !d.defer(135000,false,false));

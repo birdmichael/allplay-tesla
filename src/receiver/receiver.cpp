@@ -402,7 +402,8 @@ struct Canvas {
                            f->colorspace == AVCOL_SPC_BT709, f->color_range == AVCOL_RANGE_JPEG);
             } else {
                 allplay_nv12_to_rgb565(pixels, width * 2, f->data[0], f->linesize[0],
-                                       f->data[1], f->linesize[1], srcW, srcH);
+                                       f->data[1], f->linesize[1], srcW, srcH,
+                                       f->colorspace == AVCOL_SPC_BT709, f->color_range == AVCOL_RANGE_JPEG);
             }
             if (!fastLogged || loggedFastSrcW != f->width || loggedFastSrcH != f->height ||
                 loggedFastOutW != width || loggedFastOutH != height) {
@@ -854,7 +855,9 @@ struct Pump {
                                           canvas.epoch >= 0 && !direct);
                 }
                 if (!defer && !wake && (fresh || redraw || Clock::now() >= refresh)) {
-                    display.last = micros(Clock::now());
+                    const auto submitAt = micros(Clock::now());
+                    const bool still = direct && display.refineStill(submitAt, fresh, redraw, touch.pressed());
+                    display.last = submitAt;
                     if (page == Page::Video && (rendered != page || renderedSplit != split)) {
                         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                             Clock::now() - areas.lastRequest).count();
@@ -887,7 +890,8 @@ struct Pump {
                     const bool hardware = page == Page::Video && pic.frame->format == AV_PIX_FMT_VAAPI;
                     if (direct && !hardware) output.releaseSession();
                     NativeVideo::Timings timings{};
-                    direct = hardware && output.present(pic.frame.get(), fresh, split, arrival, &timings, pic.codec);
+                    direct = hardware && output.present(pic.frame.get(), fresh, split, arrival,
+                                                         &timings, pic.codec, still);
                     if (direct) {
                         // A direct pixmap must be re-announced after a remap.
                         refresh = Clock::now() + 2s;

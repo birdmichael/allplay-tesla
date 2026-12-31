@@ -1,4 +1,5 @@
 #pragma once
+#include "video_quality.h"
 
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
@@ -7,12 +8,12 @@ extern "C" {
 }
 
 namespace allplay {
-// One program per private ES3 context. Preserve every luma sample. Only
-// the half-resolution UV plane needs reconstruction.
+// One program per ES3 context. Keep the four-neighbor filter exclusive
+// to stationary refreshes and avoid compiling a new shader at idle.
 class Nv12Shader {
     void* library = nullptr;
-    GLint levels = -1, matrix = -1, sampling = -1;
-    int lastColor = -1, lastWidth = 0, lastHeight = 0;
+    GLint levels = -1, matrix = -1, sampling = -1, quality = -1;
+    int lastMode = -1, lastColor = -1, lastWidth = 0, lastHeight = 0;
     AVChromaLocation lastLocation = AVCHROMA_LOC_UNSPECIFIED;
 #define ALLPLAY_GL_FUNCTIONS(X) \
     X(glCreateProgram) X(glCreateShader) X(glShaderSource) X(glCompileShader) \
@@ -71,18 +72,54 @@ public:
             precision highp float;
             uniform highp sampler2D luma, chroma;
             uniform vec2 levels;
+            uniform int quality;
             uniform vec4 coeff, sampling;
             in vec2 uvPosition;
             flat in vec2 uvLimit;
             out vec4 color;
             void main() {
                 ivec2 p = ivec2(gl_FragCoord.xy);
-                float y = (texelFetch(luma, p, 0).r - levels.x) * levels.y;
+                float c = texelFetch(luma, p, 0).r;
+                float y = (c - levels.x) * levels.y;
                 vec2 uv;
                 if (sampling.z == 0.0) {
                     uv = texelFetch(chroma, p / 2, 0).rg;
+                } else if (quality == 2) {
+                    // Determine which side of each luma edge best represents
+                    // the current pixel. Never sample the phone's hidden margins.
+                    ivec2 end = ivec2(sampling.zw) - 1;
+                    float l = texelFetch(luma, ivec2(max(p.x-1,0), p.y), 0).r;
+                    float r = texelFetch(luma, ivec2(min(p.x+1,end.x), p.y), 0).r;
+                    float t = texelFetch(luma, ivec2(p.x, max(p.y-1,0)), 0).r;
+                    float b = texelFetch(luma, ivec2(p.x, min(p.y+1,end.y)), 0).r;
+                    vec2 diff = abs(vec2(l,t)-c) - abs(vec2(r,b)-c);
+                    vec2 strength = clamp((abs(diff)-0.075)*5.0, 0.0, 1.0);
+                    // Move at most 75% of the distance to the nearer sample.
+                    // Co-sited components remain exact for all six locations.
+                    vec2 phase = fract((gl_FragCoord.xy + sampling.xy - 1.0)*0.5);
+                    vec2 shift = 0.75 * sign(diff) * strength * min(phase, 1.0-phase);
+                    vec2 pos = uvPosition + shift / vec2(textureSize(chroma, 0));
+                    uv = texture(chroma, min(pos, uvLimit)).rg;
+
+                    // Limit contrast recovery to five luma codes and the local
+                    // range. Flat fills, smooth gradients and extrema stay put.
+                    float lo = min(min(l,r), min(t,b));
+                    float hi = max(max(l,r), max(t,b));
+                    float gain = clamp((hi-lo-0.045)*8.0, 0.0, 1.0);
+                    float delta = (c - 0.25*(l+r+t+b)) * 0.32 * gain;
+                    float lift = clamp(delta, -5.0/255.0, 5.0/255.0);
+                    y += clamp(lift, min(lo-c,0.0), max(hi-c,0.0)) * levels.y;
                 } else {
-                    uv = texture(chroma, min(uvPosition, uvLimit)).rg;
+                    vec2 pos = uvPosition;
+                    if (quality == 1) {
+                        // Only left-sited odd columns lie halfway between two
+                        // samples. Move up to half a luma pixel to the right
+                        // when the current pixel is across a strong luma edge.
+                        float left = texelFetch(luma, ivec2(p.x & ~1, p.y), 0).r;
+                        float edge = clamp((abs(c-left)*levels.y-0.04)*2.0, 0.0, 0.5);
+                        pos.x += edge * (0.5 / float(textureSize(chroma, 0).x));
+                    }
+                    uv = texture(chroma, min(pos, uvLimit)).rg;
                 }
                 uv -= 128.0 / 255.0;
                 color = vec4(y + coeff.x * uv.y, y + dot(coeff.yz, uv), y + coeff.w * uv.x, 1.0);
@@ -98,7 +135,8 @@ public:
         levels = glGetUniformLocation(program, "levels");
         matrix = glGetUniformLocation(program, "coeff");
         sampling = glGetUniformLocation(program, "sampling");
-        return levels >= 0 && matrix >= 0 && sampling >= 0 && glGetError() == GL_NO_ERROR;
+        quality = glGetUniformLocation(program, "quality");
+        return quality >= 0 && levels >= 0 && matrix >= 0 && sampling >= 0 && glGetError() == GL_NO_ERROR;
     }
 
     template<class Bind>
@@ -128,7 +166,14 @@ public:
     }
 
     GLsync draw(const GLuint planes[2], int w, int h, bool hd, bool full,
-                AVChromaLocation location = AVCHROMA_LOC_UNSPECIFIED) {
+                AVChromaLocation location = AVCHROMA_LOC_UNSPECIFIED,
+                VideoDetail detail = VideoDetail::Normal) {
+        const int mode = detail == VideoDetail::Still ? 2 :
+                         detail == VideoDetail::Edge && location == AVCHROMA_LOC_LEFT ? 1 : 0;
+        if (mode != lastMode) {
+            glUniform1i(quality, mode);
+            lastMode = mode;
+        }
         // Fold the UV range into the matrix once per color change.
         const int color = 2 * hd + full;
         if (color != lastColor) {
@@ -161,6 +206,15 @@ public:
         auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         glFlush();
         return glGetError() == GL_NO_ERROR ? fence : nullptr;
+    }
+    // Keep an unsignalled fence for target reuse. Consume completed or
+    // failed fences here so neither case needs a second driver call.
+    bool poll(GLsync& fence) {
+        const auto result = glClientWaitSync(fence, 0, 0);
+        if (result == GL_TIMEOUT_EXPIRED) return true;
+        glDeleteSync(fence);
+        fence = nullptr;
+        return result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED;
     }
     bool complete(GLsync fence, GLuint64 timeoutNs) {
         if (!fence) return false;

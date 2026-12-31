@@ -158,9 +158,45 @@ static void colorBudget() {
     now += 10000000;
     upload(52000);
     CHECK(!q.active(now));
+    const auto pause = now;
+    auto nearest = [&](int us) {
+        q.unfiltered(now, now + us);
+        now += 16667;
+    };
+    for (int i = 0; i < 12; ++i) nearest(11000);
+    CHECK(!q.active(now));
+    now = pause + 1000000;
+    nearest(12001);
+    for (int i = 0; i < 11; ++i) nearest(11000);
+    CHECK(!q.active(now));
+    nearest(12000);
+    CHECK(q.active(now));
+}
+
+static void detailBudget() {
+    allplay::DetailBudget b;
+    int64_t now = base, pts = 0;
+    auto frame = [&](int interval, int local, int cost = 5000) {
+        pts += interval;
+        now += local;
+        bool edge = b.motion(pts, now);
+        b.measured(now, now + cost);
+        return edge;
+    };
+    for (int i = 0; i < 100; ++i) CHECK(!frame(16667, 16667));
+    for (int i = 0; i < 6; ++i) CHECK(!frame(16667, 33333));
+    for (int i = 0; i < 6; ++i) CHECK(!frame(33333, 16667));
+    CHECK(!frame(33333, 33333));
+    CHECK(!frame(33333, 33333));
+    CHECK(frame(33333, 33333, 18000));
+    for (int i = 0; i < 30; ++i) CHECK(!frame(33333, 33333));
+    CHECK(frame(33333, 33333));
+    CHECK(!frame(16667, 16667));
+    CHECK(!b.motion(-1, now));
 }
 
 int main() {
+    detailBudget();
     colorBudget();
     interaction();
     clockAndSpikes();

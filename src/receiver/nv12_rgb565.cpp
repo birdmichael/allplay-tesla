@@ -1,12 +1,15 @@
 #include "nv12_rgb565.h"
 
+#include <algorithm>
+
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 
 void allplay_nv12_to_rgb565(uint8_t* dst, int dstStride,
                            const uint8_t* ySrc, int yStride,
-                           const uint8_t* uvSrc, int uvStride, int w, int h) {
+                           const uint8_t* uvSrc, int uvStride, int w, int h,
+                           bool bt709, bool fullRange) {
     // 16x16 per-channel ordered dithering tables recovered from the vehicle binary
     // (carplay-allplay SHA-256 f19e15d7..., .rodata dR/dG/dB).
     alignas(16) static constexpr int16_t dR[16][16] = {
@@ -63,19 +66,50 @@ void allplay_nv12_to_rgb565(uint8_t* dst, int dstStride,
         {130, 102, 155, 206, 133, 243, 215, 171, 202, 112,  54, 248,  98, 214,  41, 254},
         { 14,  48, 182,  71,  36, 146,   4, 125,  91, 222, 165,  80,   3, 148,  69, 163},
     };
+    // Q6 chroma coefficients for the same matrices and ranges as RGB888.
+    struct Matrix { int rv, gu, gv, bu; };
+    constexpr Matrix matrices[2][2] = {
+        {{102, 25, 52, 129}, {90, 22, 46, 113}},
+        {{115, 14, 34, 135}, {101, 12, 30, 119}}
+    };
+    const auto m = matrices[bt709][fullRange];
+    // Map Y to Q6 in one unsigned high multiply. Y=16 and Y=235
+    // land on black and white without washing out the last bright steps.
+    const int gain = fullRange ? 16384 : 19078; // round(255/219 * 2^14)
+    const int black = fullRange ? 0 : (16 * gain) >> 8;
+
+    // Keep fractional color until the final dither. Map [0,255] onto
+    // [0,31] or [0,63] exactly at both endpoints, with 8 fractional bits.
+    // Rounding the multiplier up guarantees white even at threshold zero.
+    constexpr int peak = 255 * 64;
+    constexpr auto scale = [](int n) { return (n * 256 * 65536 + peak - 1) / peak; };
+    constexpr int scale5 = scale(31), scale6 = scale(63);
+    auto scalar = [&](uint8_t* out, int x, int row, int y, int u, int v) {
+        const int rx = x & 15, ry = row & 15;
+        const int yy = ((y * gain) >> 8) - black;
+        auto quantize = [](int value, int multiplier, int threshold) {
+            const int fixed = (std::clamp(value, 0, 255 * 64) * multiplier) >> 16;
+            return (fixed + threshold) >> 8;
+        };
+        const int r = quantize(yy + m.rv*v, scale5, dR[ry][rx]);
+        const int g = quantize(yy - m.gu*u - m.gv*v, scale6, dG[ry][rx]);
+        const int b = quantize(yy + m.bu*u, scale5, dB[ry][rx]);
+        const auto pixel = (r << 11) | (g << 5) | b;
+        out[2*x] = uint8_t(pixel);
+        out[2*x+1] = uint8_t(pixel >> 8);
+    };
 #if defined(__SSE2__)
     const __m128i zero = _mm_setzero_si128();
-    const __m128i c16 = _mm_set1_epi16(16);
+    const __m128i offset = _mm_set1_epi16(black);
     const __m128i c128 = _mm_set1_epi16(128);
-    const __m128i cy = _mm_set1_epi16(75);
-    const __m128i crv = _mm_set1_epi16(102);
-    const __m128i cgu = _mm_set1_epi16(25);
-    const __m128i cgv = _mm_set1_epi16(52);
-    const __m128i rnd = _mm_set1_epi16(32);
-    const __m128i cbu = _mm_set1_epi16(129);
-    const __m128i maxv = _mm_set1_epi16(255);
-    const __m128i max5 = _mm_set1_epi16(31);
-    const __m128i max6 = _mm_set1_epi16(63);
+    const __m128i cy = _mm_set1_epi16(gain);
+    const __m128i crv = _mm_set1_epi16(m.rv);
+    const __m128i cgu = _mm_set1_epi16(-m.gu);
+    const __m128i cgv = _mm_set1_epi16(-m.gv);
+    const __m128i cbu = _mm_set1_epi16(m.bu);
+    const __m128i maxv = _mm_set1_epi16(peak);
+    const __m128i mul5 = _mm_set1_epi16(scale5);
+    const __m128i mul6 = _mm_set1_epi16(static_cast<short>(scale6));
 #endif
     for (int row = 0; row + 1 < h; row += 2) {
         const uint8_t* y0 = ySrc + row * yStride;
@@ -97,34 +131,23 @@ void allplay_nv12_to_rgb565(uint8_t* dst, int dstStride,
                 _mm_shufflelo_epi16(uv8, _MM_SHUFFLE(3, 3, 1, 1)), _MM_SHUFFLE(3, 3, 1, 1));
             __m128i du = _mm_sub_epi16(u, c128);
             __m128i dv = _mm_sub_epi16(v, c128);
-            // Both luma rows use the same chroma. With the rounding bias
-            // folded in, all three chroma terms fit in signed 16 bits.
-            const __m128i red = _mm_add_epi16(rnd, _mm_mullo_epi16(crv, dv));
-            const __m128i green = _mm_sub_epi16(_mm_sub_epi16(rnd, _mm_mullo_epi16(cgu, du)),
-                                                _mm_mullo_epi16(cgv, dv));
-            const __m128i blue = _mm_add_epi16(rnd, _mm_mullo_epi16(cbu, du));
+            const __m128i red = _mm_mullo_epi16(crv, dv);
+            const __m128i green = _mm_add_epi16(_mm_mullo_epi16(cgu, du), _mm_mullo_epi16(cgv, dv));
+            const __m128i blue = _mm_mullo_epi16(cbu, du);
             auto convert = [&](const uint8_t* yp, uint8_t* dp, int ry) {
-                __m128i Y = _mm_sub_epi16(
-                    _mm_unpacklo_epi8(_mm_loadl_epi64(
-                        reinterpret_cast<const __m128i*>(yp + x)), zero), c16);
-                __m128i yy = _mm_mullo_epi16(cy, Y);
-                __m128i R = _mm_srai_epi16(_mm_add_epi16(yy, red), 6);
-                __m128i G = _mm_srai_epi16(_mm_add_epi16(yy, green), 6);
-                // Only blue can exceed 32767. Saturating there gives 511
-                // after shifting, still above the 255 clip below.
-                __m128i B = _mm_srai_epi16(_mm_adds_epi16(yy, blue), 6);
-                R = _mm_min_epi16(_mm_max_epi16(R, zero), maxv);
-                G = _mm_min_epi16(_mm_max_epi16(G, zero), maxv);
-                B = _mm_min_epi16(_mm_max_epi16(B, zero), maxv);
-                __m128i tr = _mm_load_si128(reinterpret_cast<const __m128i*>(&dR[ry][rx]));
-                __m128i tg = _mm_load_si128(reinterpret_cast<const __m128i*>(&dG[ry][rx]));
-                __m128i tb = _mm_load_si128(reinterpret_cast<const __m128i*>(&dB[ry][rx]));
-                __m128i r5 = _mm_min_epi16(
-                    _mm_srli_epi16(_mm_add_epi16(_mm_slli_epi16(R, 5), tr), 8), max5);
-                __m128i g6 = _mm_min_epi16(
-                    _mm_srli_epi16(_mm_add_epi16(_mm_slli_epi16(G, 6), tg), 8), max6);
-                __m128i b5 = _mm_min_epi16(
-                    _mm_srli_epi16(_mm_add_epi16(_mm_slli_epi16(B, 5), tb), 8), max5);
+                const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(yp + x));
+                const __m128i Y = _mm_unpacklo_epi8(zero, bytes); // Y << 8
+                const __m128i yy = _mm_sub_epi16(_mm_mulhi_epu16(cy, Y), offset);
+                auto quantize = [&](const __m128i c, const __m128i multiplier, const int16_t* table) {
+                    // Saturate before clipping to avoid blue wrapping at high Y and U.
+                    const auto val = _mm_min_epi16(_mm_max_epi16(_mm_adds_epi16(yy, c), zero), maxv);
+                    const auto fixed = _mm_mulhi_epu16(val, multiplier);
+                    const auto threshold = _mm_load_si128(reinterpret_cast<const __m128i*>(table + rx));
+                    return _mm_srli_epi16(_mm_add_epi16(fixed, threshold), 8);
+                };
+                const auto r5 = quantize(red, mul5, dR[ry]);
+                const auto g6 = quantize(green, mul6, dG[ry]);
+                const auto b5 = quantize(blue, mul5, dB[ry]);
                 __m128i rgb = _mm_or_si128(
                     _mm_or_si128(_mm_slli_epi16(r5, 11), _mm_slli_epi16(g6, 5)),
                     b5);
@@ -135,58 +158,16 @@ void allplay_nv12_to_rgb565(uint8_t* dst, int dstStride,
         }
 #endif
         for (; x < w; ++x) {
-            const int rx = x & 15;
-            for (int half = 0; half < 2; ++half) {
-                const uint8_t* yp = half ? y1 : y0;
-                uint8_t* dp = half ? d1 : d0;
-                const int ry = (row + half) & 15;
-                int du = uv[(x / 2) * 2] - 128;
-                int dv = uv[(x / 2) * 2 + 1] - 128;
-                int Y = yp[x] - 16;
-                int r = (75 * Y + 102 * dv + 32) >> 6;
-                int g = (75 * Y - 25 * du - 52 * dv + 32) >> 6;
-                int b = (75 * Y + 129 * du + 32) >> 6;
-                r = r < 0 ? 0 : (r > 255 ? 255 : r);
-                g = g < 0 ? 0 : (g > 255 ? 255 : g);
-                b = b < 0 ? 0 : (b > 255 ? 255 : b);
-                int r5 = ((r << 5) + dR[ry][rx]) >> 8;
-                int g6 = ((g << 6) + dG[ry][rx]) >> 8;
-                int b5 = ((b << 5) + dB[ry][rx]) >> 8;
-                if (r5 > 31) r5 = 31;
-                if (g6 > 63) g6 = 63;
-                if (b5 > 31) b5 = 31;
-                uint16_t p = uint16_t((r5 << 11) | (g6 << 5) | b5);
-                dp[x * 2] = uint8_t(p);
-                dp[x * 2 + 1] = uint8_t(p >> 8);
-            }
+            const int u = uv[x & ~1] - 128, v = uv[x | 1] - 128;
+            scalar(d0, x, row, y0[x], u, v);
+            scalar(d1, x, row + 1, y1[x], u, v);
         }
     }
     if (h & 1) {
-        int row = h - 1;
-        const int ry = row & 15;
-        const uint8_t* yp = ySrc + row * yStride;
-        const uint8_t* uv = uvSrc + (row / 2) * uvStride;
-        uint8_t* dp = dst + row * dstStride;
-        for (int x = 0; x < w; ++x) {
-            const int rx = x & 15;
-            int du = uv[(x / 2) * 2] - 128;
-            int dv = uv[(x / 2) * 2 + 1] - 128;
-            int Y = yp[x] - 16;
-            int r = (75 * Y + 102 * dv + 32) >> 6;
-            int g = (75 * Y - 25 * du - 52 * dv + 32) >> 6;
-            int b = (75 * Y + 129 * du + 32) >> 6;
-            r = r < 0 ? 0 : (r > 255 ? 255 : r);
-            g = g < 0 ? 0 : (g > 255 ? 255 : g);
-            b = b < 0 ? 0 : (b > 255 ? 255 : b);
-            int r5 = ((r << 5) + dR[ry][rx]) >> 8;
-            int g6 = ((g << 6) + dG[ry][rx]) >> 8;
-            int b5 = ((b << 5) + dB[ry][rx]) >> 8;
-            if (r5 > 31) r5 = 31;
-            if (g6 > 63) g6 = 63;
-            if (b5 > 31) b5 = 31;
-            uint16_t p = uint16_t((r5 << 11) | (g6 << 5) | b5);
-            dp[x * 2] = uint8_t(p);
-            dp[x * 2 + 1] = uint8_t(p >> 8);
-        }
+        const int row = h - 1;
+        const auto* yp = ySrc + row * yStride;
+        const auto* uv = uvSrc + (row / 2) * uvStride;
+        for (int x = 0; x < w; ++x)
+            scalar(dst + row * dstStride, x, row, yp[x], uv[x & ~1] - 128, uv[x | 1] - 128);
     }
 }

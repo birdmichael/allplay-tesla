@@ -162,27 +162,51 @@ Status XSendEvent(Display *, Window win, Bool, long, XEvent *event) {
 // geometry, teardown and same-frame fallback on the mocked VA device.
 static int sessions, openedDri, draws, drawWidth, drawHeight;
 static bool canOpen = true, canDraw = true, fenceLost = false, slow = false;
-static bool filtered;
+static bool filtered, refined;
 static unsigned drawDelayUs;
+static bool awaiting = false, previousLost = false;
+static bool busy = false, pair = false, oldestLost = false;
+static int finishes = 0;
 namespace allplay {
 struct Dri3Video::State {};
 Dri3Video::Dri3Video() { ++sessions; }
-Dri3Video::~Dri3Video() { --sessions; }
+Dri3Video::~Dri3Video() { assert(!awaiting && !pair); --sessions; }
+bool Dri3Video::retireOldest() {
+    assert(pair && awaiting);
+    pair = false;
+    if (oldestLost) awaiting = false;
+    return !oldestLost;
+}
+bool Dri3Video::finish() {
+    if (!awaiting) return true;
+    pair = false;
+    awaiting = false;
+    ++finishes;
+    return !previousLost;
+}
 bool Dri3Video::open(Display*, VADisplay, unsigned long root, int w, int h, bool) {
     assert(root == 1 && w == 1920 && h == 1080);
     ++openedDri;
     return canOpen;
 }
 Dri3Video::Result Dri3Video::present(const AVFrame& f, unsigned long target, int w, int h,
-                                    bool linearChroma) {
+                                    bool linearChroma, bool overlap, VideoDetail detail, bool deferPrevious) {
+    assert(!pair);
+    pair = awaiting && deferPrevious && busy && canDraw;
+    if (!pair && awaiting && !finish()) return Result::FenceFailed;
     assert(target == 3 && f.width >= w && f.height >= h);
     filtered = linearChroma;
+    refined = detail == VideoDetail::Still;
     if (drawDelayUs) usleep(drawDelayUs);
     ++draws;
     drawWidth = w;
     drawHeight = h;
     if (fenceLost) return Result::FenceFailed;
     if (slow) usleep(35000);
+    if (canDraw && overlap) {
+        awaiting = true;
+        return pair ? Result::QueuedPair : Result::Queued;
+    }
     return canDraw ? Result::Presented : Result::ImportFailed;
 }
 }
@@ -191,6 +215,7 @@ int main() {
     unsetenv("ALLPLAY_COLOR");
     unsetenv("ALLPLAY_DRI3");
     unsetenv("ALLPLAY_CHROMA");
+    unsetenv("ALLPLAY_DRI3_OVERLAP");
     auto probe = [](const char *drm, const char *va, bool usable) {
         driver = drm;
         vendor = va;
@@ -321,6 +346,106 @@ int main() {
     assert(av_buffer_get_ref_count(pending->buf[0]) == 2);
     gpu.releaseSession();
     assert(av_buffer_get_ref_count(pending->buf[0]) == 1);
+    // Only a fixed pool and an already primed, single-output renderer
+    // may hand off one outstanding draw. Retain its exact input on failure.
+    fenceLost = false;
+    auto* pool = reinterpret_cast<AVHWFramesContext*>(pending->hw_frames_ctx->data);
+    pool->initial_pool_size = 8;
+    setenv("ALLPLAY_DRI3_OVERLAP", "0", 1);
+    assert(gpu.attach(2, 3));
+    assert(gpu.present(pending, true, false) && gpu.present(pending, true, false) && !awaiting);
+    unsetenv("ALLPLAY_DRI3_OVERLAP"); // Default automatic mode
+    assert(gpu.attach(2, 3));
+    gpu.prewarm(false);
+    pending->chroma_location = AVCHROMA_LOC_LEFT;
+    drawDelayUs = 35000; // Lazy driver initialization even after prewarm.
+    assert(gpu.present(pending, true, false, 0, &time) && time.dri3 && !time.queued && filtered);
+    drawDelayUs = 0;
+    assert(gpu.present(pending, false, false, 0, &time) && !time.queued && filtered);
+    pool->initial_pool_size = 0;
+    assert(gpu.present(pending, true, false, 0, &time) && !time.queued);
+    pool->initial_pool_size = 8;
+    assert(gpu.present(pending, true, false, 0, &time) && time.queued && awaiting);
+    assert(av_buffer_get_ref_count(pending->buf[0]) == 2);
+    assert(gpu.present(pending, true, true, 0, &time) && time.queued && finishes == 1);
+    assert(av_buffer_get_ref_count(pending->buf[0]) == 2);
+    gpu.idle();
+    assert(finishes == 2 && av_buffer_get_ref_count(pending->buf[0]) == 1);
+    gpu.prewarm(true);
+    auto heartbeat = [&] {
+        return gpu.present(pending, false, false, 0, &time, CARPLAY_CODEC_HEVC, true);
+    };
+    assert(heartbeat() && !refined);
+    assert(heartbeat() && refined && awaiting);
+    const int cached = draws;
+    assert(heartbeat() && draws == cached && !awaiting && finishes == 3);
+    assert(heartbeat() && draws == cached && !awaiting && finishes == 3);
+    assert(gpu.present(pending, true, false, 0, &time, CARPLAY_CODEC_HEVC, true));
+    assert(!refined && time.queued && draws == cached+1);
+    assert(gpu.present(pending, false, false) && !refined && !awaiting);
+    gpu.idle();
+    gpu.prewarm(true);
+    assert(gpu.present(pending, true, false) && gpu.present(pending, true, false) && awaiting);
+    AVFrame* current = av_frame_clone(pending);
+    assert(current);
+    av_buffer_unref(&current->buf[0]);
+    current->buf[0] = av_buffer_alloc(1);
+    assert(current->buf[0]);
+    previousLost = true;
+    assert(gpu.present(current, true, false, 0, &time) && !time.dri3 && !time.queued);
+    assert(finishes == 5 && av_buffer_get_ref_count(pending->buf[0]) == 2);
+    assert(av_buffer_get_ref_count(current->buf[0]) == 2);
+    gpu.detach();
+    assert(gpu.attach(2, 3) && gpu.present(&frame, true, false, 0, &time) && !time.dri3);
+    assert(av_buffer_get_ref_count(pending->buf[0]) == 2);
+    assert(av_buffer_get_ref_count(current->buf[0]) == 2);
+    gpu.releaseSession();
+    assert(av_buffer_get_ref_count(current->buf[0]) == 1);
+    assert(av_buffer_get_ref_count(pending->buf[0]) == 1);
+    previousLost = false;
+    assert(gpu.present(pending, true, false) && gpu.present(pending, true, false) && awaiting);
+    gpu.detach();
+    assert(finishes == 6 && av_buffer_get_ref_count(pending->buf[0]) == 1);
+    // A slow HEVC render may hold two *different* inputs, but only until
+    // their own target is needed. H.264 keeps the old one-fence behavior.
+    auto submit = [&](AVFrame* f, CarplayCodec codec = CARPLAY_CODEC_HEVC) {
+        return gpu.present(f, true, false, 0, &time, codec);
+    };
+    auto refs = [](AVFrame* f) { return av_buffer_get_ref_count(f->buf[0]); };
+    busy = true;
+    assert(gpu.attach(2, 3));
+    gpu.prewarm(true);
+    assert(submit(pending) && !time.queued);
+    assert(submit(pending) && time.queued && !time.deferred);
+    assert(submit(current) && time.deferred && pair && refs(pending)==2 && refs(current)==2);
+    assert(submit(pending) && time.deferred && refs(pending)==2 && refs(current)==2);
+    assert(submit(current, CARPLAY_CODEC_H264) && !time.deferred && !pair);
+    assert(refs(pending)==1 && refs(current)==2);
+    assert(submit(pending) && time.deferred && pair);
+    gpu.idle();
+    assert(!pair && refs(pending)==1 && refs(current)==1);
+    gpu.prewarm(false);
+    assert(submit(pending) && submit(current) && submit(pending) && !time.deferred);
+    gpu.idle();
+    gpu.prewarm(true);
+    assert(submit(pending) && submit(current) && submit(pending) && pair);
+    oldestLost = true;
+    const int beforeTimeout = draws;
+    assert(submit(current) && !time.dri3 && !time.deferred && draws==beforeTimeout);
+    gpu.detach();
+    assert(refs(pending)==2 && refs(current)==2);
+    gpu.releaseSession();
+    assert(refs(pending)==1 && refs(current)==1);
+    oldestLost = false;
+    assert(gpu.attach(2,3) && submit(pending) && submit(current) && submit(pending) && pair);
+    previousLost = true;
+    gpu.detach();
+    assert(refs(pending)==2 && refs(current)==2);
+    gpu.releaseSession();
+    assert(refs(pending)==1 && refs(current)==1);
+    previousLost = busy = false;
+    av_frame_free(&current);
+    unsetenv("ALLPLAY_DRI3_OVERLAP");
     av_frame_free(&pending);
     assert(!sessions);
     // Three consecutive slow submissions switch the *next* frame. A fast
@@ -342,6 +467,8 @@ int main() {
     const auto previous = openedDri;
     assert(gpu.present(&frame, true, false, 0, &time) && time.dri3 && !time.linearChroma);
     assert(!filtered && openedDri == previous);
+    assert(gpu.present(&frame, true, true, 0, &time) && time.linearChroma && filtered);
+    assert(gpu.present(&frame, true, false, 0, &time) && !time.linearChroma && !filtered);
     gpu.releaseSession();
     assert(gpu.present(&frame, true, false) && filtered);
     setenv("ALLPLAY_CHROMA", "nearest", 1);

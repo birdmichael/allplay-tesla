@@ -82,6 +82,7 @@ struct Dri3Video::State {
     PFNEGLDESTROYIMAGEKHRPROC destroyImage = nullptr;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bindImage = nullptr;
     Nv12Shader shader;
+    GLsync pending = nullptr, older = nullptr;
 
     struct Input {
         VASurfaceID id = VA_INVALID_ID;
@@ -278,35 +279,87 @@ bool Dri3Video::open(Display* x, VADisplay va, unsigned long root, int w, int h,
         return false;
     }
     if (dual && s.allocate(root, w, h, s.outputs[1])) s.count = 2;
-    std::fprintf(stderr, "AllPlay DRI3 EGL renderer=%s target=%dx%d RGB888\n", s.shader.renderer(), w, h);
+    std::fprintf(stderr, "AllPlay DRI3 EGL renderer=%s target=%dx%d RGB888 buffers=%u\n",
+                 s.shader.renderer(), w, h, s.count);
     return true;
 }
 
-Dri3Video::Result Dri3Video::present(const AVFrame& frame, unsigned long pixmap, int w, int h,
-                                    bool linearChroma) {
+bool Dri3Video::retireOldest() {
     auto& s = *state;
+    if (!s.older) return true;
+    const bool ok = s.shader.complete(s.older, 45000000);
+    s.older = nullptr;
+    if (!ok && s.pending) {
+        s.shader.complete(s.pending, 0);
+        s.pending = nullptr;
+    }
+    return ok;
+}
+
+bool Dri3Video::finish() {
+    auto& s = *state;
+    if (!s.pending) return true;
+    // Both draws are in one GL command stream. Waiting for its last fence
+    // covers all earlier writes without a second 45 ms timeout.
+    const bool ok = s.shader.complete(s.pending, 45000000);
+    s.pending = nullptr;
+    if (s.older) {
+        const bool previous = s.shader.complete(s.older, 0);
+        s.older = nullptr;
+        return ok && previous;
+    }
+    return ok;
+}
+
+Dri3Video::Result Dri3Video::present(const AVFrame& frame, unsigned long pixmap, int w, int h,
+                                    bool linearChroma, bool overlap, VideoDetail detail, bool deferPrevious) {
+    auto& s = *state;
+    if (s.older) return Result::FenceFailed;
+    // A single target cannot be overwritten while its draw is outstanding.
+    // Also drain before invalidating any views of the old decoder pool.
+    const bool alternate = s.count == 2 && overlap && s.pool &&
+                           s.pool->data == frame.hw_frames_ctx->data;
+    if (!alternate && !finish()) return Result::FenceFailed;
     const auto* planes = s.planes(frame);
-    if (!planes) return Result::ImportFailed;
-    // One in-flight draw. The caller keeps the decoder surface alive until
-    // the fence signals, and the viewer only sees a complete 24-bit copy.
-    // Alternate output targets so the next draw need not overwrite the
-    // dma-buf still being read by the X server. Never queue decoder frames.
+    if (!planes) return finish() ? Result::ImportFailed : Result::FenceFailed;
+    // On distinct targets, begin this draw before retiring the previous one.
     const auto& target = s.outputs[s.cursor++ % s.count];
     s.shader.select(target.fbo);
     auto fence = s.shader.draw(planes, w, h, frame.colorspace == AVCOL_SPC_BT709,
                                frame.color_range == AVCOL_RANGE_JPEG,
-                               linearChroma ? frame.chroma_location : AVCHROMA_LOC_UNSPECIFIED);
+                               linearChroma ? frame.chroma_location : AVCHROMA_LOC_UNSPECIFIED,
+                               s.count == 2 ? detail : VideoDetail::Normal);
+    // With two independent outputs the other target need not be writable
+    // yet. X reads remain ordered by the checked copy and i915 dependency.
+    const bool canDefer = alternate && deferPrevious && fence && s.pending;
+    const bool ok = canDefer ? s.shader.poll(s.pending) : finish();
+    if (!ok) {
+        // Drop the new sync without another blocking wait. Neither
+        // surface is recycled when the previous fence has failed.
+        if (fence) s.shader.complete(fence, 0);
+        return Result::FenceFailed;
+    }
     if (!fence) return Result::FenceFailed;
     // i915 orders the X server's read of the shared dma-buf after the
     // flushed GPU write. Queue that read before waiting on the CPU.
     // Retain the input until completion, even if the X request failed.
     const auto cookie = xcb_copy_area_checked(s.connection, target.pixmap, pixmap, s.gc,
                                               0, 0, 0, 0, w, h);
-    // Pipeline the X round-trip with the GL wait only in dual mode.
-    if (s.count == 2) xcb_flush(s.connection);
-    bool copied = s.count == 1 && s.checked(cookie);
-    const bool complete = s.shader.complete(fence, 45000000);
-    if (s.count == 2) copied = s.checked(cookie);
+    // X must accept the copy before notification. For a synchronous dual
+    // draw, allow the X round trip to overlap the current GL wait.
+    const bool checkLater = s.count == 2 && !overlap;
+    if (checkLater) xcb_flush(s.connection);
+    bool copied = !checkLater && s.checked(cookie);
+    if (copied && overlap) {
+        s.older = s.pending;
+        s.pending = fence;
+        return s.older ? Result::QueuedPair : Result::Queued;
+    }
+    // Even a rejected copy must drain both inputs before VA fallback.
+    s.older = s.pending;
+    s.pending = fence;
+    const bool complete = finish();
+    if (checkLater) copied = s.checked(cookie);
     if (!complete) return Result::FenceFailed;
     return copied ? Result::Presented : Result::CopyFailed;
 }

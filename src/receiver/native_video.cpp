@@ -9,6 +9,7 @@ extern "C" {
 #include <va/va_x11.h>
 }
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -18,6 +19,7 @@ extern "C" {
 #include <cstring>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <unistd.h>
 #include <vector>
 
@@ -113,13 +115,41 @@ struct NativeVideo::State {
     GC copy = nullptr;
     std::unique_ptr<allplay::Dri3Video> dri;
     AVFrame* stalled = nullptr;
+    AVFrame* stalledExtra = nullptr;
+    AVFrame* pending = nullptr;
+    AVFrame* spare = nullptr;
+    // A queued pair occupies both descriptors. 'spare' is then the older
+    // input, and must not be reused until its own render target is free.
+    void quarantineDraws() {
+        stalled = std::exchange(pending, nullptr);
+        stalledExtra = std::exchange(spare, nullptr);
+        tryDri = false;
+        std::fputs("AllPlay DRI3 previous fence failed, disabling DRI3 for session\n", stderr);
+    }
+    bool overlap = false, primed = false;
     bool tryDri = false, capable = false, doubleBuffer = false, raw = false;
     allplay::RetryDri retry{};
     bool enhanceChroma = true;
-    allplay::VideoQuality chromaBudget;
+    bool allowDetail = true, stillSplit = false;
+    std::array<allplay::DetailBudget, 2> detailBudget{};
+    std::array<int64_t, 2> stillRetry{};
+    VASurfaceID stillSurface = VA_INVALID_ID;
+    // A full HD stall should not suppress chroma reconstruction on a
+    // much smaller viewport. Switching back retains the original cooldown.
+    std::array<allplay::VideoQuality, 2> chromaBudget{};
     unsigned slowFrames = 0;
     VAImage readImage{};
     void* mapped = nullptr;
+    void releaseDri() {
+        if (pending && pending->buf[0] && !dri->finish()) quarantineDraws();
+        primed = false;
+        stillSurface = VA_INVALID_ID;
+        stillRetry = {};
+        detailBudget = {};
+        dri.reset();
+        av_frame_free(&pending);
+        av_frame_free(&spare);
+    }
     void releaseBacking() {
         if (copy) XFreeGC(x, copy);
         if (backing) XFreePixmap(x, backing);
@@ -142,8 +172,9 @@ struct NativeVideo::State {
     bool reported = false;
     XErrorHandler previous = nullptr;
     ~State() {
-        dri.reset();
+        releaseDri();
         av_frame_free(&stalled);
+        av_frame_free(&stalledExtra);
         av_buffer_unref(&ref);
         if (x) {
             releaseBacking();
@@ -203,7 +234,7 @@ Display* NativeVideo::parkConnection() {
 
 void NativeVideo::idle() {
     releaseReadback();
-    state->dri.reset();
+    state->releaseDri();
     state->releaseBacking();
     state->slowFrames = 0;
 }
@@ -215,27 +246,28 @@ void NativeVideo::prewarm(bool dual) {
     s.releaseBacking();
     s.dri = std::make_unique<allplay::Dri3Video>();
     if (!s.dri->open(s.x, s.va, s.root, s.width, s.height, dual)) {
-        s.dri.reset();
+        s.releaseDri();
         s.tryDri = false;
     }
 }
 
 void NativeVideo::releaseSession() {
+    state->releaseDri();
     state->retry = {};
     state->tryDri = state->capable;
     state->raw = false;
     state->releaseBacking();
     state->chromaBudget = {};
     releaseReadback();
-    state->dri.reset();
     av_frame_free(&state->stalled);
+    av_frame_free(&state->stalledExtra);
     state->slowFrames = 0;
 }
 
 void NativeVideo::detach() {
     state->chromaBudget = {};
     // Viewer restarts may occur before the decoder session has ended.
-    state->dri.reset();
+    state->releaseDri();
     state->slowFrames = 0;
     state->retry = {};
     state->raw = false;
@@ -272,7 +304,10 @@ bool NativeVideo::attach(unsigned long window, unsigned long pixmap) {
     const auto* mode = std::getenv("ALLPLAY_DRI3");
     const auto* color = std::getenv("ALLPLAY_COLOR");
     const auto* chroma = std::getenv("ALLPLAY_CHROMA");
-    s.enhanceChroma = !chroma || !std::strcmp(chroma, "auto");
+    const auto* overlap = std::getenv("ALLPLAY_DRI3_OVERLAP");
+    s.overlap = !overlap || !std::strcmp(overlap, "auto") || !std::strcmp(overlap, "1");
+    s.enhanceChroma = !chroma || !std::strcmp(chroma, "auto") || !std::strcmp(chroma, "linear");
+    s.allowDetail = !chroma || !std::strcmp(chroma, "auto");
     s.capable = s.tryDri = i965 && (!mode || !std::strcmp(mode, "auto") || !std::strcmp(mode, "1")) &&
                (!color || std::strcmp(color, "565"));
     s.firstBinding = false;
@@ -282,7 +317,7 @@ bool NativeVideo::attach(unsigned long window, unsigned long pixmap) {
 }
 
 bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
-                          int64_t arrivalUs, Timings* timings, CarplayCodec codec) {
+                          int64_t arrivalUs, Timings* timings, CarplayCodec codec, bool refineStill) {
     auto& s = *state;
     if (!s.pixmap || frame->format != AV_PIX_FMT_VAAPI || !frame->hw_frames_ctx ||
         frame->width <= 0 || frame->height <= 0 || frame->width > 8192 || frame->height > 8192)
@@ -324,51 +359,111 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
     auto status = vaSyncSurface(s.va, id);
     if (timings) {
         timings->dri3 = false;
+        timings->queued = false;
+        timings->deferred = false;
         timings->linearChroma = false;
         timings->vaSyncUs = elapsedUs();
     }
     const bool synced = status == VA_STATUS_SUCCESS;
     bool drew = false;
+    bool probeChroma = false;
     const auto* pool = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
+    auto& chroma = s.chromaBudget[split ? 1 : 0];
+    auto& budget = s.detailBudget[split ? 1 : 0];
+    auto& retry = s.stillRetry[split ? 1 : 0];
+    using allplay::VideoDetail;
+    VideoDetail detail = VideoDetail::Normal;
+    const auto before = timings ? start : Clock::now();
+    if (s.spare && s.spare->buf[0]) {
+        if (s.dri->retireOldest()) av_frame_unref(s.spare);
+        else {
+            s.quarantineDraws();
+            s.releaseDri();
+        }
+    }
     if (synced && s.tryDri && !s.stalled && pool && pool->sw_format == AV_PIX_FMT_NV12 &&
         pool->device_ctx == reinterpret_cast<AVHWDeviceContext*>(s.ref->data) &&
         width == frame->width && height == frame->height) {
-        const bool cold = !s.dri;
-        if (cold) {
+        // prewarm() creates the context, but the driver can still compile
+        // on the very first draw. Do not charge that to steady-state UV work.
+        const bool cold = !s.primed;
+        if (!s.dri) {
             s.releaseBacking();
             s.dri = std::make_unique<allplay::Dri3Video>();
-            if (!s.dri->open(s.x, s.va, s.root, s.width, s.height, s.doubleBuffer)) s.dri.reset();
+            if (!s.dri->open(s.x, s.va, s.root, s.width, s.height, s.doubleBuffer)) s.releaseDri();
         }
         // Both phone layouts start at (0,0). Don't shade the invisible
         // margins, even if the decoder continues sending full-HD frames.
         const int w = split ? CARPLAY_NARROW : width;
         const int h = split ? CARPLAY_HEIGHT : height;
-        const auto before = Clock::now();
         using Result = allplay::Dri3Video::Result;
-        const bool linear = s.enhanceChroma && frame->chroma_location > AVCHROMA_LOC_UNSPECIFIED &&
-                            frame->chroma_location < AVCHROMA_LOC_NB && s.chromaBudget.active(frameStart);
-        const auto result = s.dri ? s.dri->present(*frame, s.pixmap, w, h, linear) : Result::ImportFailed;
-        drew = result == Result::Presented;
+        const bool canFilter = s.enhanceChroma && frame->chroma_location > AVCHROMA_LOC_UNSPECIFIED &&
+                               frame->chroma_location < AVCHROMA_LOC_NB;
+        const bool linear = canFilter && chroma.active(frameStart);
+        // Only the pump's unchanged-frame heartbeat may reuse this pixmap.
+        // A fresh picture, even with a recycled surface ID, always repaints.
+        const bool enhance = !cold && linear && s.allowDetail && s.doubleBuffer;
+        const bool idle = refineStill && !fresh && enhance;
+        const bool reuse = idle && id != VA_INVALID_ID && id == s.stillSurface && split == s.stillSplit;
+        if (idle && !reuse && frameStart >= retry) detail = VideoDetail::Still;
+        if (fresh && budget.motion(frame->pts, frameStart) && enhance &&
+            frame->chroma_location == AVCHROMA_LOC_LEFT) detail = VideoDetail::Edge;
+        // Only the smooth HEVC path can keep a second ref. Never grow the
+        // decoder pool or start an additional draw without a free target.
+        bool overlap = false;
+        if (s.overlap && !cold && (fresh || detail == VideoDetail::Still) &&
+            frame->buf[0] && pool->initial_pool_size > 0) {
+            if (!s.spare) s.spare = av_frame_alloc();
+            overlap = s.spare && av_frame_ref(s.spare, frame) == 0;
+        }
+        Result result = Result::ImportFailed;
+        const bool deferPrevious = overlap && fresh && s.doubleBuffer && codec == CARPLAY_CODEC_HEVC;
+        if (s.dri) {
+            if (reuse)
+                result = s.dri->finish() ? Result::Presented : Result::FenceFailed;
+            else
+                result = s.dri->present(*frame, s.pixmap, w, h, linear, overlap, detail, deferPrevious);
+        }
+        const bool pair = result == Result::QueuedPair;
+        const bool queued = result == Result::Queued || pair;
+        if (result == Result::FenceFailed) {
+            // A lost fence may concern either draw. Pin both until session
+            // teardown even if the viewer is replaced in the meantime.
+            s.stalled = overlap ? std::exchange(s.spare, nullptr) : av_frame_clone(frame);
+            s.stalledExtra = std::exchange(s.pending, nullptr);
+            if (!s.stalled) std::swap(s.stalled, s.stalledExtra);
+        } else {
+            if (!pair && s.pending) av_frame_unref(s.pending);
+            if (queued) std::swap(s.pending, s.spare);
+            else if (overlap) av_frame_unref(s.spare);
+        }
+        drew = result == Result::Presented || queued;
+        s.primed = drew;
         if (timings) {
             timings->dri3 = drew;
+            timings->queued = queued;
+            timings->deferred = pair;
             timings->linearChroma = drew && linear;
         }
         // Ignore context startup and heartbeat redraws. Under pressure shed
         // only the optional filter before considering the existing VA fallback.
-        if (drew && linear && fresh && !cold) s.chromaBudget.begin(frameStart);
-        if (drew && !cold && Clock::now() - before > std::chrono::microseconds(33333))
+        if (drew && linear && fresh && !cold) chroma.begin(frameStart);
+        probeChroma = drew && fresh && !cold && canFilter && !linear;
+        const auto drawTime = Clock::now() - before;
+        if (!reuse) {
+            s.stillSurface = drew && detail == VideoDetail::Still ? id : VA_INVALID_ID;
+            s.stillSplit = split;
+        }
+        if (drew && !cold && !idle && drawTime > std::chrono::microseconds(33333))
             ++s.slowFrames;
         else
             s.slowFrames = 0;
         if (!drew || s.slowFrames >= 3) {
-            // On a lost fence the decoder must not recycle a surface that
-            // the GPU may still be sampling. At most one until session end.
-            if (result == Result::FenceFailed) s.stalled = av_frame_clone(frame);
             const char* reason = !s.dri ? "unavailable" : drew ? "over budget" :
                                  result == Result::FenceFailed ? "fence failed" :
                                  result == Result::CopyFailed ? "copy failed" : "NV12 import failed";
             std::fprintf(stderr, "AllPlay DRI3 %s, reverting to VAAPI for this viewer\n", reason);
-            s.dri.reset();
+            s.releaseDri();
             // Only retry performance fallback, never re-use a lost fence.
             if (drew) s.retry.backoff(nowUs());
             s.tryDri = false;
@@ -376,7 +471,7 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
         }
     }
     if (synced && !drew) {
-        s.dri.reset();
+        s.releaseDri();
         auto put = [&]() -> VAStatus {
             if (!s.viewerTarget && !s.ensureBacking(s.root)) return VA_STATUS_ERROR_ALLOCATION_FAILED;
             return vaPutSurface(s.va, id, s.viewerTarget ? s.pixmap : s.backing,
@@ -414,7 +509,13 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
                 XSendEvent(s.x, s.window, False, NoEventMask, &event);
     XSync(s.x, False);
     if (timings) timings->notifyUs = elapsedUs();
-    if (drew) s.chromaBudget.finish(asUs(timings ? start : Clock::now()), 33333);
+    if (drew) {
+        const auto end = asUs(timings ? start : Clock::now());
+        if (fresh) budget.measured(frameStart, end);
+        if (detail == VideoDetail::Still && end-frameStart > 16667) retry = end + 10000000;
+        if (probeChroma) chroma.unfiltered(frameStart, end);
+        else chroma.finish(end, 33333);
+    }
     if (!sent || errors != xErrors.load()) {
         std::fprintf(stderr, "AllPlay VAAPI pixmap unavailable (stage=%s status=%d), using raw output\n",
                      !synced ? "sync" : status != VA_STATUS_SUCCESS ? "put" : "notify", status);

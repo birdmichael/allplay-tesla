@@ -337,9 +337,16 @@ static void compose_toolbar_to(const View *v, Picture target) {
 // window has one visual format; this removes the intermediate back copy.
 static void present_video_to_target(View *v) {
     Rect r = v->fit;
-    Picture source = v->frame565_active ? v->source565 : v->source;
-    XRenderComposite(v->d, PictOpSrc, source, None, v->target,
-                     0, 0, 0, 0, r.x, r.y, r.w, r.h);
+    const Rect src = source_area(v);
+    if (v->qtcar_native && !v->frame565_active && r.w == src.w && r.h == src.h) {
+        // Both drawables are depth-24 TrueColor. Preserve single-pixel
+        // edges and skip the filtered composite at exact native size.
+        XCopyArea(v->d, v->frame, v->win, v->gc, src.x, src.y, src.w, src.h, r.x, r.y);
+    } else {
+        Picture source = v->frame565_active ? v->source565 : v->source;
+        XRenderComposite(v->d, PictOpSrc, source, None, v->target,
+                         0, 0, 0, 0, r.x, r.y, r.w, r.h);
+    }
     const int w = v->window.w, h = v->window.h;
     fill_background_to(v, v->target, 0, 0, w, r.y);
     fill_background_to(v, v->target, 0, r.y + r.h, w, h - r.y - r.h);
@@ -1724,7 +1731,8 @@ int main(int argc, char **argv) {
                  ButtonPressMask | ButtonReleaseMask | PointerMotionMask | FocusChangeMask |
                  (standalone ? VisibilityChangeMask : 0));
     v.frame = XCreatePixmap(d, v.win, v.video.w, v.video.h, 24);
-    v.gc = XCreateGC(d, v.frame, 0, NULL);
+    XGCValues copy = {.graphics_exposures = False};
+    v.gc = XCreateGC(d, v.frame, GCGraphicsExposures, &copy);
     XRenderPictFormat *fmt = XRenderFindVisualFormat(d, visual);
     if (!fmt) { fprintf(stderr, "No XRender format for this visual\n"); return 1; }
     v.source = XRenderCreatePicture(d, v.frame, fmt, 0, NULL);

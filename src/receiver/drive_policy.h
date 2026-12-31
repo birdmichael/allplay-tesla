@@ -29,6 +29,12 @@ struct DisplayPolicy {
         if (!hidden || released || now - hiddenSince < 15000000) return false;
         return released = true;
     }
+    // Reuse the existing direct-video heartbeat. A layout change also
+    // redraws an old frame, but it is latency sensitive like a new frame.
+    bool refineStill(int64_t now, bool fresh, bool redraw, bool pressed) const {
+        return mode == 1 && !hidden && !fresh && !redraw && !pressed &&
+               now >= boostUntil && last && now - last >= 2000000;
+    }
     bool defer(int64_t now, bool pressed, bool redraw) const {
         if (redraw || !last) return false;
         if (hidden) return true;

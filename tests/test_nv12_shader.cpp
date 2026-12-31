@@ -67,7 +67,8 @@ int main(int argc, char** argv) {
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT);
         auto fence = shader.draw(planes, width, height, hd, full);
-        assert(shader.complete(fence, 2000000000));
+        assert(fence && shader.poll(fence));
+        if (fence) assert(shader.complete(fence, 2000000000));
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
         assert(glGetError() == GL_NO_ERROR);
         nv12ToBgr0(bgr.data(), 4*w, y.data(), w, uv.data(), w, w, h, hd, full);
@@ -146,6 +147,74 @@ int main(int argc, char** argv) {
                     site == AVCHROMA_LOC_LEFT ? "linear" : "nearest", error / 63.);
         if (site == AVCHROMA_LOC_LEFT) assert(error <= 1);
         else assert(error >= 90);
+    }
+    // The blue stripe starts inside a chroma pair and ends at a pair
+    // boundary. Its known full-resolution color tests both edge phases.
+    std::fill(uv.begin(), uv.end(), 128);
+    std::fill(y.begin(), y.end(), 80);
+    for (int row = 0; row < h; ++row) {
+        for (int x = 31; x < 64; ++x) y[row*w+x] = 165;
+        for (int x = 0; x < 96; x += 2)
+            uv[row/2*w+x] = x >= 32 && x < 64 ? 158 : 98;
+        // Antialiased stroke beside an unmodified single-pixel line.
+        const uint8_t stroke[] = {40,40,80,198,232,232,198,80,40,40};
+        std::copy_n(stroke, 10, y.begin()+row*w+112);
+        y[row*w+140] = 235;
+    }
+    auto upload = [&] {
+        glBindTexture(GL_TEXTURE_2D, planes[0]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, y.data());
+        glBindTexture(GL_TEXTURE_2D, planes[1]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w/2, h/2, GL_RG, GL_UNSIGNED_BYTE, uv.data());
+    };
+    auto paint = [&](int mode, int width, int height) {
+        glClear(GL_COLOR_BUFFER_BIT);
+        const auto fence = shader.draw(planes, width, height, true, true,
+                                       AVCHROMA_LOC_LEFT, allplay::VideoDetail(mode));
+        assert(shader.complete(fence, 2000000000));
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        assert(glGetError() == GL_NO_ERROR);
+    };
+    upload();
+    int error[3]{};
+    std::vector<uint8_t> moving;
+    for (int mode : {0,1,2}) {
+        paint(mode,w,h);
+        if (mode == 1) moving = rgba;
+        auto blue = [&](int x) { return int(rgba[4*(w*8+x)+2]); };
+        const int bg = std::lround(80 - 30*1.8556);
+        const int fg = std::lround(165 + 30*1.8556);
+        error[mode] = std::abs(blue(31)-fg) + std::abs(blue(63)-fg);
+        assert(blue(30) == bg && blue(32) == fg && blue(62) == fg && blue(64) == bg);
+        assert(blue(139) == 80 && blue(140) == 235 && blue(141) == 80);
+        for (int x = 112; x < 122; ++x) {
+            assert(blue(x) >= 40 && blue(x) <= 232);
+            assert(std::abs(blue(x)-y[x]) <= (mode == 2 ? 5 : 0));
+        }
+        if (mode == 2) assert(blue(114) < 80 && blue(115) > 198);
+    }
+    assert(error[1] < error[0] && error[2] < error[1]);
+    std::printf("Stripe blue edge absolute error: linear=%d moving=%d still=%d\n",
+                error[0],error[1],error[2]);
+    paint(1,w,h);
+    assert(rgba == moving); // No residual detail after movement resumes.
+    // Change every hidden luma and chroma value. Even the last visible
+    // pixel must not change. Exercise a partial final chroma pair too.
+    for (int crop : {8,9}) {
+        int width = w-crop, height = h-crop;
+        paint(2,width,height);
+        const auto visible = rgba;
+        for (int row = 0; row < h; ++row) {
+            auto start = y.begin()+row*w;
+            std::fill(start+(row<height ? width : 0), start+w, 255);
+        }
+        for (int row = 0; row < h/2; ++row) {
+            auto start = uv.begin()+row*w;
+            std::fill(start+(row<(height+1)/2 ? (width+1)/2*2 : 0), start+w, 0);
+        }
+        upload();
+        paint(2,width,height);
+        assert(rgba == visible);
     }
     shader.release(planes);
     assert(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
