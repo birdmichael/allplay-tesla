@@ -130,12 +130,22 @@ static bool refresh_hotspot_info(AllPlaySettings *s, long long now) {
     return visible;
 }
 
-static void toggle(SettingsSwitch *s, const char *name) {
-    s->on = !s->on;
+static void toggle(AllPlaySettings *all, SettingsSwitch *s, const char *name) {
+    if (s->pending || s->wait_until) return;
+    bool target = !s->on;
+    if (!ask_allplay_rootd(name, target ? "on" : "off")) {
+        s->wait_until = 0;
+        s->error = "发送失败，请重试";
+        all->notice = "请求发送失败，请确认后台服务运行";
+        all->notice_until = now_ms() + 3500;
+        return;
+    }
+    s->prev_on = s->on;
+    s->on = target;
     if (!s->on) s->starting = false;
-    // Keep the standalone viewer usable without a settings backend. For a
-    // delivered request, allow rootd a short time to publish its pending bit.
-    s->wait_until = ask_allplay_rootd(name, s->on ? "on" : "off") ? now_ms() + 1000 : 0;
+    s->error = NULL;
+    // Allow rootd a short time to publish its pending bit or final state.
+    s->wait_until = now_ms() + 3000;
 }
 
 static bool sync_switch(SettingsSwitch *s, int actual, unsigned mask, unsigned bit, long long now) {
@@ -151,9 +161,41 @@ static bool sync_switch(SettingsSwitch *s, int actual, unsigned mask, unsigned b
     // the startup label across polls unless the user requests off.
     bool starting = bit == 1 && pending && actual == 0 && (!keep || s->on || s->starting);
     bool changed = s->wait_until || on != s->on || pending != s->pending || (actual < 0) != s->unknown ||
-                   starting != s->starting;
-    *s = (SettingsSwitch){.on = on, .pending = pending, .unknown = actual < 0, .starting = starting};
+                   starting != s->starting || s->error != NULL;
+    *s = (SettingsSwitch){.on = on, .prev_on = on, .pending = pending, .unknown = actual < 0,
+                          .starting = starting, .wait_until = 0, .error = NULL};
     return changed;
+}
+
+static bool expire_switch(SettingsSwitch *s, long long now) {
+    if (!s->wait_until || now < s->wait_until) return false;
+    s->on = s->prev_on;
+    s->wait_until = 0;
+    s->pending = false;
+    s->unknown = true;
+    s->error = "确认超时，请重试";
+    return true;
+}
+
+ToggleState settings_confirmed_state(const ConfirmedSwitch *c) {
+    if (c->state < 0) return TOGGLE_UNAVAILABLE;
+    if (c->wait_until) return TOGGLE_PENDING;
+    return TOGGLE_READY;
+}
+
+const char *settings_toggle_label(ToggleState state) {
+    return state == TOGGLE_PENDING ? "请稍候" : "不可用";
+}
+
+void settings_sync_hooks(AllPlaySettings *s, int geofence_hook, int ota_hook) {
+    s->geofence_hook = geofence_hook;
+    s->ota_hook = ota_hook;
+    if (geofence_hook == ALLPLAY_HOOK_FAILED && s->geofence) {
+        s->geofence = false;
+        s->geofence_error = "底层 Hook 安装失败，未生效";
+    } else if (geofence_hook == ALLPLAY_HOOK_ACTIVE) {
+        s->geofence_error = NULL;
+    }
 }
 
 // Never show an optimistic change. In particular, a transition from waiting
@@ -199,11 +241,14 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
     if (sync_confirmed(&s->sim_share, available ? next.sim_share : SIM_SHARE_UNAVAILABLE, now))
         changed = true;
     bool car_enabled = false;
-    int car_state = car_audio_read(NULL, &car_enabled) && car_enabled;
+    int car_state = car_audio_read(NULL, &car_enabled) ? (car_enabled ? 1 : 0) : -1;
     if (sync_confirmed(&s->car_audio, car_state, now)) changed = true;
     if (available) {
         if (sync_switch(&s->bluetooth, next.bluetooth, next.pending, 1, now)) changed = true;
         if (sync_switch(&s->hotspot, next.hotspot, next.pending, 2, now)) changed = true;
+    } else {
+        if (expire_switch(&s->bluetooth, now)) changed = true;
+        if (expire_switch(&s->hotspot, now)) changed = true;
     }
     if (refresh_hotspot_info(s, now)) changed = true;
     return changed;
@@ -540,8 +585,10 @@ SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long
         if (y_in_group >= 0 && y_in_group < advanced_height(s))
             return advanced_action(s, px, y_in_group);
     }
-    if (py >= FIRST_Y - ROW_H/2 && py < FIRST_Y + ROW_H/2) return SETTINGS_BLUETOOTH;
-    if (py >= FIRST_Y + ROW_H/2 && py < FIRST_Y + 3*ROW_H/2) return SETTINGS_HOTSPOT;
+    if (py >= FIRST_Y - ROW_H/2 && py < FIRST_Y + ROW_H/2)
+        return (s->bluetooth.pending || s->bluetooth.wait_until) ? SETTINGS_DISABLED : SETTINGS_BLUETOOTH;
+    if (py >= FIRST_Y + ROW_H/2 && py < FIRST_Y + 3*ROW_H/2)
+        return (s->hotspot.pending || s->hotspot.wait_until) ? SETTINGS_DISABLED : SETTINGS_HOTSPOT;
     if (py >= FIRST_Y + 3*ROW_H/2 && py < FIRST_Y + 5*ROW_H/2) return car_audio_action(s);
     if (py >= DEVICES_Y - 40 && py < DEVICES_Y + 40) {
         if (px >= SEARCH_X-SEARCH_W/2-10 && px < SEARCH_X+SEARCH_W/2+10) {
@@ -724,11 +771,11 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
     case SETTINGS_STATS: s->show_stats = !s->show_stats; break;
     case SETTINGS_BLUETOOTH:
         end_search(s, true);
-        toggle(&s->bluetooth, "bluetooth");
+        toggle(s, &s->bluetooth, "bluetooth");
         break;
     case SETTINGS_HOTSPOT:
         settings_clear_hotspot_info(s);
-        toggle(&s->hotspot, "hotspot");
+        toggle(s, &s->hotspot, "hotspot");
         break;
     case SETTINGS_FIXED_SIZE:
     case SETTINGS_AUTO_RESTORE:
@@ -741,9 +788,11 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
             --s->restore_seconds;
         if (action == SETTINGS_DELAY_INCREASE && s->restore_seconds < ALLPLAY_RESTORE_MAX_SECONDS)
             ++s->restore_seconds;
+        drive_save_options(s);
         break;
     case SETTINGS_GEOFENCE:
         if (!s->native || !s->open || searching(s) || s->confirm_id[0]) break;
+        s->geofence_error = NULL;
         s->geofence = !s->geofence;
         break;
     case SETTINGS_CAR_AUDIO_ON:
@@ -1020,6 +1069,11 @@ static void car_audio_row(cairo_t *c, const AllPlaySettings *s) {
     cairo_restore(c);
     label(c, "蓝牙连接时，音频在车机播放", 188, y - 18, 30, true, INK);
     label(c, "关闭后投屏保持连接，车机不播放声音", 188, y + 23, 22, false, SECONDARY);
+    if (s->car_audio.state < 0) {
+        color(c, MUTED);
+        carplay_label(c, "不可用", SWITCH_X, y - 14, 22, false);
+        return;
+    }
     if (s->car_audio.wait_until)
         label(c, "切换中", SWITCH_X - 178, y - 14, 22, false, SECONDARY);
     else if (s->car_audio.error)
@@ -1256,7 +1310,9 @@ static void draw_geofence(cairo_t *c, const AllPlaySettings *s, int y) {
     cairo_stroke(c);
     cairo_restore(c);
     label(c, "解除服务模式地理围栏", 188, y, 30, true, INK);
-    draw_switch(c, y, s->geofence);
+    if (s->geofence_error)
+        label(c, s->geofence_error, SWITCH_X - 310, y, 21, false, FAILED);
+    draw_switch(c, y, s->geofence && s->geofence_hook != ALLPLAY_HOOK_FAILED);
 }
 
 static void draw_fixed_size(cairo_t *c, const AllPlaySettings *s, int y) {

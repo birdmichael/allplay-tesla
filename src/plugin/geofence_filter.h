@@ -1,4 +1,5 @@
 #pragma once
+#include "layout_protocol.h"
 #include <cstdint>
 
 namespace allplay {
@@ -12,9 +13,11 @@ public:
     GeofenceFilter &operator=(const GeofenceFilter &) = delete;
     ~GeofenceFilter();
     void sync(bool enabled);
+    int status() const { return hookStatus; }
 
 private:
     const std::uintptr_t gui;
     bool requested = false;
+    int hookStatus = ALLPLAY_HOOK_INACTIVE;
 };
 } // namespace allplay

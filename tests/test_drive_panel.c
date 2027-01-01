@@ -228,15 +228,94 @@ int main(void) {
     s.layout_flags=ALLPLAY_CONTROLS;
     assert(settings_hit(&s,1180,1020,1050,518+offset)==SETTINGS_DISABLED);
     assert(settings_hit(&s,1920,1040,157,418)==SETTINGS_TAB+PANEL_SOUND);
-    assert(settings_hit(&s,1180,1020,1040,400+offset)==SETTINGS_CAR_AUDIO_ON);
+    // Bug #5: missing car-audio snapshot reports unavailable (-1 -> SETTINGS_DISABLED).
+    assert(s.car_audio.state==-1);
+    assert(settings_confirmed_state(&s.car_audio)==TOGGLE_UNAVAILABLE);
+    assert(!strcmp(settings_toggle_label(TOGGLE_UNAVAILABLE),"不可用"));
+    assert(!strcmp(settings_toggle_label(TOGGLE_PENDING),"请稍候"));
+    assert(settings_hit(&s,1180,1020,1040,400+offset)==SETTINGS_DISABLED);
     AllPlaySettings audio_panel={.native=true,.open=true,.quick=true,.drive=fd,.tab=PANEL_HOME};
-    assert(car_audio_publish(NULL,true));
+    assert(car_audio_publish(NULL,false));
     settings_refresh(&audio_panel);
-    assert(settings_hit(&audio_panel,1180,1020,1040,400+offset)==SETTINGS_CAR_AUDIO_OFF);
+    assert(audio_panel.car_audio.state==0 && settings_confirmed_state(&audio_panel.car_audio)==TOGGLE_READY);
+    assert(settings_hit(&audio_panel,1180,1020,1040,400+offset)==SETTINGS_CAR_AUDIO_ON);
+    assert(car_audio_publish(NULL,true));
+    audio_panel.next_refresh=0;
+    settings_refresh(&audio_panel);
+    assert(audio_panel.car_audio.state==1 && settings_hit(&audio_panel,1180,1020,1040,400+offset)==SETTINGS_CAR_AUDIO_OFF);
+    // Bug #1: pending switch reports TOGGLE_PENDING ("请稍候"), not unavailable.
+    audio_panel.car_audio.wait_until=999999999999LL;
+    assert(settings_confirmed_state(&audio_panel.car_audio)==TOGGLE_PENDING);
+    assert(settings_hit(&audio_panel,1180,1020,1040,400+offset)==SETTINGS_DISABLED);
+    audio_panel.car_audio.wait_until=0;
     assert(unlink("car-audio")==0);
     audio_panel.next_refresh=0;
     settings_refresh(&audio_panel);
-    assert(settings_hit(&audio_panel,1180,1020,1040,400+offset)==SETTINGS_CAR_AUDIO_ON);
+    assert(audio_panel.car_audio.state==-1 && settings_confirmed_state(&audio_panel.car_audio)==TOGGLE_UNAVAILABLE);
+    assert(settings_hit(&audio_panel,1180,1020,1040,400+offset)==SETTINGS_DISABLED);
+    // Bug #6: Bluetooth/Hotspot refuse fake optimistic flip when rootd is offline and block clicks while pending.
+    AllPlaySettings radio_panel={.native=true,.open=true,.quick=true,.drive=fd,.tab=PANEL_PHONES};
+    assert(!setenv("ALLPLAY_ROOTD_SOCK","/tmp/nonexistent-allplay-rootd.sock",1));
+    radio_panel.bluetooth.on=false;
+    settings_activate(&radio_panel,SETTINGS_BLUETOOTH);
+    assert(!radio_panel.bluetooth.on && radio_panel.bluetooth.error!=NULL && radio_panel.notice!=NULL);
+    radio_panel.hotspot.on=true;
+    settings_activate(&radio_panel,SETTINGS_HOTSPOT);
+    assert(radio_panel.hotspot.on && radio_panel.hotspot.error!=NULL);
+    radio_panel.bluetooth.pending=true;
+    assert(settings_hit(&radio_panel,1180,1020,1040,161+offset)==SETTINGS_DISABLED);
+    radio_panel.hotspot.wait_until=999999999999LL;
+    assert(settings_hit(&radio_panel,1180,1020,1040,284+offset)==SETTINGS_DISABLED);
+    unsetenv("ALLPLAY_ROOTD_SOCK");
+    // Bug #2: PANEL_SOUND refreshes on card progress and cover art changes.
+    AllPlaySettings sound_tick={.native=true,.open=true,.quick=true,.drive=fd,.tab=PANEL_SOUND};
+    drive_init(&sound_tick);
+    d.stage=2;
+    d.cards.duration_ms=180000;
+    d.cards.elapsed_ms=10000;
+    strcpy(d.cards.title,"Track A");
+    assert(pwrite(fd,&d,sizeof d,0)==sizeof d);
+    assert(drive_tick(&sound_tick,true));
+    sound_tick.next_status=0;
+    d.cards.elapsed_ms=11000;
+    assert(pwrite(fd,&d,sizeof d,0)==sizeof d);
+    assert(drive_tick(&sound_tick,true));
+    // Bug #3: Window memory applies immediately when connected & allowed, or defers with notice.
+    AllPlaySettings width_panel={.native=true,.open=true,.quick=true,.drive=fd,.tab=PANEL_DISPLAY,
+        .layout_flags=ALLPLAY_CONTROLS|ALLPLAY_CAN_EXPAND,.profile=1};
+    width_panel.prefs.version=1;
+    settings_activate(&width_panel,SETTINGS_WIDTH+2);
+    assert(width_panel.prefs.phones[1].width==2 && width_panel.pending_width_request==ALLPLAY_EXPAND);
+    width_panel.pending_width_request=0;
+    width_panel.layout_flags=ALLPLAY_CONTROLS; // cannot expand right now
+    settings_activate(&width_panel,SETTINGS_WIDTH+2);
+    assert(width_panel.restore_width==2 && width_panel.pending_width_request==0 && width_panel.notice!=NULL);
+    // Bug #7: Display page restore/fixed_size/delay persist to options-v1.
+    width_panel.auto_restore=true;
+    width_panel.fixed_size=false;
+    width_panel.restore_seconds=ALLPLAY_RESTORE_DEFAULT_SECONDS;
+    settings_activate(&width_panel,SETTINGS_AUTO_RESTORE);
+    settings_activate(&width_panel,SETTINGS_FIXED_SIZE);
+    settings_activate(&width_panel,SETTINGS_DELAY_INCREASE);
+    assert(!width_panel.auto_restore && width_panel.fixed_size && width_panel.restore_seconds==6);
+    AllPlaySettings reloaded={0};
+    drive_init(&reloaded);
+    assert(reloaded.options_loaded && !reloaded.auto_restore && reloaded.fixed_size && reloaded.restore_seconds==6);
+    // Bug #8: Hook failure feedback reverts geofence switch and reports error; OTA hook failure is tracked.
+    width_panel.tab=PANEL_ADVANCED;
+    settings_activate(&width_panel,SETTINGS_GEOFENCE);
+    assert(width_panel.geofence);
+    settings_sync_hooks(&width_panel,ALLPLAY_HOOK_FAILED,ALLPLAY_HOOK_FAILED);
+    assert(!width_panel.geofence && width_panel.geofence_error!=NULL && width_panel.ota_hook==ALLPLAY_HOOK_FAILED);
+    render(&width_panel,"advanced-hook-failed");
+    // Bug #9: Updater busy flag disables controls and blocks heavy commands with busy notice.
+    width_panel.update_open=true;
+    width_panel.update.flags=128|16|256; // online + available + busy
+    assert(settings_hit(&width_panel,1180,1020,300,294+offset)==SETTINGS_DISABLED);
+    assert(settings_hit(&width_panel,1180,1020,1040,416+offset)==SETTINGS_DISABLED);
+    settings_activate(&width_panel,SETTINGS_CHECK);
+    assert(width_panel.notice!=NULL && strstr(width_panel.notice,"正在执行"));
+    unlink(".allplay-options-v1");
     settings_activate(&s,settings_hit(&s,1180,1020,587,215+offset));
     assert(s.tab==PANEL_PHONES);
     render(&s,"phones");
@@ -299,6 +378,7 @@ int main(void) {
     assert(next.wheel_mode==DRIVE_WHEEL_AUTO && next.prefs.phones[0].media==90);
     close(fd);
     unlink(".allplay-wheel-v1");
+    unlink(".allplay-options-v1");
     unlink(".bm-carplay-diagnostic.txt");
     unlink(".allplay-preferences-v1");
     assert(!chdir("/") && !rmdir(tmp));

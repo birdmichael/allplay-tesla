@@ -1,4 +1,5 @@
 #pragma once
+#include "layout_protocol.h"
 #include <cstdint>
 
 namespace allplay {
@@ -11,6 +12,7 @@ public:
     StagedUpdateFilter &operator=(const StagedUpdateFilter &) = delete;
     ~StagedUpdateFilter();
     void sync(bool enabled);
+    int status() const;
 
 private:
     const std::uintptr_t gui;

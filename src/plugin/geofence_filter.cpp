@@ -32,22 +32,32 @@ void GeofenceFilter::sync(bool on) {
             if (!targets.count)
                 std::fputs("[AllPlayGeofence] hook unavailable, keeping native check\n", stderr);
         }
-        if (resolvedGui != gui || !targets.count) return;
-    }
-    if (on) {
+        if (resolvedGui != gui || !targets.count) {
+            requested = true;
+            hookStatus = ALLPLAY_HOOK_FAILED;
+            return;
+        }
         if (!users) {
             if (!installAll(true)) {
                 std::fputs("[AllPlayGeofence] could not install every hook\n", stderr);
                 requested = true; // Keep the native check until the switch changes.
+                hookStatus = ALLPLAY_HOOK_FAILED;
                 return;
             }
             std::fprintf(stderr, "[AllPlayGeofence] hook enabled, bindings=%u\n", targets.count);
         }
         ++users;
         requested = true;
+        hookStatus = ALLPLAY_HOOK_ACTIVE;
     } else {
+        if (hookStatus != ALLPLAY_HOOK_ACTIVE) {
+            requested = false;
+            hookStatus = ALLPLAY_HOOK_INACTIVE;
+            return;
+        }
         if (users && --users) {
             requested = false;
+            hookStatus = ALLPLAY_HOOK_INACTIVE;
             return;
         }
         if (!installAll(false)) {
@@ -57,6 +67,7 @@ void GeofenceFilter::sync(bool on) {
         }
         std::fputs("[AllPlayGeofence] hook disabled\n", stderr);
         requested = false;
+        hookStatus = ALLPLAY_HOOK_INACTIVE;
     }
 }
 

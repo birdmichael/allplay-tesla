@@ -16,6 +16,14 @@ enum { ALLPLAY_OTA_NATIVE, ALLPLAY_OTA_MISSING, ALLPLAY_OTA_HIDDEN, ALLPLAY_OTA_
 // Viewer-owned preference. One means enable the in-process service-mode
 // geofence hook; zero or missing keeps the original QtCar check.
 #define ALLPLAY_GEOFENCE_ATOM "_ALLPLAY_GEOFENCE_V1" // [enabled]
+// Plugin-published hook status: [geofence_hook_status, ota_hook_status].
+#define ALLPLAY_HOOK_STATUS_ATOM "_ALLPLAY_HOOK_STATUS_V1"
+enum {
+    ALLPLAY_HOOK_INACTIVE = 0,
+    ALLPLAY_HOOK_ACTIVE = 1,
+    ALLPLAY_HOOK_PARTIAL = 2,
+    ALLPLAY_HOOK_FAILED = 3
+};
 enum {
     ALLPLAY_RESTORE_MIN_SECONDS = 1,
     ALLPLAY_RESTORE_MAX_SECONDS = 10,

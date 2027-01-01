@@ -42,13 +42,61 @@ static bool drive_read(const char *name, void *data, size_t size) {
     return ok;
 }
 
+typedef struct {
+    int version;
+    unsigned char auto_restore;
+    unsigned char fixed_size;
+    unsigned char restore_seconds;
+    unsigned char show_speed;
+    unsigned char assist_label;
+    unsigned char voice_recovery;
+    unsigned char atom_aec;
+    unsigned char reserved[5];
+} AllPlayOptions;
+
+void drive_save_options(AllPlaySettings *s) {
+    if (s->drive < 0) return;
+    AllPlayOptions opt = {
+        .version = 1,
+        .auto_restore = s->auto_restore ? 1 : 0,
+        .fixed_size = s->fixed_size ? 1 : 0,
+        .restore_seconds = (unsigned char)s->restore_seconds,
+    };
+    if (!drive_write("options-v1", &opt, sizeof opt)) {
+        s->notice = "选项保存失败，本次仍生效";
+        s->notice_until = now_ms() + 3500;
+    } else {
+        s->options_loaded = true;
+    }
+}
+
 void drive_init(AllPlaySettings *s) {
     s->drive = drive_fd();
     s->last_display = -1;
     s->neighbors = -1;
+    s->geofence_hook = -1;
+    s->ota_hook = -1;
+    s->auto_restore = true;
+    s->fixed_size = false;
+    s->restore_seconds = ALLPLAY_RESTORE_DEFAULT_SECONDS;
+    s->options_loaded = false;
     // Keep the byte layout of every existing phone profile intact.
     if (s->drive < 0 || !drive_read("wheel-v1",&s->wheel_mode,sizeof s->wheel_mode) ||
         s->wheel_mode >= DRIVE_WHEEL_COUNT) s->wheel_mode = DRIVE_WHEEL_AUTO;
+    if (s->drive >= 0) {
+        AllPlayOptions opt = {0};
+        if (drive_read("options-v1", &opt, sizeof opt) && opt.version == 1 &&
+            opt.auto_restore <= 1 && opt.fixed_size <= 1 &&
+            opt.restore_seconds >= ALLPLAY_RESTORE_MIN_SECONDS &&
+            opt.restore_seconds <= ALLPLAY_RESTORE_MAX_SECONDS &&
+            opt.show_speed <= 1 && opt.assist_label <= 1 &&
+            opt.voice_recovery <= 1 && opt.atom_aec <= 1) {
+            s->auto_restore = opt.auto_restore != 0;
+            s->fixed_size = opt.fixed_size != 0;
+            s->restore_seconds = opt.restore_seconds;
+            s->options_loaded = true;
+        }
+    }
     if (s->drive < 0 || !drive_read("preferences-v1",&s->prefs,sizeof s->prefs))
         s->prefs.version = 0;
     bool ok = s->prefs.version == 1 && (unsigned)s->prefs.theme <= 2 &&
@@ -75,12 +123,6 @@ static void drive_apply(AllPlaySettings *s) {
     printf("mix %d %d\ntheme %d 0\ncards %d 0\n",p->audio,p->media*101+p->prompt,s->dark,s->prefs.cards);
     printf("wheel %d 0\n",s->wheel_mode);
     s->last_display = -1;
-}
-
-void drive_size(AllPlaySettings *s, bool wide) {
-    if (!s->profile) return;
-    s->prefs.phones[s->profile].width = wide ? 2 : 1;
-    drive_save(s);
 }
 
 static int active_profile(AllPlaySettings *s) {
@@ -233,9 +275,10 @@ bool drive_tick(AllPlaySettings *s, bool hidden) {
             !!next.stamp!=!!s->live.stamp ||
             (s->tab==PANEL_DIAGNOSTICS && (next.cpu!=s->live.cpu || next.path!=s->live.path ||
              next.rss!=s->live.rss || next.slow!=s->live.slow)) ||
-            (s->tab==PANEL_HOME && (next.art!=s->live.art ||
-             memcmp(&next.cards,&s->live.cards,sizeof next.cards) ||
-             (next.stamp-next.connected_since)/60000!=(s->live.stamp-s->live.connected_since)/60000)));
+            ((s->tab==PANEL_HOME || s->tab==PANEL_SOUND) && (next.art!=s->live.art ||
+             memcmp(&next.cards,&s->live.cards,sizeof next.cards))) ||
+            (s->tab==PANEL_HOME &&
+             (next.stamp-next.connected_since)/60000!=(s->live.stamp-s->live.connected_since)/60000));
         bool apply = s->last_display < 0 || next.night != s->live.night;
         if (next.stamp) {
             if (s->observed && s->prefs.auto_open && s->live.stage != 2 && next.stage == 2 &&
@@ -261,6 +304,7 @@ bool drive_tick(AllPlaySettings *s, bool hidden) {
                 s->profile = profile;
                 changed = true;
                 s->restore_width = profile ? s->prefs.phones[profile].width : 0;
+                s->restore_width_sent = 0;
                 apply = true;
             }
         }
@@ -289,6 +333,13 @@ static void drive_action(AllPlaySettings *s, SettingsAction action) {
     }
     if (action>=SETTINGS_CHECK && action<=SETTINGS_AUTOINSTALL) {
         if (!s->update_open) return;
+        bool heavy = action == SETTINGS_CHECK || action == SETTINGS_DOWNLOAD ||
+                     action == SETTINGS_INSTALL || action == SETTINGS_ROLLBACK;
+        if ((s->update.flags & 256) && heavy) {
+            s->notice = "正在执行上一项操作，请稍候";
+            s->notice_until = now_ms() + 2500;
+            return;
+        }
         if ((action==SETTINGS_INSTALL || action==SETTINGS_ROLLBACK ||
              (action==SETTINGS_AUTOINSTALL && !(s->update.flags&4))) &&
             (s->update_confirm!=action || now_ms()>=s->notice_until)) {
@@ -315,7 +366,41 @@ static void drive_action(AllPlaySettings *s, SettingsAction action) {
     }
     if (action < SETTINGS_PERFORMANCE) s->prefs.theme=action-SETTINGS_THEME;
     else if (action < SETTINGS_WIDTH) p->performance=action-SETTINGS_PERFORMANCE;
-    else if (action < SETTINGS_MIX) p->width=action-SETTINGS_WIDTH;
+    else if (action < SETTINGS_MIX) {
+        p->width = action - SETTINGS_WIDTH;
+        s->restore_width = 0;
+        s->restore_width_sent = 0;
+        s->pending_width_request = 0;
+        if (p->width == 0) {
+            s->notice = "已改为跟随全局窗口大小";
+            s->notice_until = now_ms() + 3500;
+        } else if (!s->profile) {
+            s->notice = "已保存默认模板，新连接手机生效";
+            s->notice_until = now_ms() + 3500;
+        } else if (s->native && (s->layout_flags & ALLPLAY_CONTROLS)) {
+            bool wide = (s->layout_flags & ALLPLAY_WIDE) != 0;
+            if (p->width == 2 && !wide && (s->layout_flags & ALLPLAY_CAN_EXPAND)) {
+                s->pending_width_request = ALLPLAY_EXPAND;
+                s->notice = "窗口记忆已保存并切换为全屏";
+                s->notice_until = now_ms() + 3500;
+            } else if (p->width == 1 && wide) {
+                s->pending_width_request = ALLPLAY_SHRINK;
+                s->notice = "窗口记忆已保存并切换为分屏";
+                s->notice_until = now_ms() + 3500;
+            } else if ((p->width == 2) == wide) {
+                s->notice = "窗口记忆已保存";
+                s->notice_until = now_ms() + 3500;
+            } else {
+                s->restore_width = p->width;
+                s->notice = "下次连接或驻车生效";
+                s->notice_until = now_ms() + 3500;
+            }
+        } else {
+            s->restore_width = p->width;
+            s->notice = "下次连接或驻车生效";
+            s->notice_until = now_ms() + 3500;
+        }
+    }
     else if (action < SETTINGS_MEDIA_DOWN) p->audio=action-SETTINGS_MIX;
     else switch (action) {
     case SETTINGS_RECONNECT: case SETTINGS_PAUSE: case SETTINGS_RESUME:

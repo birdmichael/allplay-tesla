@@ -276,3 +276,51 @@ func TestParked(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandQueueAndBusyStatus(t *testing.T) {
+	busyCalls := 0
+	q := newCommandQueue(func() { busyCalls++ })
+	if !q.enqueue('c') {
+		t.Fatal("idle enqueue should succeed")
+	}
+	if got := <-q.ch; got != 'c' {
+		t.Fatalf("got %q, want 'c'", got)
+	}
+	q.setBusy(true)
+	// Heavy commands during busy should not be silently dropped; they invoke onBusy.
+	if q.enqueue('d') {
+		t.Fatal("heavy command while busy should be rejected")
+	}
+	if busyCalls != 1 {
+		t.Fatalf("busyCalls = %d, want 1", busyCalls)
+	}
+	// Setting toggles while busy are buffered until capacity, then invoke onBusy.
+	for i := 0; i < 4; i++ {
+		if !q.enqueue('a') {
+			t.Fatalf("setting enqueue %d failed", i)
+		}
+	}
+	if q.enqueue('t') {
+		t.Fatal("overflow setting enqueue should trigger onBusy")
+	}
+	if busyCalls != 2 {
+		t.Fatalf("busyCalls = %d, want 2", busyCalls)
+	}
+	for i := 0; i < 4; i++ {
+		if got := <-q.ch; got != 'a' {
+			t.Fatalf("buffered cmd %d = %q, want 'a'", i, got)
+		}
+	}
+	// Verify busy bit (256) and non-destructive busy notice formatting.
+	a := app{current: 5, State: State{Check: true}}
+	a.setBusy(true)
+	line := a.formatStatusLocked("正在执行上一项操作，请稍候")
+	if !strings.HasPrefix(line, "385 ") || !strings.Contains(line, "正在执行上一项操作，请稍候") {
+		t.Fatalf("unexpected busy status line: %q", line)
+	}
+	a.setBusy(false)
+	idleLine := a.formatStatusLocked("更新服务就绪")
+	if !strings.HasPrefix(idleLine, "129 ") {
+		t.Fatalf("unexpected idle status line: %q", idleLine)
+	}
+}

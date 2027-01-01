@@ -1475,9 +1475,37 @@ int main() {
         s.warnings = driver_alerts::ForwardCollision;
         CHECK(p.update(s, ALLPLAY_PROFILE_FULL, 3) == Action::Idle);
         CHECK(p.savedLayout()==Layout::Off);
+        CHECK(p.pendingProfileLayout()==Layout::Full);
         s.warnings = 0;
         s.gear = Gear::Drive;
         CHECK(p.update(s, ALLPLAY_ON_CONNECT, 4) == Action::Idle);
+        // Bug #3: Profile width received while in Drive is retained until Park + settled + active.
+        LayoutPolicy dp;
+        auto ds = parked();
+        ds.connected = true;
+        ds.screen = ScreenState::Ready;
+        ds.gear = Gear::Drive;
+        CHECK(dp.update(ds, ALLPLAY_PROFILE_FULL, 0) == Action::Idle);
+        CHECK(dp.pendingProfileLayout() == Layout::Full);
+        CHECK(dp.savedLayout() == Layout::Right);
+        ds.gear = Gear::Park;
+        CHECK(dp.update(ds, 0, 100) == Action::Idle);
+        CHECK(dp.pendingProfileLayout() == Layout::Off);
+        CHECK(dp.savedLayout() == Layout::Full);
+        CHECK(dp.update(ds, 0, 1000) == Action::Present);
+        // Manual expand/shrink cancels a deferred profile width.
+        LayoutPolicy mp;
+        ds.gear = Gear::Drive;
+        ds.wide = ds.presented = false;
+        CHECK(mp.update(ds, ALLPLAY_PROFILE_FULL, 0) == Action::Idle);
+        CHECK(mp.pendingProfileLayout() == Layout::Full);
+        CHECK(mp.update(ds, ALLPLAY_SHRINK, 50) == Action::Idle);
+        CHECK(mp.pendingProfileLayout() == Layout::Off);
+        // Disconnect clears pending profile width.
+        CHECK(mp.update(ds, ALLPLAY_PROFILE_FULL, 60) == Action::Idle);
+        ds.connected = false;
+        CHECK(mp.update(ds, 0, 70) == Action::Idle);
+        CHECK(mp.pendingProfileLayout() == Layout::Off);
     }
     expansionDiagnostics();
     gearDiagnostics();

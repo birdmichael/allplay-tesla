@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -51,6 +52,9 @@ type State struct {
 }
 type app struct {
 	State
+	mu              sync.Mutex
+	busy            bool
+	lastMsg         string
 	current         int
 	m               Manifest
 	ready, previous bool
@@ -67,13 +71,28 @@ func (a *app) save() error { return writeJSON("settings", a.State) }
 func (a *app) available() bool {
 	return a.m.Build > a.current && a.m.Build >= a.Highest && a.m.Build != a.Ignored
 }
-func (a *app) show(msg string) {
-
+func (a *app) setBusy(busy bool) {
+	a.mu.Lock()
+	a.busy = busy
+	a.mu.Unlock()
+}
+func (a *app) lastMessage() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.lastMsg == "" {
+		return "更新服务就绪"
+	}
+	return a.lastMsg
+}
+func (a *app) formatStatusLocked(msg string) string {
 	f := 128
 	for i, v := range []bool{a.Check, a.Download, a.Install, a.Preview, a.available(), a.ready, a.previous} {
 		if v {
 			f |= 1 << i
 		}
+	}
+	if a.busy {
+		f |= 256
 	}
 	notes := strings.Join(strings.Fields(a.m.Notes), " ")
 	if len([]rune(notes)) > 32 {
@@ -87,7 +106,20 @@ func (a *app) show(msg string) {
 	if live == runtimeDir {
 		which = "临时副本"
 	}
-	status(fmt.Sprintf("%d %d %d %s %s · %s\n%s\n", f, a.m.Build, a.Last, v, which, msg, notes))
+	return fmt.Sprintf("%d %d %d %s %s · %s\n%s\n", f, a.m.Build, a.Last, v, which, msg, notes)
+}
+func (a *app) show(msg string) {
+	a.mu.Lock()
+	a.lastMsg = msg
+	line := a.formatStatusLocked(msg)
+	a.mu.Unlock()
+	status(line)
+}
+func (a *app) showBusyNotice() {
+	a.mu.Lock()
+	line := a.formatStatusLocked("正在执行上一项操作，请稍候")
+	a.mu.Unlock()
+	status(line)
 }
 func status(s string) {
 	if e := atomic("/run/allplay-update.status", []byte(s), 0644); e != nil {
@@ -288,7 +320,7 @@ func run() error {
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	cmds := make(chan byte)
+	cmds := newCommandQueue(func() { a.showBusyNotice() })
 	if e = listen(cmds); e != nil {
 		return e
 	}
@@ -331,18 +363,24 @@ func run() error {
 	for {
 		var c byte
 		select {
-		case c = <-cmds:
+		case c = <-cmds.ch:
 		case now := <-tick.C:
 			c = a.auto(now)
 		}
 		if c == 0 {
 			continue
 		}
+		cmds.setBusy(true)
+		a.setBusy(true)
 		e = a.command(c)
 		if _, err := transaction(); !os.IsNotExist(err) {
+			cmds.setBusy(false)
+			a.setBusy(false)
 			status("0 0 0 - 已写入原安装目录，下次启动验证\n")
 			return nil
 		}
+		cmds.setBusy(false)
+		a.setBusy(false)
 		if e != nil {
 			log.Print(e)
 			msg := "操作失败，请检查安装和存储"
@@ -352,6 +390,7 @@ func run() error {
 			a.show(msg)
 			a.retry = time.Now().Add(15 * time.Minute)
 		} else {
+			a.show(a.lastMessage())
 			a.retry = time.Time{}
 		}
 	}

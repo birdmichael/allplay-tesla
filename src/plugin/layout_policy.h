@@ -80,7 +80,7 @@ class LayoutPolicy {
     static constexpr long long wakeSettleMs = 900;
     bool autoRestore = true, fixedSize = false;
     long long rightWindowMs = ALLPLAY_RESTORE_DEFAULT_SECONDS * 1000;
-    Layout restore = Layout::Off, saved = Layout::Off;
+    Layout restore = Layout::Off, saved = Layout::Off, pendingProfile = Layout::Off;
     bool camera = false, reversing = false, wantWide = false;
     driver_alerts::Mask manualWarnings = 0;
     // Timestamp of a valid toolbar request received during a transition. Keep
@@ -271,6 +271,7 @@ class LayoutPolicy {
 
 public:
     Layout savedLayout() const { return saved; }
+    Layout pendingProfileLayout() const { return pendingProfile; }
     bool fullRequestPending() const { return legacyFullRequested.has_value(); }
     bool sizeFixed() const { return fixedSize; }
 
@@ -286,7 +287,10 @@ public:
         if (fixed != fixedSize) manualWarnings = 0;
         fixedSize = fixed;
         rightWindowMs = 1000LL * seconds;
-        if (!enabled && wake.pending) cancelRestore();
+        if (!enabled) {
+            pendingProfile = Layout::Off;
+            if (wake.pending) cancelRestore();
+        }
     }
 
     // Also used when QtCar recreates the plugin on an already awake display.
@@ -337,17 +341,32 @@ public:
     }
 
     Action update(WindowState s, unsigned request, long long now) {
+        if (!s.connected) pendingProfile = Layout::Off;
+        if (request == ALLPLAY_EXPAND || request == ALLPLAY_SHRINK) pendingProfile = Layout::Off;
         // One-shot connection actions. Unlike manual toolbar requests these
         // may never dismiss a warning or displace another app.
-        if (request >= ALLPLAY_ON_CONNECT && request <= ALLPLAY_PROFILE_FULL) {
+        if (request == ALLPLAY_ON_CONNECT) {
             if (!s.connected || s.screen != ScreenState::Ready || !s.allowed || s.otherApp ||
                 s.covered || s.needsCluster() || s.gear != Gear::Park || s.assumedPark ||
                 camera || reversing || !canShowRight(s)) return Action::Idle;
-            if (request == ALLPLAY_ON_CONNECT)
-                return !s.active && !wake.pending ? Action::Select : Action::Idle;
-            if (s.active && s.settled && autoRestore)
-                resumeLayout(request == ALLPLAY_PROFILE_FULL ? Layout::Full : Layout::Right);
+            return !s.active && !wake.pending ? Action::Select : Action::Idle;
+        }
+        if (request == ALLPLAY_PROFILE_RIGHT || request == ALLPLAY_PROFILE_FULL) {
+            if (s.connected && autoRestore)
+                pendingProfile = request == ALLPLAY_PROFILE_FULL ? Layout::Full : Layout::Right;
             request = 0;
+        }
+        if (pendingProfile != Layout::Off) {
+            if (!autoRestore) {
+                pendingProfile = Layout::Off;
+            } else if (s.connected && s.screen == ScreenState::Ready && s.allowed &&
+                       !s.otherApp && !s.covered && !s.needsCluster() &&
+                       s.gear == Gear::Park && !s.assumedPark && !camera && !reversing &&
+                       canShowRight(s) && s.active && s.settled) {
+                const Layout target = pendingProfile;
+                pendingProfile = Layout::Off;
+                resumeLayout(target);
+            }
         }
         if (s.screen == ScreenState::Inactive) {
             resumeLayout(saved);

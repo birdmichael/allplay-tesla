@@ -201,8 +201,9 @@ class LayoutController final : public QObject {
     bool applying = false, refreshAfterApply = false;
     Display *d = nullptr;
     Atom request, layout, lastLayout, restoreSettings, fixedSizeSetting;
-    Atom otaSwitch, otaStatus, geofenceSwitch, viewerSelection;
+    Atom otaSwitch, otaStatus, geofenceSwitch, hookStatus, viewerSelection;
     unsigned long lastOtaStatus[5] = {~0UL};
+    unsigned long lastHookStatus[2] = {~0UL, ~0UL};
     QSize publishedSize;
     unsigned publishedFlags = 0;
     unsigned assistReturn = 0;
@@ -447,6 +448,15 @@ class LayoutController final : public QObject {
         XFlush(d);
     }
 
+    void reportHookStatus() {
+        unsigned long report[] = {unsigned(geofence.status()), unsigned(stagedUpdate.status())};
+        if (!std::memcmp(report, lastHookStatus, sizeof report)) return;
+        std::memcpy(lastHookStatus, report, sizeof report);
+        XChangeProperty(d, DefaultRootWindow(d), hookStatus, XA_CARDINAL, 32, PropModeReplace,
+                        reinterpret_cast<unsigned char *>(report), 2);
+        XFlush(d);
+    }
+
     void checkUpdatePrompt() {
         const auto now = clock.elapsed();
         if (now < nextUpdateCheck || !center ||
@@ -476,6 +486,7 @@ class LayoutController final : public QObject {
         stagedUpdate.sync(update_prompt::filterStaged(suppress, updateFlag, separateAutoSchedule));
         if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
         geofence.sync(geofenceEnabled());
+        reportHookStatus();
         // QtCar checks this flag before creating the automatic reminder.
         updateSuppression.sync(suppress.prompt);
         if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
@@ -557,6 +568,7 @@ class LayoutController final : public QObject {
         otaSwitch = XInternAtom(d, ALLPLAY_OTA_ATOM, False);
         otaStatus = XInternAtom(d, ALLPLAY_OTA_STATUS_ATOM, False);
         geofenceSwitch = XInternAtom(d, ALLPLAY_GEOFENCE_ATOM, False);
+        hookStatus = XInternAtom(d, ALLPLAY_HOOK_STATUS_ATOM, False);
         viewerSelection = XInternAtom(d, ALLPLAY_TOUCH_ATOM, False);
         lastLayout = XInternAtom(d, ALLPLAY_LAST_LAYOUT_ATOM, False);
         restoreSettings = XInternAtom(d, ALLPLAY_RESTORE_ATOM, False);
@@ -916,7 +928,12 @@ class LayoutController final : public QObject {
                 preferencesChanged = true;
             if (ev.xproperty.atom == otaStatus && ev.xproperty.state == PropertyDelete)
                 lastOtaStatus[0] = ~0UL; // Republish for a replacement viewer.
-            if (ev.xproperty.atom == geofenceSwitch) nextUpdateCheck = 0;
+            if (ev.xproperty.atom == hookStatus && ev.xproperty.state == PropertyDelete) {
+                lastHookStatus[0] = ~0UL;
+                nextUpdateCheck = 0;
+            }
+            if (ev.xproperty.atom == geofenceSwitch || ev.xproperty.atom == otaSwitch)
+                nextUpdateCheck = 0;
             if (ev.xproperty.atom == request && ev.xproperty.state == PropertyNewValue)
                 requestPending = true;
         }

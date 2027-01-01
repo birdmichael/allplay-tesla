@@ -101,7 +101,7 @@ typedef struct {
     ParkOverlay park;
     bool pacing_off;
     Atom layout_atom, request_atom, touch_atom, restore_atom, fixed_size_atom, geofence_atom;
-    Atom ota_atom, ota_status_atom;
+    Atom ota_atom, ota_status_atom, hook_status_atom;
     int64_t next_ota_read;
     unsigned long ota_report[3];
     enum { NO_CONTROL, HANDLE, LOCK, EDGE } control;
@@ -680,6 +680,25 @@ static void publish_ota_switch(View *v, int *timeout) {
     if (*timeout < 0 || wait < *timeout) *timeout = wait;
 }
 
+static bool read_hook_status(View *v) {
+    if (!v->hook_status_atom) return false;
+    unsigned long status[2];
+    if (!allplay_read_cardinals(v->d, v->hook_status_atom, status, 2)) return false;
+    const bool prev_geo = v->settings.geofence;
+    const int prev_geo_hook = v->settings.geofence_hook;
+    const int prev_ota_hook = v->settings.ota_hook;
+    const char *prev_err = v->settings.geofence_error;
+    settings_sync_hooks(&v->settings, (int)status[0], (int)status[1]);
+    if (v->geofence_atom && prev_geo && !v->settings.geofence) {
+        const unsigned long value = 0;
+        XChangeProperty(v->d, DefaultRootWindow(v->d), v->geofence_atom, XA_CARDINAL,
+                        32, PropModeReplace, (const unsigned char *)&value, 1);
+        XFlush(v->d);
+    }
+    return prev_geo != v->settings.geofence || prev_geo_hook != v->settings.geofence_hook ||
+           prev_ota_hook != v->settings.ota_hook || prev_err != v->settings.geofence_error;
+}
+
 static void log_ota_status(View *v) {
     unsigned long status[5];
     static const char *const sources[] = {"unknown", "off", "rootd", "viewer"};
@@ -1020,7 +1039,8 @@ static bool settings_touch(View *v, int phase, long x, long y) {
             monotonic_ms()-v->settings.pressed_at >= 550) hit = SETTINGS_QUICK;
         if (hit == SETTINGS_EXPAND || hit == SETTINGS_SHRINK) {
             clear_press_light(v);
-            drive_size(&v->settings, hit == SETTINGS_EXPAND);
+            v->settings.restore_width = 0;
+            v->settings.restore_width_sent = 0;
             if (v->settings.quick) {
                 settings_activate(&v->settings, SETTINGS_BACK);
                 update_overlay(v);
@@ -1040,6 +1060,11 @@ static bool settings_touch(View *v, int phase, long x, long y) {
         const unsigned seconds = v->settings.restore_seconds;
         const bool geofence = v->settings.geofence;
         settings_activate(&v->settings, hit);
+        if (v->settings.pending_width_request) {
+            unsigned long req = v->settings.pending_width_request;
+            v->settings.pending_width_request = 0;
+            if (v->qtcar_native && v->request_atom) request(v, req);
+        }
         if (v->fixed_size_atom && fixed_size != v->settings.fixed_size) {
             const unsigned long value = v->settings.fixed_size;
             XChangeProperty(v->d, DefaultRootWindow(v->d), v->fixed_size_atom, XA_CARDINAL,
@@ -1277,6 +1302,11 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 if (v->dynamic && ev.xproperty.atom == v->layout_atom) read_layout(v, false);
                 if (v->qtcar_native && ev.xproperty.atom == v->layout_atom) read_native_layout(v, false);
                 if (v->ota_status_atom && ev.xproperty.atom == v->ota_status_atom) log_ota_status(v);
+                if (v->hook_status_atom && ev.xproperty.atom == v->hook_status_atom &&
+                    read_hook_status(v) && v->mapped && v->settings.open) {
+                    update_overlay(v);
+                    present(v);
+                }
                 break;
             case Expose:
                 if (ev.xexpose.count == 0) present(v);
@@ -1426,10 +1456,18 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 request(v, ALLPLAY_ON_CONNECT);
             v->settings.launch = false;
         }
-        if (v->settings.restore_width && foreground && v->settings.auto_restore &&
-            v->settings.layout_flags & ALLPLAY_CONTROLS && !v->swap && !v->area_deadline) {
-            request(v,v->settings.restore_width == 1 ? ALLPLAY_PROFILE_RIGHT : ALLPLAY_PROFILE_FULL);
-            v->settings.restore_width = 0;
+        if (!(v->settings.layout_flags & ALLPLAY_CONTROLS))
+            v->settings.restore_width_sent = 0;
+        if (v->settings.restore_width && (v->settings.layout_flags & ALLPLAY_CONTROLS)) {
+            bool wide = (v->settings.layout_flags & ALLPLAY_WIDE) != 0;
+            if ((v->settings.restore_width == 2) == wide) {
+                v->settings.restore_width = 0;
+                v->settings.restore_width_sent = 0;
+            } else if (foreground && v->settings.auto_restore && !v->swap && !v->area_deadline &&
+                       v->settings.restore_width_sent != v->settings.restore_width) {
+                request(v, v->settings.restore_width == 1 ? ALLPLAY_PROFILE_RIGHT : ALLPLAY_PROFILE_FULL);
+                v->settings.restore_width_sent = v->settings.restore_width;
+            }
         }
         if (refresh_speed(v,monotonic_ms()) && !statusChanged && !refreshed) present(v);
         if (refreshed || (v->mapped && statusChanged) || (v->settings.open && v->settings_scrolled)) {
@@ -1838,13 +1876,23 @@ int main(int argc, char **argv) {
     if (v.qtcar_native && v.allplay) {
         v.park.atom = XInternAtom(d, PARK_FRAME_ATOM, False);
         v.fixed_size_atom = XInternAtom(d, ALLPLAY_FIXED_SIZE_ATOM, False);
-        v.settings.fixed_size = allplay_read_fixed_size(d, v.fixed_size_atom);
         v.restore_atom = XInternAtom(d, ALLPLAY_RESTORE_ATOM, False);
-        const AllPlayRestoreSettings restore = allplay_read_restore(d, v.restore_atom);
-        v.settings.auto_restore = restore.enabled;
-        v.settings.restore_seconds = restore.seconds;
+        if (v.settings.options_loaded) {
+            const unsigned long fixed_val = v.settings.fixed_size;
+            XChangeProperty(d, DefaultRootWindow(d), v.fixed_size_atom, XA_CARDINAL,
+                            32, PropModeReplace, (const unsigned char *)&fixed_val, 1);
+            const unsigned long restore_vals[] = {v.settings.auto_restore, v.settings.restore_seconds};
+            XChangeProperty(d, DefaultRootWindow(d), v.restore_atom, XA_CARDINAL,
+                            32, PropModeReplace, (const unsigned char *)restore_vals, 2);
+        } else {
+            v.settings.fixed_size = allplay_read_fixed_size(d, v.fixed_size_atom);
+            const AllPlayRestoreSettings restore = allplay_read_restore(d, v.restore_atom);
+            v.settings.auto_restore = restore.enabled;
+            v.settings.restore_seconds = restore.seconds;
+        }
         v.geofence_atom = XInternAtom(d, ALLPLAY_GEOFENCE_ATOM, False);
         v.settings.geofence = allplay_read_geofence(d, v.geofence_atom);
+        v.hook_status_atom = XInternAtom(d, ALLPLAY_HOOK_STATUS_ATOM, False);
     }
     XMapWindow(d, v.win);
     if (standalone || v.qtcar_native) {
@@ -1886,6 +1934,7 @@ int main(int argc, char **argv) {
             v.request_atom = XInternAtom(d, ALLPLAY_REQUEST_ATOM, False);
             XSelectInput(d, RootWindow(d, screen), PropertyChangeMask);
             XDeleteProperty(d, RootWindow(d, screen), v.ota_status_atom);
+            if (v.hook_status_atom) XDeleteProperty(d, RootWindow(d, screen), v.hook_status_atom);
             read_native_layout(&v, true);
         }
     }

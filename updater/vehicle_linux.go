@@ -134,7 +134,53 @@ var receiver, viewer pulse
 
 const socket = "/run/allplay-update.sock"
 
-func listen(commands chan<- byte) error {
+type commandQueue struct {
+	mu     sync.Mutex
+	busy   bool
+	ch     chan byte
+	onBusy func()
+}
+
+func newCommandQueue(onBusy func()) *commandQueue {
+	return &commandQueue{ch: make(chan byte, 4), onBusy: onBusy}
+}
+
+func (q *commandQueue) setBusy(busy bool) {
+	q.mu.Lock()
+	q.busy = busy
+	q.mu.Unlock()
+}
+
+func isSettingCommand(c byte) bool {
+	switch c {
+	case 'a', 't', 'x', 's', 'o':
+		return true
+	}
+	return false
+}
+
+func (q *commandQueue) enqueue(c byte) bool {
+	q.mu.Lock()
+	busy := q.busy
+	q.mu.Unlock()
+	if busy && !isSettingCommand(c) {
+		if q.onBusy != nil {
+			q.onBusy()
+		}
+		return false
+	}
+	select {
+	case q.ch <- c:
+		return true
+	default:
+		if q.onBusy != nil {
+			q.onBusy()
+		}
+		return false
+	}
+}
+
+func listen(commands *commandQueue) error {
 	os.Remove(socket)
 	c, e := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: socket, Net: "unixgram"})
 	if e != nil {
@@ -191,10 +237,7 @@ func listen(commands chan<- byte) error {
 			}
 			p.record(cred.Pid, b[0] == 'I')
 			if !rx && b[0] != 'V' {
-				select {
-				case commands <- b[0]:
-				default:
-				}
+				commands.enqueue(b[0])
 			}
 		}
 	}()

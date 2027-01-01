@@ -44,9 +44,12 @@ typedef enum {
     SETTINGS_DISCOVER = SETTINGS_FORGET + SETTINGS_ROWS, SETTINGS_CANCEL_SEARCH, SETTINGS_PAIR
 } SettingsAction;
 
+typedef enum { TOGGLE_READY, TOGGLE_PENDING, TOGGLE_UNAVAILABLE } ToggleState;
+
 typedef struct {
-    bool on, pending, unknown, starting;
+    bool on, prev_on, pending, unknown, starting;
     long long wait_until;
+    const char *error;
 } SettingsSwitch;
 
 typedef struct {
@@ -68,7 +71,8 @@ typedef struct {
         long long checked;
         char status[160], notes[192], version[32];
     } update;
-    int drive, last_display, profile, restore_width;
+    int drive, last_display, profile, restore_width, restore_width_sent;
+    unsigned pending_width_request;
     int last_fps;
     unsigned char wheel_mode;
     bool fps_known;
@@ -88,8 +92,10 @@ typedef struct {
             int audio, media, prompt, performance, width;
         } phones[DEVICE_LIMIT + 1];
     } prefs;
-    bool fixed_size, auto_restore, geofence;
+    bool fixed_size, auto_restore, geofence, options_loaded;
     unsigned restore_seconds;
+    int geofence_hook, ota_hook;
+    const char *geofence_error;
     int scroll_y;
     SettingsSwitch bluetooth, hotspot;
     ConfirmedSwitch va_block, sim_share, car_audio;
@@ -128,7 +134,10 @@ static inline bool settings_home_visible(const AllPlaySettings *s) {
 void drive_init(AllPlaySettings *s);
 bool drive_tick(AllPlaySettings *s, bool hidden);
 void drive_save(AllPlaySettings *s);
-void drive_size(AllPlaySettings *s, bool wide);
+void drive_save_options(AllPlaySettings *s);
+void settings_sync_hooks(AllPlaySettings *s, int geofence_hook, int ota_hook);
+ToggleState settings_confirmed_state(const ConfirmedSwitch *c);
+const char *settings_toggle_label(ToggleState state);
 void settings_place(AllPlaySettings *s, bool native, int w, int h, int video_x, int video_y, int video_h);
 bool settings_scroll(AllPlaySettings *s, int w, int h, int delta_pixels);
 SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long y);

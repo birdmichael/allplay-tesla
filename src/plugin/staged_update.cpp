@@ -106,7 +106,10 @@ void StagedUpdateFilter::sync(bool on) {
     if (requested == on) return;
     if (on) {
         resolveChecks(gui);
-        if (!gui || api.gui != gui) return;
+        if (!gui || api.gui != gui) {
+            requested = true;
+            return;
+        }
     }
     requested = on;
     if (on) {
@@ -122,7 +125,8 @@ void StagedUpdateFilter::sync(bool on) {
         // an update manager in an uninitialised host.
         if (!stagedBound || !readQtCarValue(update_prompt::available).toBool()) return;
     } else {
-        if (--users) return;
+        if (!gui || api.gui != gui) return;
+        if (!users || --users) return;
         // A check left in place by a failed detach must stay inactive even
         // when the other check is successfully enabled later.
         const bool detachPage = pageBound.exchange(false);
@@ -135,6 +139,15 @@ void StagedUpdateFilter::sync(bool on) {
     }
     // Re-evaluate current files, including a package removed while hidden.
     if (auto *manager = api.instance()) api.rescan(manager);
+}
+
+int StagedUpdateFilter::status() const {
+    if (!requested) return ALLPLAY_HOOK_INACTIVE;
+    const bool staged = stagedBound.load();
+    const bool page = pageBound.load();
+    if (staged && page) return ALLPLAY_HOOK_ACTIVE;
+    if (staged || page) return ALLPLAY_HOOK_PARTIAL;
+    return ALLPLAY_HOOK_FAILED;
 }
 
 StagedUpdateFilter::~StagedUpdateFilter() {

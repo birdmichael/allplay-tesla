@@ -155,17 +155,38 @@ static void rule(Panel *p,int y) {
     cairo_fill(p->c);
 }
 
-static void toggle_row(Panel *p,int y,const char *title,const char *sub,bool value,SettingsAction a) {
+static void toggle_row(Panel *p,int y,const char *title,const char *sub,bool value,
+                       SettingsAction a,ToggleState state) {
     int x=p->right-96;
     row_text(p,y,title,sub);
-    if (a!=SETTINGS_DISABLED) target(p,p->left,y,p->right-p->left,90,a);
+    bool disabled = a == SETTINGS_DISABLED || state != TOGGLE_READY;
+    if (!disabled) target(p,p->left,y,p->right-p->left,86,a);
     if (!p->c) return;
-    if (a==SETTINGS_DISABLED) {
-        label(p->c,sub?"请稍候":"不可用",x,y,22,false,MUTED);
+    if (disabled) {
+        label(p->c,settings_toggle_label(state),x,y,22,false,MUTED);
         return;
     }
     box(p->c,x,y,92,54,27,value?0x32bf70:p->s->dark?0x48484b:0xd9d9de);
     disc(p->c,x+(value?65:27),y,23,0xfefefe);
+}
+
+static void profile_target_label(const AllPlaySettings *s, char *out, size_t n) {
+    if (s->profile > 0) {
+        const char *phone = NULL;
+        for (size_t i = 0; i < s->devices.count; ++i) {
+            if ((s->devices.items[i].flags & DEVICE_ACTIVE) && *s->devices.items[i].name) {
+                phone = s->devices.items[i].name;
+                break;
+            }
+        }
+        char safe[96];
+        if (phone && device_copy_name(safe, sizeof safe, phone))
+            snprintf(out, n, "当前对象：%s", safe);
+        else
+            snprintf(out, n, "当前对象：当前已连接手机");
+    } else {
+        snprintf(out, n, "当前对象：默认模板（仅用于新连接手机）");
+    }
 }
 
 static void choices(Panel *p,int y,int w,int active,int count,const char *const *items,
@@ -308,9 +329,12 @@ static void playback(Panel *p,int y) {
 
 static void home_page(Panel *p) {
     const AllPlaySettings *s=p->s;
+    const char *car_sub = s->car_audio.error ? s->car_audio.error :
+        s->car_audio.state < 0 ? "音频控制服务不可用" : NULL;
     connection(p);
     panel_group(p,338,816);
-    toggle_row(p,400,"车机声音",s->car_audio.error,s->car_audio.state>0,car_audio_action(s));
+    toggle_row(p,400,"车机声音",car_sub,s->car_audio.state>0,car_audio_action(s),
+               settings_confirmed_state(&s->car_audio));
     rule(p,457);
     row_text(p,518,"窗口大小",NULL);
     if(s->layout_flags & ALLPLAY_CONTROLS)
@@ -320,7 +344,7 @@ static void home_page(Panel *p) {
     row_text(p,640,"外观",NULL);
     choices(p,640,424,s->prefs.theme,3,(const char*[]){"跟随车辆","浅色","深色"},SETTINGS_THEME);
     rule(p,701);
-    toggle_row(p,761,"连接后自动打开",NULL,s->prefs.auto_open,SETTINGS_AUTO_OPEN);
+    toggle_row(p,761,"连接后自动打开",NULL,s->prefs.auto_open,SETTINGS_AUTO_OPEN,TOGGLE_READY);
     playback(p,887);
 }
 
@@ -330,16 +354,24 @@ static void phones_page(Panel *p) {
     bool scan=searching(s), waiting=scan && s->search.requested[0];
     int l=p->left, r=p->right;
     cairo_t *c=p->c;
-    const char *bt=s->bluetooth.pending || s->bluetooth.wait_until ? "切换中" :
+    bool bt_busy = s->bluetooth.pending || s->bluetooth.wait_until != 0;
+    bool ap_busy = s->hotspot.pending || s->hotspot.wait_until != 0;
+    const char *bt = bt_busy ? "切换中" :
+        s->bluetooth.error ? s->bluetooth.error :
         s->radios.hci==HCI_MISSING ? "未检测到蓝牙设备" :
         s->bluetooth.unknown ? "状态未知" : "已配对的手机靠近时自动重连";
-    const char *ap=s->hotspot.pending || s->hotspot.wait_until ? "切换中" :
+    const char *ap = ap_busy ? "切换中" :
+        s->hotspot.error ? s->hotspot.error :
         s->hotspot.unknown ? "状态未知" : s->radios.wifi==WIFI_READY ? "热点已就绪" :
         s->radios.wifi==WIFI_MISSING ? "无可用热点设备" : "为无线投屏提供连接";
     panel_group(p,99,347);
-    toggle_row(p,161,"投屏蓝牙",bt,s->bluetooth.on,SETTINGS_BLUETOOTH);
+    toggle_row(p,161,"投屏蓝牙",bt,s->bluetooth.on,
+               bt_busy ? SETTINGS_DISABLED : SETTINGS_BLUETOOTH,
+               bt_busy ? TOGGLE_PENDING : TOGGLE_READY);
     rule(p,223);
-    toggle_row(p,284,"Wi-Fi 热点",ap,s->hotspot.on,SETTINGS_HOTSPOT);
+    toggle_row(p,284,"Wi-Fi 热点",ap,s->hotspot.on,
+               ap_busy ? SETTINGS_DISABLED : SETTINGS_HOTSPOT,
+               ap_busy ? TOGGLE_PENDING : TOGGLE_READY);
     if (c) label(c,scan?"搜索新手机":"已配对的手机",l+6,397,26,true,INK);
     if (scan || can_discover(s))
         option(p,r-176,397,176,scan?"取消搜索":"配对新手机",scan?SETTINGS_CANCEL_SEARCH:SETTINGS_DISCOVER,true);
@@ -424,9 +456,12 @@ static void volume_row(Panel *p, int y, const char *name, int value, SettingsAct
 static void sound_page(Panel *p) {
     const AllPlaySettings *s=p->s;
     const struct PhoneProfile *f=&s->prefs.phones[s->profile];
+    const char *car_sub = s->car_audio.error ? s->car_audio.error :
+        s->car_audio.state < 0 ? "音频控制服务不可用" : NULL;
     panel_group(p,99,406);
     panel_group(p,424,727);
-    toggle_row(p,154,"车机声音",s->car_audio.error,s->car_audio.state>0,car_audio_action(s));
+    toggle_row(p,154,"车机声音",car_sub,s->car_audio.state>0,car_audio_action(s),
+               settings_confirmed_state(&s->car_audio));
     rule(p,208);
     row_text(p,242,"播放模式",NULL);
     static const char *const modes[]={"全部播放","提示优先","媒体优先","静音投屏","智能混音"};
@@ -460,9 +495,9 @@ static void display_page(Panel *p) {
     row_text(p,354,"窗口记忆",NULL);
     choices(p,354,441,f->width,3,(const char*[]){"跟随全局","分屏","全屏"},SETTINGS_WIDTH);
     rule(p,420);
-    toggle_row(p,485,"上车恢复窗口",NULL,s->auto_restore,SETTINGS_AUTO_RESTORE);
+    toggle_row(p,485,"上车恢复窗口",NULL,s->auto_restore,SETTINGS_AUTO_RESTORE,TOGGLE_READY);
     rule(p,551);
-    toggle_row(p,616,"固定窗口大小","固定全屏可能遮挡原车警示",s->fixed_size,SETTINGS_FIXED_SIZE);
+    toggle_row(p,616,"固定窗口大小","固定全屏可能遮挡原车警示",s->fixed_size,SETTINGS_FIXED_SIZE,TOGGLE_READY);
     rule(p,681);
     row_text(p,750,"恢复全屏延时",NULL);
     option(p,p->right-263,750,72,"−",s->restore_seconds>ALLPLAY_RESTORE_MIN_SECONDS?SETTINGS_DELAY_DECREASE:SETTINGS_DISABLED,false);
@@ -479,15 +514,18 @@ static void hotspot_page(Panel *p) {
     cairo_t *c=p->c;
     int l=p->left,r=p->right;
     const char *status=s->sim_share.error ? s->sim_share.error :
+        s->sim_share.state < 0 ? "共享服务不可用" :
         s->sim_share.state==SIM_SHARE_ACTIVE ? "已开启，连接的设备将消耗车载流量" :
         s->sim_share.state==SIM_SHARE_WAIT_AP ? "等待热点就绪" :
         s->sim_share.state==SIM_SHARE_WAIT_CELL ? "等待蜂窝网络" :
         s->sim_share.state==SIM_SHARE_ERROR ? "共享配置异常" : "开启后，连接的设备将消耗车载流量";
     panel_group(p,99,367);
     panel_group(p,391,593);
-    toggle_row(p,163,"共享 SIM 流量",status,s->sim_share.state>0,confirmed_action(s,true));
+    toggle_row(p,163,"共享 SIM 流量",status,s->sim_share.state>0,confirmed_action(s,true),
+               settings_confirmed_state(&s->sim_share));
     rule(p,230);
-    toggle_row(p,298,"空闲时关闭共享","5 分钟未检测到连接时关闭",s->prefs.idle_share,SETTINGS_IDLE_SHARE);
+    toggle_row(p,298,"空闲时关闭共享","5 分钟未检测到连接时关闭",s->prefs.idle_share,
+               SETTINGS_IDLE_SHARE,TOGGLE_READY);
     if (c) {
         char usage[64]="等待计量",month[48],clients[32]="未知";
         snprintf(month,sizeof month,"%.1f MiB",s->prefs.month_bytes/1048576.);
@@ -522,7 +560,9 @@ static void update_page(Panel *p) {
     const AllPlaySettings *s=p->s;
     const struct UpdateDisplay *u=&s->update;
     int f=u->flags, l=p->left, w=(p->right-l-24)/3;
-    bool online=f&128, available=f&16, ready=f&32;
+    bool online=(f&128)!=0, available=(f&16)!=0, ready=(f&32)!=0, busy=(f&256)!=0;
+    ToggleState toggle_state = !online ? TOGGLE_UNAVAILABLE : busy ? TOGGLE_PENDING : TOGGLE_READY;
+    bool action_ready = online && !busy;
     char version[128], last[100]="尚未检查";
     snprintf(version,sizeof version,"当前 " ALLPLAY_VERSION);
     if(u->build>0) snprintf(version,sizeof version,"当前 " ALLPLAY_VERSION "    最新 %s (#%d)",u->version,u->build);
@@ -532,30 +572,40 @@ static void update_page(Panel *p) {
     panel_group(p,98,346);
     row_text(p,152,version,u->status[0]?u->status:"更新服务不可用，请检查完整包");
     if(p->c && u->notes[0]) label(p->c,u->notes,l+6,228,22,false,SECONDARY);
-    option(p,l,294,w,"检查更新",online?SETTINGS_CHECK:SETTINGS_DISABLED,false);
+    option(p,l,294,w,"检查更新",action_ready?SETTINGS_CHECK:SETTINGS_DISABLED,false);
     option(p,l+w+12,294,w,ready?(s->update_confirm==SETTINGS_INSTALL?"确认安装":"安装更新"):"下载更新",
-           available?(ready?SETTINGS_INSTALL:SETTINGS_DOWNLOAD):SETTINGS_DISABLED,true);
-    option(p,l+2*w+24,294,w,"忽略此版本",available?SETTINGS_IGNORE:SETTINGS_DISABLED,false);
+           action_ready&&available?(ready?SETTINGS_INSTALL:SETTINGS_DOWNLOAD):SETTINGS_DISABLED,true);
+    option(p,l+2*w+24,294,w,"忽略此版本",action_ready&&available?SETTINGS_IGNORE:SETTINGS_DISABLED,false);
     panel_group(p,364,750);
-    toggle_row(p,416,"自动检查更新",last,f&1,online?SETTINGS_AUTOCHECK:SETTINGS_DISABLED);
+    toggle_row(p,416,"自动检查更新",last,f&1,action_ready?SETTINGS_AUTOCHECK:SETTINGS_DISABLED,toggle_state);
     rule(p,464);
-    toggle_row(p,511,"自动下载更新","空闲时下载安装包",f&2,online?SETTINGS_AUTODOWNLOAD:SETTINGS_DISABLED);
+    toggle_row(p,511,"自动下载更新","空闲时下载安装包",f&2,action_ready?SETTINGS_AUTODOWNLOAD:SETTINGS_DISABLED,toggle_state);
     rule(p,559);
-    toggle_row(p,607,"自动安装更新","仅在 P 挡静止且无投屏时安装，下次启动生效",f&4,online?SETTINGS_AUTOINSTALL:SETTINGS_DISABLED);
+    toggle_row(p,607,"自动安装更新","仅在 P 挡静止且无投屏时安装，下次启动生效",f&4,action_ready?SETTINGS_AUTOINSTALL:SETTINGS_DISABLED,toggle_state);
     rule(p,655);
-    toggle_row(p,702,"体验版通道",f&8?"跟随主分支构建":"仅接收稳定版",f&8,online?SETTINGS_CHANNEL:SETTINGS_DISABLED);
-    option(p,l,812,w+60,s->update_confirm==SETTINGS_ROLLBACK?"确认回退":"回退上一版本",f&64?SETTINGS_ROLLBACK:SETTINGS_DISABLED,false);
+    toggle_row(p,702,"体验版通道",f&8?"跟随主分支构建":"仅接收稳定版",f&8,action_ready?SETTINGS_CHANNEL:SETTINGS_DISABLED,toggle_state);
+    option(p,l,812,w+60,s->update_confirm==SETTINGS_ROLLBACK?"确认回退":"回退上一版本",action_ready&&(f&64)?SETTINGS_ROLLBACK:SETTINGS_DISABLED,false);
 }
 static void advanced_page(Panel *p) {
     const AllPlaySettings *s=p->s;
     if(s->update_open) { update_page(p); return; }
+    const char *va_sub = s->va_block.error ? s->va_block.error :
+        s->va_block.state < 0 ? "屏蔽服务不可用" :
+        s->va_block.state > 0 && s->ota_hook == ALLPLAY_HOOK_FAILED ? "域名已屏蔽，但车机弹窗拦截 Hook 失败" :
+        s->va_block.state > 0 && s->ota_hook == ALLPLAY_HOOK_PARTIAL ? "域名已屏蔽，车机拦截部分生效" :
+        s->va_block.state > 0 && s->ota_hook == ALLPLAY_HOOK_ACTIVE ? "域名与车机弹窗拦截均已生效" : NULL;
+    const char *geo_sub = s->geofence_error ? s->geofence_error :
+        s->geofence && s->geofence_hook == ALLPLAY_HOOK_ACTIVE ? "底层 Hook 已生效" : NULL;
     option(p,p->right-252,590,248,"软件更新",SETTINGS_UPDATE,false);
     panel_group(p,99,492);
-    toggle_row(p,156,"导航与音乐卡片","重新连接后订阅手机提供的信息",s->prefs.cards,SETTINGS_CARDS);
+    toggle_row(p,156,"导航与音乐卡片","重新连接后订阅手机提供的信息",s->prefs.cards,SETTINGS_CARDS,TOGGLE_READY);
     rule(p,225);
-    toggle_row(p,290,"屏蔽 OTA 更新",s->va_block.error,s->va_block.state>0,confirmed_action(s,false));
+    toggle_row(p,290,"屏蔽 OTA 更新",va_sub,s->va_block.state>0,confirmed_action(s,false),
+               settings_confirmed_state(&s->va_block));
     rule(p,354);
-    toggle_row(p,422,"解除服务模式地理围栏",NULL,s->geofence,SETTINGS_GEOFENCE);
+    toggle_row(p,422,"解除服务模式地理围栏",geo_sub,
+               s->geofence && s->geofence_hook != ALLPLAY_HOOK_FAILED,
+               SETTINGS_GEOFENCE,TOGGLE_READY);
     if (p->c) {
         label(p->c,BM_CARPLAY_NAME,p->left+6,572,26,true,INK);
         label(p->c,"版本 " ALLPLAY_VERSION,p->left+6,622,23,false,SECONDARY);
@@ -586,7 +636,7 @@ static void diagnostic_page(Panel *p) {
         }
         label(p->c,"设置打开时会暂停投屏画面刷新，音频继续播放。",l+6,503,21,false,SECONDARY);
     }
-    toggle_row(p,613,"投屏时显示调试信息",NULL,s->show_stats,SETTINGS_STATS);
+    toggle_row(p,613,"投屏时显示调试信息",NULL,s->show_stats,SETTINGS_STATS,TOGGLE_READY);
     option(p,l,728,(r-l)/2-10,"恢复画面",d->stage>=2?SETTINGS_REPAIR_FRAME:SETTINGS_DISABLED,false);
     option(p,(l+r)/2+10,728,(r-l)/2-10,"恢复声音",d->stage>=2?SETTINGS_REPAIR_AUDIO:SETTINGS_DISABLED,false);
     option(p,l,819,r-l,"保存诊断报告",SETTINGS_REPORT,true);
@@ -616,6 +666,11 @@ static SettingsAction panel_layout(cairo_t *c,const AllPlaySettings *s,int w,int
             if (min<1) strcpy(duration,"刚刚连接");
             else snprintf(duration,sizeof duration,"已连接 %lld 分钟",min);
             label(c,duration,p.right-178,58,21,false,SECONDARY);
+        } else if (s->tab==PANEL_SOUND || s->tab==PANEL_DISPLAY) {
+            char target_text[160];
+            profile_target_label(s, target_text, sizeof target_text);
+            panel_text(c, target_text, p.left + 100, 56, p.right - p.left - 106, 21,
+                       s->profile > 0 ? p.accent : SECONDARY);
         }
     }
     switch(s->tab) {
