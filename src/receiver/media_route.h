@@ -20,9 +20,9 @@ public:
     using PauseNative = bool (*)();
     using IdlePlaying = bool (*)();
     using MusicStart = std::function<bool()>;
-    explicit MediaRoute(const char* socketPath, ReadPlayback read = nullptr, bool mixerOnly = false,
+    explicit MediaRoute(const char* socketPath, ReadPlayback read = nullptr, bool atom = false,
                         PauseNative pause = nullptr, IdlePlaying idle = nullptr)
-        : path(socketPath), readPlayback(read), nativeMixerOnly(mixerOnly), pauseNative(pause),
+        : path(socketPath), readPlayback(read), atomMixer(atom), pauseNative(pause),
           idlePlaying(idle) {}
     ~MediaRoute();
     // retryStart is only for a pending first audible block. Once a native
@@ -69,7 +69,7 @@ private:
     using Clock = std::chrono::steady_clock;
     const std::string path;
     const ReadPlayback readPlayback;
-    const bool nativeMixerOnly;
+    const bool atomMixer;
     const PauseNative pauseNative;
     const IdlePlaying idlePlaying;
     std::mutex mutex;
@@ -103,36 +103,18 @@ private:
     void disableIfOwned();
 };
 
+// Selection (including AUDIO_audioSource=1) does not prove playback.
+// Either player reporting playing yields the cabin. Only agreement permits pause.
 inline MediaRoute::Playback classifyNativePlayback(
-    std::string_view source, std::string_view music, std::string_view gui,
-    const char** reason = nullptr) {
+    std::string_view /*source*/, std::string_view music, std::string_view gui) {
     using Playback = MediaRoute::Playback;
     auto eq = [](std::string_view a, std::string_view b) {
         return a.size() == b.size() && strncasecmp(a.data(), b.data(), a.size()) == 0;
     };
-    if (source == "1") return Playback::otherSource;
-    if (source != "0") {
-        if (reason) *reason = "source-state";
-        return Playback::unknown;
-    }
     const bool mediaPlaying = eq(music, "playing");
     const bool guiPlaying = eq(gui, "playing");
     if (mediaPlaying && guiPlaying) return Playback::playing;
     if (mediaPlaying || guiPlaying) return Playback::transitioning;
-    // After a QtCar restart or web player idle detach on Atom, the persistent
-    // chromium-app stream stays open while MUSIC_playbackState is "detach" and
-    // GUI_mediaPlaybackStatus is "<invalid>". Only treat "<invalid>" GUI state
-    // as idle when MUSIC_playbackState explicitly reports an idle state.
-    const bool musicIdle = eq(music, "paused") || eq(music, "stopped") || eq(music, "detach");
-    if (!musicIdle) {
-        if (reason) *reason = "music-state";
-        return Playback::unknown;
-    }
-    const bool guiIdle = eq(gui, "paused") || eq(gui, "stopped") || eq(gui, "<invalid>");
-    if (!guiIdle) {
-        if (reason) *reason = "gui-state";
-        return Playback::unknown;
-    }
     return Playback::paused;
 }
 

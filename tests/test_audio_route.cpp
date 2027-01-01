@@ -243,6 +243,20 @@ void webPlayback(Daemon& daemon) {
     using Playback = MediaRoute::Playback;
     static std::atomic<Playback> player{Playback::paused};
     auto sample = [] { return player.load(); };
+    // No subscription / no web stream. Selection alone must not hold PCM.
+    daemon.flags = "music_active:1\na2dp_active:0\ncall_active:0\necall_active:0\nsoc_call_active:0\nbt_headset_active:0\n";
+    for (auto state : {Playback::playing, Playback::transitioning, Playback::paused}) {
+        player = state;
+        MediaRoute route(endpoint.sun_path, sample, true);
+        const char *device = "mediaserver";
+        CHECK(route.acquire(&device) == (state == Playback::paused));
+        if (state == Playback::paused) {
+            CHECK(!std::strcmp(device, "mediaserver") && daemon.owner.load());
+            route.release();
+            CHECK(!daemon.owner.load());
+        }
+    }
+    daemon.flags = "a2dp_active: 0\n";
     const int starts = daemon.enables, stops = daemon.disables;
     const char *missing = "mediaserver";
     CHECK(!MediaRoute(endpoint.sun_path, sample, true).acquire(&missing));
@@ -676,8 +690,6 @@ int main() {
     CHECK(unlink(addr.sun_path) == 0 && rmdir(dir) == 0);
     {
         using P = MediaRoute::Playback;
-        const char* reason = nullptr;
-        // Post-QtCar-restart Atom web player idle states.
         CHECK(classifyNativePlayback("0", "detach", "<invalid>") == P::paused);
         CHECK(classifyNativePlayback("0", "DETACH", "<invalid>") == P::paused);
         CHECK(classifyNativePlayback("0", "detach", "paused") == P::paused);
@@ -686,23 +698,28 @@ int main() {
         CHECK(classifyNativePlayback("0", "stopped", "<invalid>") == P::paused);
         CHECK(classifyNativePlayback("0", "paused", "paused") == P::paused);
         CHECK(classifyNativePlayback("0", "stopped", "stopped") == P::paused);
+        // Missing, empty, unknown or malformed signals are idle too.
+        CHECK(classifyNativePlayback("", "", "") == P::paused);
+        CHECK(classifyNativePlayback("0", "", "") == P::paused);
+        CHECK(classifyNativePlayback("0", "<invalid>", "<invalid>") == P::paused);
+        CHECK(classifyNativePlayback("0", "buffering", "paused") == P::paused);
+        CHECK(classifyNativePlayback("0", "detach", "buffering") == P::paused);
+        CHECK(classifyNativePlayback("0", "loading", "<invalid>") == P::paused);
+        CHECK(classifyNativePlayback("2", "detach", "<invalid>") == P::paused);
+        CHECK(classifyNativePlayback("<invalid>", "", "") == P::paused);
         // Active or transitioning native playback must never be treated as paused.
         CHECK(classifyNativePlayback("0", "playing", "playing") == P::playing);
+        CHECK(classifyNativePlayback("0", "PLAYING", "Playing") == P::playing);
         CHECK(classifyNativePlayback("0", "playing", "<invalid>") == P::transitioning);
         CHECK(classifyNativePlayback("0", "detach", "playing") == P::transitioning);
         CHECK(classifyNativePlayback("0", "paused", "playing") == P::transitioning);
-        // Other audio sources must stay otherSource.
-        CHECK(classifyNativePlayback("1", "detach", "<invalid>") == P::otherSource);
-        CHECK(classifyNativePlayback("1", "paused", "paused") == P::otherSource);
-        // Unknown/ambiguous states remain protected as unknown.
-        CHECK(classifyNativePlayback("2", "detach", "<invalid>", &reason) == P::unknown &&
-              std::strcmp(reason, "source-state") == 0);
-        CHECK(classifyNativePlayback("0", "<invalid>", "<invalid>", &reason) == P::unknown &&
-              std::strcmp(reason, "music-state") == 0);
-        CHECK(classifyNativePlayback("0", "buffering", "paused", &reason) == P::unknown &&
-              std::strcmp(reason, "music-state") == 0);
-        CHECK(classifyNativePlayback("0", "detach", "buffering", &reason) == P::unknown &&
-              std::strcmp(reason, "gui-state") == 0);
+        CHECK(classifyNativePlayback("", "playing", "") == P::transitioning);
+        for (auto source : {"1", "0", "unknown", ""}) {
+            CHECK(classifyNativePlayback(source, "detach", "<invalid>") == P::paused);
+            CHECK(classifyNativePlayback(source, "paused", "paused") == P::paused);
+            CHECK(classifyNativePlayback(source, "playing", "playing") == P::playing);
+            CHECK(classifyNativePlayback(source, "", "playing") == P::transitioning);
+        }
     }
     std::puts("OK: shared audio route, owner changes, truncated dump, native playback classification and recovery");
 }

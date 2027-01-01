@@ -143,20 +143,20 @@ MediaRoute::Snapshot MediaRoute::status() const {
             result.takeover = !priority && (bluetoothActive == 1 ||
                               (bluetooth && bluetoothActive != 0) || (otherMusic && musicActive == 1));
             result.native = priority || result.takeover || (nativeMusic && musicActive != 0);
-            if (web && readPlayback) {
-                // Only borrow an existing named mixer. Never create a second
-                // mediaserver route alongside it or claim the native stream.
-                if (priority || bluetooth || otherMusic || result.state != State::absent ||
-                    bluetoothActive != 0) {
+            if (readPlayback && (web || atomMixer)) {
+                // Without a web mixer use the normal verified cabin route.
+                // Never enable a second path alongside an existing web mixer.
+                if (priority || bluetoothActive != 0 || (!web && !result.priorityKnown) ||
+                    (web && result.state != State::absent)) {
                     result.native = true;
                 } else {
                     const auto playback = readPlayback();
                     result.playerUnknown = playback == Playback::unknown;
                     result.native = playback != Playback::paused;
-                    result.takeover = playback == Playback::playing || playback == Playback::transitioning ||
-                                      playback == Playback::otherSource;
-                    result.canPause = playback == Playback::playing && musicActive == 1 && callFlags == 15;
-                    if (!result.native) result.state = State::web;
+                    result.takeover = result.native && !result.playerUnknown;
+                    result.canPause = web && !otherMusic && playback == Playback::playing &&
+                                      musicActive == 1 && callFlags == 15;
+                    if (web && !result.native) result.state = State::web;
                 }
             }
             return result;
@@ -211,7 +211,7 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start, bool* ret
         return true;
     }
     // Back off passive retries only. A new play action may arrive immediately.
-    const bool intent = nativeMixerOnly && device && pauseNative && start && start();
+    const bool intent = atomMixer && device && pauseNative && start && start();
     if (!intent && Clock::now() < retryAfter) {
         if (retryStart && start && waiting) *retryStart = true;
         return false;
@@ -226,7 +226,7 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start, bool* ret
     // The web player can detach well before the factory enables A2DP.
     // Reuse the regular passive check, without polling the old player or
     // sending any audiod command. Only the original stream can own this pause.
-    if (nativeMixerOnly) {
+    if (atomMixer) {
         std::lock_guard<std::mutex> guard(musicMutex);
         if (route.bluetoothPlaying || route.canPause) wheelCar = true;
         if (deferredGeneration && (route.bluetoothPlaying || route.canPause) && !fault.load()) {
@@ -259,14 +259,11 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start, bool* ret
                          std::chrono::milliseconds>(Clock::now() - begin).count());
         if (!confirmed) route = {};
     }
-    // A disappearing factory stream is normal during a source transition.
-    // On the Atom mixer never treat that gap as permission to enable media.
-    if ((nativeMixerOnly && route.state != State::web) ||
-        route.native || route.state == State::busy || route.state == State::error ||
+    if (route.native || route.state == State::busy || route.state == State::error ||
         (route.state == State::web && !device)) {
-        const bool notReady = nativeMixerOnly && !route.priorityBusy && !route.takeover &&
+        const bool notReady = atomMixer && !route.priorityBusy && !route.takeover &&
             (route.playerUnknown || route.state == State::error || route.state == State::absent);
-        const bool early = nativeMixerOnly && start && !attempted && (!intent && route.canPause);
+        const bool early = atomMixer && start && !attempted && (!intent && route.canPause);
         if (retryStart && start && !attempted && (notReady || early)) *retryStart = true;
         const auto now = Clock::now();
         if (!held || now >= nextHoldLog || waiting != notReady) {
@@ -278,7 +275,7 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start, bool* ret
                          reason, int(bool(start)), int(intent));
             nextHoldLog = now + std::chrono::seconds(10);
         }
-        unavailable = nativeMixerOnly && route.playerUnknown && !route.priorityBusy && !route.takeover;
+        unavailable = atomMixer && route.playerUnknown && !route.priorityBusy && !route.takeover;
         waiting = notReady;
         held = true;
         // Keep actual takeovers on the old backoff. A transient read error
@@ -560,6 +557,6 @@ void MediaRoute::repair() {
 
 void MediaRoute::recover() {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!nativeMixerOnly && !users) disableIfOwned();
+    if (!atomMixer && !users) disableIfOwned();
     if (idlePlaying) startMonitor();
 }

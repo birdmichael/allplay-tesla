@@ -70,35 +70,18 @@ bool nativePlayerRunning() {
 }
 
 MediaRoute::Playback nativePlayback() {
-    using Playback = MediaRoute::Playback;
-    std::string source, music, gui;
-    const auto begin = std::chrono::steady_clock::now();
-    auto unknown = [&](const char *field) {
-        static thread_local std::chrono::steady_clock::time_point nextLog{};
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= nextLog) {
-            std::fprintf(stderr, "native media unavailable field=%s source=%.24s music=%.24s gui=%.24s elapsed_ms=%lld mono_ms=%lld\n",
-                field, source.c_str(), music.c_str(), gui.c_str(),
-                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now-begin).count(),
-                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
-            nextLog = now + std::chrono::seconds(3);
-        }
-        return Playback::unknown;
-    };
-    if (!reader.get("AUDIO_audioSource", source)) return unknown("source-read");
-    if (source == "1") return Playback::otherSource;
-    if (source != "0") return unknown("source-state");
-    if (!reader.get("MUSIC_playbackState", music)) return unknown("music-read");
-    if (!reader.get("GUI_mediaPlaybackStatus", gui)) return unknown("gui-read");
-    const char *reason = "state";
-    const auto result = classifyNativePlayback(source, music, gui, &reason);
-    return result == Playback::unknown ? unknown(reason) : result;
+    std::string music, gui;
+    // Independent reads: one unavailable provider must not mask a playing one.
+    reader.get("MUSIC_playbackState", music);
+    reader.get("GUI_mediaPlaybackStatus", gui);
+    return classifyNativePlayback({}, music, gui);
 }
 
 // Only called after a matching player snapshot on this worker. Use the
 // factory player's explicit pause action. Never toggle or auto-start it.
 bool pauseNativePlayback() {
-    if (!reader.bus || !dbus_connection_get_is_connected(reader.bus)) return false;
+    std::string source;
+    if (!reader.get("AUDIO_audioSource", source) || source != "0") return false;
     const char* service = "com.tesla.CarAssistMedia";
     DBusMessage* msg = dbus_message_new_method_call(service, "/CarAssistMedia", service, "mediaControl");
     if (!msg) return false;
