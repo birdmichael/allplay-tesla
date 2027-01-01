@@ -62,11 +62,12 @@ func syncDir(path string) error {
 }
 
 // Linux x86-64 renameat2(RENAME_EXCHANGE). Never leave live absent.
-func exchange(a, b string) error {
+func exchange(a, b string) error { return renameFlags(a, b, 2) }
+func renameFlags(a, b string, flags uintptr) error {
 	x, _ := syscall.BytePtrFromString(a)
 	y, _ := syscall.BytePtrFromString(b)
 	const atFDCWD = ^uintptr(99)
-	_, _, e := syscall.Syscall6(316, atFDCWD, uintptr(unsafe.Pointer(x)), atFDCWD, uintptr(unsafe.Pointer(y)), 2, 0)
+	_, _, e := syscall.Syscall6(316, atFDCWD, uintptr(unsafe.Pointer(x)), atFDCWD, uintptr(unsafe.Pointer(y)), flags, 0)
 	if e != 0 {
 		return e
 	}
@@ -160,9 +161,12 @@ func preserve(src, dst string) error {
 }
 
 type Transaction struct {
-	Old, New string
-	Build    int
-	Rollback bool
+	Old, New       string
+	Build          int
+	Rollback       bool
+	OldDir, NewDir uint64
+	Trial          bool
+	Decision       string
 }
 
 func writeJSON(name string, v any) error {
@@ -179,27 +183,43 @@ func transaction() (Transaction, error) {
 		return j, e
 	}
 	e = json.Unmarshal(b, &j)
-	if e != nil || j.New == "" || j.Old == "" {
+	if e != nil || j.New == "" || j.Old == "" || j.Old == j.New || j.Build < 1 ||
+		(j.Decision != "" && j.Decision != "commit" && j.Decision != "restore") {
 		return j, bad
 	}
 	return j, nil
 }
 func lockInstall() (func(), error) {
 	lock := filepath.Dir(live) + "/.rootssh-allplay.lock"
-	marker := lock + "/updater"
-	if e := os.Mkdir(lock, 0700); e != nil {
-		// Only our own interrupted operation can leave this marker. The daemon
-		// holds the exclusive process lock for its entire lifetime.
-		if !trusted(lock) || read(marker) != "1" {
-			return nil, errors.New("安装目录正在使用")
-		}
-	}
-	if e := atomic(marker, []byte("1"), 0600); e != nil {
+	// Publish the marker and directory together, including across power loss.
+	tmp := store + "/install.lock"
+	if e := os.Mkdir(tmp, 0700); e != nil && !os.IsExist(e) {
 		return nil, e
 	}
-	return func() { os.Remove(marker); os.Remove(lock) }, nil
+	if !trusted(tmp) {
+		return nil, bad
+	}
+	if e := atomic(tmp+"/updater", []byte("1"), 0600); e != nil {
+		return nil, e
+	}
+	if e := renameFlags(tmp, lock, 1); e != nil {
+		if e != syscall.EEXIST || !trusted(lock) || read(lock+"/updater") != "1" {
+			return nil, errors.New("安装目录正在使用")
+		}
+		if e = os.RemoveAll(tmp); e != nil {
+			return nil, e
+		}
+	}
+	return func() {
+		if os.Rename(lock, tmp) == nil {
+			os.RemoveAll(tmp)
+		}
+	}, nil
 }
 func stage(m Manifest, b []byte) error {
+	if _, e := transaction(); !os.IsNotExist(e) {
+		return bad
+	}
 	dst := store + "/candidate"
 	if !writable() {
 		return errors.New("可用空间不足")
@@ -251,13 +271,25 @@ func activate(number int, rollback bool, guard func(string) bool) error {
 	if !guard(slot) {
 		return errors.New("请检查固件、P 挡、静止状态及投屏连接")
 	}
-	j := Transaction{old, next, number, rollback}
+	if live == home+"/live" {
+		if e = prepareBoot(home); e != nil {
+			return e
+		}
+		defer cleanupBoot(home)
+		// Copying the recovery helper can take time. Recheck before switching.
+		if !guard(slot) {
+			return errors.New("安装条件已变化，请重试")
+		}
+	}
+	j := Transaction{Old: old, New: next, Build: number, Rollback: rollback, OldDir: inode(live), NewDir: inode(slot)}
+	if j.OldDir == 0 || j.NewDir == 0 {
+		return bad
+	}
 	if e = writeJSON("pending", j); e != nil {
 		return e
 	}
 	if e = exchange(live, slot); e != nil {
-		os.Remove(store + "/pending")
-		return e
+		return errors.Join(e, durableRemove(store+"/pending"))
 	}
 	return syncBoth()
 }
@@ -267,68 +299,41 @@ func syncBoth() error {
 	}
 	return syncDir(store)
 }
+func inode(path string) uint64 {
+	st, e := os.Lstat(path)
+	if e != nil {
+		return 0
+	}
+	return st.Sys().(*syscall.Stat_t).Ino
+}
 func syncTree(dir string) error {
-	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, e error) error {
+	var dirs []string
+	e := filepath.WalkDir(dir, func(path string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
-		if !d.IsDir() && !d.Type().IsRegular() {
-			return bad
+		if d.IsDir() {
+			dirs = append(dirs, path)
+			return nil
 		}
-		return syncDir(path)
-	})
-}
-
-// Idempotent across a loss of power before or after either exchange.
-func finish(j Transaction, healthy bool) error {
-	unlock, e := lockInstall()
-	if e != nil {
-		return e
-	}
-	defer unlock()
-	slot := store + "/candidate"
-	prev := store + "/previous"
-	if j.Rollback {
-		slot = prev
-	}
-	current, e := inventory(live)
-	if e != nil {
-		return e
-	}
-	if current == j.New {
-		backup, e := inventory(slot)
-		if !j.Rollback && e != nil {
-			slot = prev
-			backup, e = inventory(slot)
+		if d.Type().IsRegular() {
+			return syncDir(path)
 		}
-		if e != nil || backup != j.Old {
-			return bad
-		}
-		if !healthy {
-			if e = exchange(live, slot); e != nil {
-				return e
-			}
-		} else {
-			if slot != prev {
-				if e = os.RemoveAll(prev); e != nil {
-					return e
-				}
-				if e = os.Rename(slot, prev); e != nil {
-					return e
-				}
-			}
-			if e = atomic(store+"/previous.hash", []byte(j.Old), 0600); e != nil {
-				return e
-			}
-		}
-	} else if current != j.Old {
 		return bad
-	}
-	if e = syncBoth(); e != nil {
+	})
+	if e != nil {
 		return e
 	}
-	if e = os.Remove(store + "/pending"); e != nil {
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if e = syncDir(dirs[i]); e != nil {
+			return e
+		}
+	}
+	return syncDir(filepath.Dir(dir))
+}
+func durableRemove(path string) error {
+	if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
 		return e
 	}
-	return syncDir(store)
+	return syncDir(filepath.Dir(path))
 }

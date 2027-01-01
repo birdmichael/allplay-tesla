@@ -311,14 +311,25 @@ func healthy() bool {
 	}
 	return false
 }
-func run() error {
+func run(boot bool) error {
 	lock, e := os.OpenFile("/run/allplay-update.lock", os.O_CREATE|os.O_RDWR, 0600)
 	if e != nil {
 		return e
 	}
 	defer lock.Close()
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+		if boot {
+			return e
+		}
 		return nil
+	}
+	if boot {
+		live = home + "/live"
+		store = home + "/.allplay-updates"
+		if !trusted(home) || !trusted(store) || !trusted(live) {
+			return bad
+		}
+		return bootRecovery()
 	}
 	status("0 0 0 - 无法确认安装来源或版本冲突\n")
 	live, e = locate(home, runtimeDir)
@@ -352,21 +363,18 @@ func run() error {
 	}
 	if j, e := transaction(); e == nil {
 		status("0 0 0 - 正在验证启动状态\n")
-		d, err := inventory(live)
+		old, intact, err := j.current()
 		if err != nil {
 			return err
 		}
-		ok := d == j.New && healthy()
-		if !ok || j.Rollback {
-			a.Ignored = j.Build
-		}
-		if e = a.save(); e != nil {
-			log.Print(e)
-		}
+		ok := !old && intact && (j.Decision == "commit" || (j.Decision == "" && healthy()))
 		if e = finish(j, ok); e != nil {
 			return e
 		}
-		if !ok && d == j.New {
+		if !ok && !j.Rollback || ok && j.Rollback {
+			a.Ignored = j.Build
+		}
+		if !ok && !old {
 			status("0 0 0 - 启动验证失败，已恢复旧版，下次启动生效\n")
 			return nil
 		}
@@ -421,7 +429,11 @@ func run() error {
 	}
 }
 func main() {
-	if e := run(); e != nil {
+	boot := len(os.Args) == 2 && os.Args[1] == "--recover-boot"
+	if e := run(boot); e != nil {
 		log.Print(e)
+		if boot {
+			os.Exit(1)
+		}
 	}
 }

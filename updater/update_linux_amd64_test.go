@@ -201,13 +201,15 @@ func TestRecovery(t *testing.T) {
 	newer, e := inventory(store + "/candidate")
 	must(t, e)
 	// Power lost after durable journal write, before the directory switch.
-	j := Transaction{old, newer, 8, false}
+	j := Transaction{Old: old, New: newer, Build: 8}
 	must(t, writeJSON("pending", j))
 	must(t, finish(j, false))
 	if read(live+"/bin/carplay-view") != "old" {
 		t.Fatal("changed live")
 	}
 	must(t, activate(8, false, func(string) bool { return true }))
+	j, e = transaction()
+	must(t, e)
 	// Power lost after promoting the backup but before clearing pending.
 	must(t, os.Rename(store+"/candidate", store+"/previous"))
 	must(t, finish(j, true))
