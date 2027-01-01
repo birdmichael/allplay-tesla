@@ -59,16 +59,26 @@ with tempfile.TemporaryDirectory() as home, sp.Popen(
         ui.root_click(win,87,507,left)
         ui.wait_for(lambda: ui.pixel(target,115,507)==0x606c78)
         ui.root_click(win,907,197,left)
+        # Toggle speed and linked assist label in Display page (offset=40).
+        ui.root_click(win,1040,751,left)
+        ui.root_click(win,1040,853,left)
+        ui.root_click(win,1040,751,left)
+        # Switch to Advanced page and toggle voice recovery.
+        ui.root_click(win,87,705,left)
+        ui.wait_for(lambda: ui.pixel(target,115,705)==0x606c78)
+        ui.root_click(win,1040,500,left)
         ui.root_click(win,87,917,left)
         ui.wait_for(lambda: ui.pixel(target,590,510)==0x112233)
         lines=[]
-        while len(lines)<40:
+        while len(lines)<60:
             line=ui.next_event(viewer,1)
             if not line: break
             lines.append(line)
             if line==b"display 0 1": break
         assert b"display 1 0" in lines and b"theme 1 0" in lines and b"display 0 1" in lines, lines
         assert all(f"wheel {i} 0".encode() in lines for i in (1,2,0)), lines
+        assert b"speed 1 0" in lines and b"speed 1 1" in lines and b"speed 0 0" in lines, lines
+        assert b"voice 1 0" in lines, lines
         assert not any(z.startswith((b"down ",b"up ")) for z in lines)
         # The receiver's full HD placeholder must not appear inside the
         # narrower viewport, even on row zero or after closing settings.

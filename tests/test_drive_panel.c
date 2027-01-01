@@ -60,7 +60,7 @@ static void test_home(int fd) {
         assert(settings_home_visible(&s));
     }
     settings_activate(&s,SETTINGS_TAB+PANEL_ADVANCED);
-    assert(settings_hit(&s,1180,1020,975,590+40)==SETTINGS_UPDATE);
+    assert(settings_hit(&s,1180,1020,975,720+40)==SETTINGS_UPDATE);
     s.update.build=-1; // a stale snapshot must not survive until the next tick
     settings_activate(&s,SETTINGS_UPDATE);
     assert(s.update_open && s.update.build!=-1);
@@ -315,6 +315,48 @@ int main(void) {
     assert(settings_hit(&width_panel,1180,1020,1040,416+offset)==SETTINGS_DISABLED);
     settings_activate(&width_panel,SETTINGS_CHECK);
     assert(width_panel.notice!=NULL && strstr(width_panel.notice,"正在执行"));
+    // Dynamic hot-toggle settings: speed + linked assist label, voice recovery, Atom AEC capability.
+    width_panel.update_open=false;
+    width_panel.tab=PANEL_DISPLAY;
+    width_panel.show_speed=false;
+    width_panel.assist_label=false;
+    assert(settings_hit(&width_panel,1180,1020,1040,711+offset)==SETTINGS_SHOW_SPEED);
+    assert(settings_hit(&width_panel,1180,1020,1040,813+offset)==SETTINGS_DISABLED);
+    settings_activate(&width_panel,SETTINGS_SHOW_SPEED);
+    assert(width_panel.show_speed && !width_panel.assist_label);
+    assert(settings_hit(&width_panel,1180,1020,1040,813+offset)==SETTINGS_ASSIST_LABEL);
+    settings_activate(&width_panel,SETTINGS_ASSIST_LABEL);
+    assert(width_panel.show_speed && width_panel.assist_label);
+    // Turning speed off automatically disables and clears assist_label.
+    settings_activate(&width_panel,SETTINGS_SHOW_SPEED);
+    assert(!width_panel.show_speed && !width_panel.assist_label);
+    assert(settings_hit(&width_panel,1180,1020,1040,813+offset)==SETTINGS_DISABLED);
+    // Re-enable speed + assist and verify persistence + env override.
+    settings_activate(&width_panel,SETTINGS_SHOW_SPEED);
+    settings_activate(&width_panel,SETTINGS_ASSIST_LABEL);
+    width_panel.tab=PANEL_ADVANCED;
+    width_panel.live.stamp=1000;
+    width_panel.live.capabilities=0;
+    assert(settings_hit(&width_panel,1180,1020,1040,460+offset)==SETTINGS_VOICE_RECOVERY);
+    assert(settings_hit(&width_panel,1180,1020,1040,564+offset)==SETTINGS_DISABLED);
+    settings_activate(&width_panel,SETTINGS_VOICE_RECOVERY);
+    assert(width_panel.voice_recovery);
+    width_panel.live.capabilities=DRIVE_CAP_ATOM_VOICE;
+    assert(settings_hit(&width_panel,1180,1020,1040,564+offset)==SETTINGS_ATOM_AEC);
+    settings_activate(&width_panel,SETTINGS_ATOM_AEC);
+    assert(width_panel.atom_aec);
+    render(&width_panel,"advanced-options");
+    AllPlaySettings persisted={0};
+    drive_init(&persisted);
+    assert(persisted.options_loaded && persisted.show_speed && persisted.assist_label &&
+           persisted.voice_recovery && persisted.atom_aec);
+    assert(!setenv("ALLPLAY_SPEED","0",1) && !setenv("ALLPLAY_ATOM_AEC","0",1));
+    AllPlaySettings overridden={0};
+    drive_init(&overridden);
+    assert(!overridden.show_speed && !overridden.assist_label &&
+           overridden.voice_recovery && !overridden.atom_aec);
+    unsetenv("ALLPLAY_SPEED");
+    unsetenv("ALLPLAY_ATOM_AEC");
     unlink(".allplay-options-v1");
     settings_activate(&s,settings_hit(&s,1180,1020,587,215+offset));
     assert(s.tab==PANEL_PHONES);

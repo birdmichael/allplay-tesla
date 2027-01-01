@@ -38,7 +38,20 @@ bool validFrame(int rate, uint64_t samples, bool opus) {
     return false;
 }
 
+std::atomic<int> gVoiceRecovery{-1};
+
 } // namespace
+
+void setVoiceRecoveryEnabled(bool enabled) {
+    gVoiceRecovery.store(enabled ? 1 : 0, std::memory_order_release);
+}
+
+bool voiceRecoveryEnabled() {
+    const int value = gVoiceRecovery.load(std::memory_order_acquire);
+    if (value >= 0) return value != 0;
+    const char *retry = std::getenv("ALLPLAY_VOICE_RECOVERY");
+    return retry && !std::strcmp(retry, "1");
+}
 
 std::unique_ptr<AudioUplink> AudioUplink::prepare(
         MakeAudioInput make, const UdpPeer& peer, IUdpSocket& socket,
@@ -72,8 +85,7 @@ std::unique_ptr<AudioUplink> AudioUplink::prepare(
     result->rate_ = rate;
     result->samples_ = static_cast<int>(samples);
     result->opus_ = opus;
-    const char *retry = std::getenv("ALLPLAY_VOICE_RECOVERY");
-    result->retryVoice_ = retry && !std::strcmp(retry,"1") && role!="telephony";
+    result->retryVoice_ = voiceRecoveryEnabled() && role != "telephony";
     result->make_ = make;
     result->key_ = crypto::hkdfSha512(secret, "DataStream-Salt" + std::to_string(id),
                                       "DataStream-Input-Encryption-Key", 32);

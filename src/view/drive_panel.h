@@ -485,28 +485,36 @@ static void sound_page(Panel *p) {
 static void display_page(Panel *p) {
     const AllPlaySettings *s=p->s;
     const struct PhoneProfile *f=&s->prefs.phones[s->profile];
-    panel_group(p,99,269);
-    panel_group(p,289,820);
+    panel_group(p,94,248);
+    panel_group(p,262,642);
+    panel_group(p,660,864);
     row_text(p,157,"画面模式",NULL);
     choices(p,157,441,f->performance,3,(const char*[]){"自动","流畅","低负载"},SETTINGS_PERFORMANCE);
     if (p->c) label(p->c,((const char*[]){"根据渲染耗时调节刷新频率，触摸时优先响应。",
        "尝试 GPU 双缓冲，增加约 8 MiB 显存占用。","减少非交互时的刷新次数，触摸时临时提速。"})[f->performance],
-       p->left+6,231,22,false,SECONDARY);
-    row_text(p,354,"窗口记忆",NULL);
-    choices(p,354,441,f->width,3,(const char*[]){"跟随全局","分屏","全屏"},SETTINGS_WIDTH);
-    rule(p,420);
-    toggle_row(p,485,"上车恢复窗口",NULL,s->auto_restore,SETTINGS_AUTO_RESTORE,TOGGLE_READY);
-    rule(p,551);
-    toggle_row(p,616,"固定窗口大小","固定全屏可能遮挡原车警示",s->fixed_size,SETTINGS_FIXED_SIZE,TOGGLE_READY);
-    rule(p,681);
-    row_text(p,750,"恢复全屏延时",NULL);
-    option(p,p->right-263,750,72,"−",s->restore_seconds>ALLPLAY_RESTORE_MIN_SECONDS?SETTINGS_DELAY_DECREASE:SETTINGS_DISABLED,false);
-    option(p,p->right-78,750,72,"+",s->restore_seconds<ALLPLAY_RESTORE_MAX_SECONDS?SETTINGS_DELAY_INCREASE:SETTINGS_DISABLED,false);
+       p->left+6,221,22,false,SECONDARY);
+    row_text(p,308,"窗口记忆",NULL);
+    choices(p,308,441,f->width,3,(const char*[]){"跟随全局","分屏","全屏"},SETTINGS_WIDTH);
+    rule(p,355);
+    toggle_row(p,401,"上车恢复窗口",NULL,s->auto_restore,SETTINGS_AUTO_RESTORE,TOGGLE_READY);
+    rule(p,447);
+    toggle_row(p,497,"固定窗口大小","固定全屏可能遮挡原车警示",s->fixed_size,SETTINGS_FIXED_SIZE,TOGGLE_READY);
+    rule(p,547);
+    row_text(p,594,"恢复全屏延时",NULL);
+    option(p,p->right-263,594,72,"−",s->restore_seconds>ALLPLAY_RESTORE_MIN_SECONDS?SETTINGS_DELAY_DECREASE:SETTINGS_DISABLED,false);
+    option(p,p->right-78,594,72,"+",s->restore_seconds<ALLPLAY_RESTORE_MAX_SECONDS?SETTINGS_DELAY_INCREASE:SETTINGS_DISABLED,false);
     if(p->c) {
         char seconds[24];
         snprintf(seconds,sizeof seconds,"%u 秒",s->restore_seconds);
-        color(p->c,INK); carplay_label(p->c,seconds,p->right-134,750,24,true);
+        color(p->c,INK); carplay_label(p->c,seconds,p->right-134,594,24,true);
     }
+    toggle_row(p,711,"全屏显示车速","全屏投屏时在左下角显示车速",s->show_speed,SETTINGS_SHOW_SPEED,TOGGLE_READY);
+    rule(p,762);
+    toggle_row(p,813,"显示辅助驾驶标签",
+               s->show_speed ? "在车速下方显示 AP / TACC 状态" : "需先开启全屏显示车速",
+               s->show_speed && s->assist_label,
+               s->show_speed ? SETTINGS_ASSIST_LABEL : SETTINGS_DISABLED,
+               s->show_speed ? TOGGLE_READY : TOGGLE_UNAVAILABLE);
 }
 
 static void hotspot_page(Panel *p) {
@@ -596,19 +604,30 @@ static void advanced_page(Panel *p) {
         s->va_block.state > 0 && s->ota_hook == ALLPLAY_HOOK_ACTIVE ? "域名与车机弹窗拦截均已生效" : NULL;
     const char *geo_sub = s->geofence_error ? s->geofence_error :
         s->geofence && s->geofence_hook == ALLPLAY_HOOK_ACTIVE ? "底层 Hook 已生效" : NULL;
-    option(p,p->right-252,590,248,"软件更新",SETTINGS_UPDATE,false);
-    panel_group(p,99,492);
-    toggle_row(p,156,"导航与音乐卡片","重新连接后订阅手机提供的信息",s->prefs.cards,SETTINGS_CARDS,TOGGLE_READY);
-    rule(p,225);
-    toggle_row(p,290,"屏蔽 OTA 更新",va_sub,s->va_block.state>0,confirmed_action(s,false),
+    const bool aec_avail = (s->live.capabilities & DRIVE_CAP_ATOM_VOICE) != 0;
+    const char *aec_sub = aec_avail ? "48 kHz 语音采集启用 WebRTC 回声消除与降噪，下次语音生效" :
+        s->live.stamp ? "当前构建未包含 WebRTC 语音处理" : "等待接收器就绪";
+    option(p,p->right-252,720,248,"软件更新",SETTINGS_UPDATE,false);
+    panel_group(p,96,622);
+    toggle_row(p,148,"导航与音乐卡片","重新连接后订阅手机提供的信息",s->prefs.cards,SETTINGS_CARDS,TOGGLE_READY);
+    rule(p,200);
+    toggle_row(p,252,"屏蔽 OTA 更新",va_sub,s->va_block.state>0,confirmed_action(s,false),
                settings_confirmed_state(&s->va_block));
-    rule(p,354);
-    toggle_row(p,422,"解除服务模式地理围栏",geo_sub,
+    rule(p,304);
+    toggle_row(p,356,"解除服务模式地理围栏",geo_sub,
                s->geofence && s->geofence_hook != ALLPLAY_HOOK_FAILED,
                SETTINGS_GEOFENCE,TOGGLE_READY);
+    rule(p,408);
+    toggle_row(p,460,"语音采集失败自动重试","非通话语音打开或采集失败时最多重试 2 次",
+               s->voice_recovery,SETTINGS_VOICE_RECOVERY,TOGGLE_READY);
+    rule(p,512);
+    toggle_row(p,564,"通话回声消除与降噪",aec_sub,
+               aec_avail && s->atom_aec,
+               aec_avail ? SETTINGS_ATOM_AEC : SETTINGS_DISABLED,
+               aec_avail ? TOGGLE_READY : TOGGLE_UNAVAILABLE);
     if (p->c) {
-        label(p->c,BM_CARPLAY_NAME,p->left+6,572,26,true,INK);
-        label(p->c,"版本 " ALLPLAY_VERSION,p->left+6,622,23,false,SECONDARY);
+        label(p->c,BM_CARPLAY_NAME,p->left+6,700,26,true,INK);
+        label(p->c,"版本 " ALLPLAY_VERSION,p->left+6,748,23,false,SECONDARY);
     }
 }
 

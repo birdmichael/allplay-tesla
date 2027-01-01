@@ -5,3 +5,6 @@
 
 // One capture device per phone request. Construction does not open the mic.
 std::unique_ptr<core::IAudioInput> makeMicrophone();
+void setAtomAecEnabled(bool enabled);
+bool atomAecEnabled();
+bool atomVoiceAvailable();

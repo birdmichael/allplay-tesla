@@ -1060,6 +1060,19 @@ static bool settings_touch(View *v, int phase, long x, long y) {
         const unsigned seconds = v->settings.restore_seconds;
         const bool geofence = v->settings.geofence;
         settings_activate(&v->settings, hit);
+        {
+            const bool want_speed = v->qtcar_native && v->settings.show_speed;
+            if (v->show_speed != want_speed) {
+                v->show_speed = want_speed;
+                v->speed_value = -1;
+                v->assist_value = 0;
+                v->speed_due = 0;
+                if (!want_speed && v->speed_picture) {
+                    XRenderFreePicture(v->d, v->speed_picture);
+                    v->speed_picture = None;
+                }
+            }
+        }
         if (v->settings.pending_width_request) {
             unsigned long req = v->settings.pending_width_request;
             v->settings.pending_width_request = 0;
@@ -1854,8 +1867,7 @@ int main(int argc, char **argv) {
     if (!fmt) { fprintf(stderr, "No XRender format for this visual\n"); return 1; }
     v.source = XRenderCreatePicture(d, v.frame, fmt, 0, NULL);
     const char *dual=getenv("ALLPLAY_VA_DOUBLE");
-    const char *speed=getenv("ALLPLAY_SPEED");
-    v.show_speed=v.qtcar_native && speed && !strcmp(speed,"1");
+    v.show_speed=v.qtcar_native && v.settings.show_speed;
     v.speed_value=-1;
     v.dual_va=dual && !strcmp(dual,"1");
     secondary_surface(&v);

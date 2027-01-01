@@ -11,6 +11,11 @@
 
 namespace core::airplay {
 
+// Runtime switch for non-telephony voice capture retry. Before explicitly set,
+// falls back to the ALLPLAY_VOICE_RECOVERY environment variable.
+void setVoiceRecoveryEnabled(bool enabled);
+bool voiceRecoveryEnabled();
+
 // Owned by one MainAudio stream. The control thread stops the worker before
 // closing the UDP socket. No audio buffers are handed to a second session.
 class AudioUplink {

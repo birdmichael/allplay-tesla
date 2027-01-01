@@ -15,6 +15,8 @@ namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
+std::atomic<int> gAtomAec{-1};
+
 class Microphone final : public core::IAudioInput {
     snd_pcm_t* pcm = nullptr;
 
@@ -71,9 +73,8 @@ public:
         if (actual != static_cast<unsigned>(rate) || direction != 0) return fail("rate", -EINVAL);
         // Short, nonblocking reads may be below the default start threshold.
 #ifdef ALLPLAY_ATOM_VOICE
-        const char *mode=std::getenv("ALLPLAY_ATOM_AEC");
-        if (rate==48000 && mode && !std::strcmp(mode,"1")) {
-            try { voice=std::make_unique<allplay::AtomVoice>(); }
+        if (rate == 48000 && atomAecEnabled()) {
+            try { voice = std::make_unique<allplay::AtomVoice>(); }
             catch (...) { voice.reset(); }
         }
 #endif
@@ -126,4 +127,27 @@ public:
 
 std::unique_ptr<core::IAudioInput> makeMicrophone() {
     return std::make_unique<Microphone>();
+}
+
+void setAtomAecEnabled(bool enabled) {
+    gAtomAec.store(enabled ? 1 : 0, std::memory_order_release);
+}
+
+bool atomAecEnabled() {
+#ifdef ALLPLAY_ATOM_VOICE
+    const int value = gAtomAec.load(std::memory_order_acquire);
+    if (value >= 0) return value != 0;
+    const char *mode = std::getenv("ALLPLAY_ATOM_AEC");
+    return mode && !std::strcmp(mode, "1");
+#else
+    return false;
+#endif
+}
+
+bool atomVoiceAvailable() {
+#ifdef ALLPLAY_ATOM_VOICE
+    return true;
+#else
+    return false;
+#endif
 }

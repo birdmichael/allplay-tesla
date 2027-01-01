@@ -54,6 +54,14 @@ typedef struct {
     unsigned char reserved[5];
 } AllPlayOptions;
 
+static int env_toggle(const char *name) {
+    const char *val = getenv(name);
+    if (!val || !*val) return -1;
+    if (!strcmp(val, "1")) return 1;
+    if (!strcmp(val, "0")) return 0;
+    return -1;
+}
+
 void drive_save_options(AllPlaySettings *s) {
     if (s->drive < 0) return;
     AllPlayOptions opt = {
@@ -61,6 +69,10 @@ void drive_save_options(AllPlaySettings *s) {
         .auto_restore = s->auto_restore ? 1 : 0,
         .fixed_size = s->fixed_size ? 1 : 0,
         .restore_seconds = (unsigned char)s->restore_seconds,
+        .show_speed = s->show_speed ? 1 : 0,
+        .assist_label = (s->show_speed && s->assist_label) ? 1 : 0,
+        .voice_recovery = s->voice_recovery ? 1 : 0,
+        .atom_aec = s->atom_aec ? 1 : 0,
     };
     if (!drive_write("options-v1", &opt, sizeof opt)) {
         s->notice = "选项保存失败，本次仍生效";
@@ -79,6 +91,10 @@ void drive_init(AllPlaySettings *s) {
     s->auto_restore = true;
     s->fixed_size = false;
     s->restore_seconds = ALLPLAY_RESTORE_DEFAULT_SECONDS;
+    s->show_speed = false;
+    s->assist_label = false;
+    s->voice_recovery = false;
+    s->atom_aec = false;
     s->options_loaded = false;
     // Keep the byte layout of every existing phone profile intact.
     if (s->drive < 0 || !drive_read("wheel-v1",&s->wheel_mode,sizeof s->wheel_mode) ||
@@ -94,9 +110,19 @@ void drive_init(AllPlaySettings *s) {
             s->auto_restore = opt.auto_restore != 0;
             s->fixed_size = opt.fixed_size != 0;
             s->restore_seconds = opt.restore_seconds;
+            s->show_speed = opt.show_speed != 0;
+            s->assist_label = opt.assist_label != 0;
+            s->voice_recovery = opt.voice_recovery != 0;
+            s->atom_aec = opt.atom_aec != 0;
             s->options_loaded = true;
         }
     }
+    int flag;
+    if ((flag = env_toggle("ALLPLAY_SPEED")) >= 0) s->show_speed = flag != 0;
+    if ((flag = env_toggle("ALLPLAY_ASSIST_LABEL")) >= 0) s->assist_label = flag != 0;
+    if ((flag = env_toggle("ALLPLAY_VOICE_RECOVERY")) >= 0) s->voice_recovery = flag != 0;
+    if ((flag = env_toggle("ALLPLAY_ATOM_AEC")) >= 0) s->atom_aec = flag != 0;
+    if (!s->show_speed) s->assist_label = false;
     if (s->drive < 0 || !drive_read("preferences-v1",&s->prefs,sizeof s->prefs))
         s->prefs.version = 0;
     bool ok = s->prefs.version == 1 && (unsigned)s->prefs.theme <= 2 &&
@@ -122,6 +148,9 @@ static void drive_apply(AllPlaySettings *s) {
     if (s->drive < 0) return;
     printf("mix %d %d\ntheme %d 0\ncards %d 0\n",p->audio,p->media*101+p->prompt,s->dark,s->prefs.cards);
     printf("wheel %d 0\n",s->wheel_mode);
+    printf("speed %d %d\nvoice %d %d\n",
+           s->show_speed ? 1 : 0, (s->show_speed && s->assist_label) ? 1 : 0,
+           s->voice_recovery ? 1 : 0, s->atom_aec ? 1 : 0);
     s->last_display = -1;
 }
 
@@ -272,6 +301,7 @@ bool drive_tick(AllPlaySettings *s, bool hidden) {
         }
         changed = s->quick && (next.stage!=s->live.stage || next.paused!=s->live.paused ||
             next.music!=s->live.music || next.wheel_target!=s->live.wheel_target ||
+            next.capabilities!=s->live.capabilities ||
             !!next.stamp!=!!s->live.stamp ||
             (s->tab==PANEL_DIAGNOSTICS && (next.cpu!=s->live.cpu || next.path!=s->live.path ||
              next.rss!=s->live.rss || next.slow!=s->live.slow)) ||
@@ -416,6 +446,30 @@ static void drive_action(AllPlaySettings *s, SettingsAction action) {
     case SETTINGS_PROMPT_UP: if (p->prompt<=90) p->prompt+=10; break;
     case SETTINGS_CARDS: s->prefs.cards=!s->prefs.cards; break;
     case SETTINGS_IDLE_SHARE: s->prefs.idle_share=!s->prefs.idle_share; break;
+    case SETTINGS_SHOW_SPEED:
+        s->show_speed = !s->show_speed;
+        if (!s->show_speed) s->assist_label = false;
+        drive_save_options(s);
+        if (s->drive >= 0)
+            printf("speed %d %d\n", s->show_speed ? 1 : 0, (s->show_speed && s->assist_label) ? 1 : 0);
+        return;
+    case SETTINGS_ASSIST_LABEL:
+        if (!s->show_speed) return;
+        s->assist_label = !s->assist_label;
+        drive_save_options(s);
+        if (s->drive >= 0) printf("speed 1 %d\n", s->assist_label ? 1 : 0);
+        return;
+    case SETTINGS_VOICE_RECOVERY:
+        s->voice_recovery = !s->voice_recovery;
+        drive_save_options(s);
+        if (s->drive >= 0) printf("voice %d %d\n", s->voice_recovery ? 1 : 0, s->atom_aec ? 1 : 0);
+        return;
+    case SETTINGS_ATOM_AEC:
+        if (!(s->live.capabilities & DRIVE_CAP_ATOM_VOICE)) return;
+        s->atom_aec = !s->atom_aec;
+        drive_save_options(s);
+        if (s->drive >= 0) printf("voice %d %d\n", s->voice_recovery ? 1 : 0, s->atom_aec ? 1 : 0);
+        return;
     case SETTINGS_REPAIR_FRAME: case SETTINGS_REPAIR_AUDIO:
         printf("repair %d 0\n",action==SETTINGS_REPAIR_FRAME?1:2);
         s->notice=action==SETTINGS_REPAIR_AUDIO ? "已请求重新打开音频输出" : "已请求刷新画面";

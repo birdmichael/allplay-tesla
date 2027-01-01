@@ -1,4 +1,6 @@
 #include "drive_policy.h"
+#include "assist_display.h"
+#include "airplay/audio_uplink.h"
 #include "cover_art.h"
 #include <cairo.h>
 #include "projection/androidauto/backend_androidauto.h"
@@ -7,8 +9,15 @@
 #include "share_usage.h"
 #include "session_cards.h"
 #include "route_guidance.h"
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstring>
+#include <thread>
+
+namespace allplay {
+int readAssistLabel() { return 0; }
+} // namespace allplay
 
 int main() {
     using namespace allplay;
@@ -142,4 +151,33 @@ int main() {
     sessionCards.reset();
     assert(sessionCards.takeCover(revision,cover) && cover.empty());
     assert(!sessionCards.read().title[0]);
+
+    // Verify AssistDisplay on-demand wake/suspend with zero polling when disabled.
+    static std::atomic<int> assistReads{0};
+    static std::atomic<int> assistReturn{1};
+    AssistDisplay assist([] {
+        assistReads.fetch_add(1);
+        return assistReturn.load();
+    });
+    assert(!assist.isEnabled());
+    assert(assist.sample(true) == 0 && assistReads.load() == 0);
+    assist.setEnabled(true);
+    assert(assist.isEnabled());
+    int label = 0;
+    for (int i = 0; i < 40 && !label; ++i) {
+        label = assist.sample(true);
+        if (!label) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(label == 1 && assistReads.load() >= 1);
+    assist.setEnabled(false);
+    assert(!assist.isEnabled() && assist.sample(true) == 0);
+    const int readsAfterDisable = assistReads.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    assert(assistReads.load() == readsAfterDisable);
+
+    // Verify AudioUplink runtime voice recovery toggle.
+    core::airplay::setVoiceRecoveryEnabled(true);
+    assert(core::airplay::voiceRecoveryEnabled());
+    core::airplay::setVoiceRecoveryEnabled(false);
+    assert(!core::airplay::voiceRecoveryEnabled());
 }

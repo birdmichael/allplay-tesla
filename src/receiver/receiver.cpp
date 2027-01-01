@@ -633,6 +633,7 @@ struct Pump {
             fclose(f);
         }
         info.wheel_target = stage == 2 ? inputs.wheelTarget() : 0;
+        info.capabilities = atomVoiceAvailable() ? DRIVE_CAP_ATOM_VOICE : 0;
         info.music = stage == 2 ? musicOutputState() : DRIVE_MUSIC_IDLE;
         info.cards = stage == 2 ? allplay::sessionCards.read() : DriveCards{};
         std::vector<uint8_t> cover;
@@ -741,6 +742,20 @@ struct Pump {
         } else if (action == "cards" && (a == 0 || a == 1)) {
             allplay::sessionCards.enabled = a != 0;
             if (!a) allplay::sessionCards.reset();
+        } else if (action == "speed" && (a == 0 || a == 1) && (b == 0 || b == 1)) {
+            const bool speedOn = a != 0;
+            const bool assistOn = speedOn && b != 0;
+            inputs.showSpeed = speedOn;
+            assist.setEnabled(assistOn);
+            if (!speedOn && dashboard >= 0) {
+                DriveSpeed empty{};
+                if (pwrite(dashboard, &empty, sizeof empty, DRIVE_SPEED_OFFSET) != sizeof empty)
+                    dashboard = -1;
+            }
+            nextSpeed = {};
+        } else if (action == "voice" && (a == 0 || a == 1) && (b == 0 || b == 1)) {
+            core::airplay::setVoiceRecoveryEnabled(a != 0);
+            setAtomAecEnabled(b != 0);
         } else if (action == "media" && a >= 0 && a <= 2) {
             auto key = a == 0 ? core::MediaKey::PreviousTrack : a == 1 ?
                 core::MediaKey::PlayPause : core::MediaKey::NextTrack;
