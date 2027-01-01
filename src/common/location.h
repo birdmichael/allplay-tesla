@@ -31,11 +31,26 @@ struct VehicleMotion {
 };
 using MotionBatch = std::vector<VehicleMotion>;
 using MotionSource = std::function<bool(MotionBatch&)>;
+struct NowPlayingInfo {
+    uint64_t trackId = 0;
+    std::string title;
+    std::string album;
+    std::string artist;
+    std::string appName;
+    uint8_t playbackStatus = 0; // 0 stopped, 1 playing, 2 paused
+    uint32_t durationMs = 0;
+    uint32_t elapsedMs = 0;
+    bool hasElapsed = false;
+};
+
 struct ProjectionServices {
     MotionSource motion;
     std::function<void()> resetMotion;
     std::function<void(PhoneState)> phone;
+    std::function<void(const NowPlayingInfo&)> nowPlaying;
+    std::function<void(const std::vector<uint8_t>&)> artwork;
     bool gbConnectors = false;
+    bool externalPanel = false;
 };
 
 constexpr uint32_t rangeFields = (1u << 3) | (1u << 11);

@@ -49,6 +49,7 @@ public:
 
     /// Keyframe recovery: reset the decoder and re-arm the gate (triggered by /command forceKeyFrame after a dropped keyframe).
     void requestKeyFrame();
+    static bool isRandomAccess(core::VideoCodec codec, const uint8_t* d, size_t n);
 
 private:
     void run();
@@ -60,7 +61,6 @@ private:
     void reportWindow(bool disconnected = false);
 
     static std::vector<uint8_t> avccToAnnexB(const std::vector<uint8_t>& p);
-    static bool isRandomAccess(core::VideoCodec codec, const uint8_t* d, size_t n);
 
     std::unique_ptr<core::ITcpListener> listener_;
     std::vector<uint8_t> key_;           // 32-byte stream key

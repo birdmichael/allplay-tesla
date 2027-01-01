@@ -1,6 +1,7 @@
 // No GPU required. Simulate VA-API at the libavcodec boundary, then
 // decode the fallback frame with the actual H.264 software decoder.
 #include "media/ffmpeg_decoder.h"
+#include "airplay/video_stream.h"
 extern "C" {
 #include <libavutil/hwcontext.h>
 }
@@ -127,6 +128,14 @@ int __wrap_avcodec_receive_frame(AVCodecContext* ctx, AVFrame* f) {
 }
 
 int main() {
+    using core::airplay::ScreenStream;
+    Bytes au{0,0,1,64,1,0,0,0,1,2,1};
+    assert(!ScreenStream::isRandomAccess(Codec::HEVC, au.data(), au.size()));
+    for (unsigned type=16; type<=21; ++type) {
+        au[9]=uint8_t(type<<1);
+        assert(ScreenStream::isRandomAccess(Codec::HEVC, au.data(), au.size()));
+    }
+    assert(ScreenStream::isRandomAccess(Codec::HEVC, hevcIdr.data(), hevcIdr.size()));
     auto* device = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VAAPI);
     assert(device);
     for (auto f : {Fault::NoVaapi, Fault::NoCodec, Fault::None}) {

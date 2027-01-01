@@ -61,6 +61,12 @@ struct WiredConfig {
     /// "How much current we can supply to the phone" reported in 0xAE03 PowerSourceUpdate (mA). Matches DiPlay's default.
     uint16_t availableCurrentMilliAmps = 2400;
 
+    /// Optional vehicle/location capabilities advertised in 0x1D01 (Groups 20/21/22).
+    bool offerLocation = false;
+    bool offerMotion = false;
+    bool offerVehicleStatus = false;
+    bool gbConnectors = false;
+
     int timeoutMs = 30000;
 };
 
@@ -151,6 +157,18 @@ public:
     /// Steering wheel: drain all queued button events, returning how many were sent. As above, use only on the pump thread.
     int pumpMediaKeys(core::MediaKeyQueue& q);
 
+    /// Send an iAP2 LocationInformation (0xFFFB) NMEA batch (GPGGA / GPRMC / PASCD).
+    void sendLocationNmea(const std::string& nmea);
+
+    /// Send an iAP2 VehicleStatusUpdate (0xA101) parameter batch.
+    void sendVehicleStatus(const std::vector<std::pair<uint16_t, uint32_t>>& changes);
+
+    /// Drain next incoming iAP2 FileTransfer session packet (album artwork).
+    bool nextFileTransfer(std::vector<uint8_t>* out);
+
+    /// Send an iAP2 FileTransfer session packet (Start / Success / Failure / Cancel).
+    void sendFileTransfer(const std::vector<uint8_t>& pkt);
+
     LinkEngine&       engine() { return engine_; }
     const LinkEngine& engine() const { return engine_; }
 
@@ -160,7 +178,7 @@ private:
     bool pumpMessages(int readTimeoutMs, std::vector<Message>* out);
     /// Send one CSM message (fragmented into the link at the peer's capacity)
     void sendMessage(uint16_t msgId, const Params& params);
-    void sendIdentification(const WiredConfig& cfg);
+    void sendIdentification(const WiredConfig& cfg, bool includeVehicleLocation);
 
     core::IByteStream& stream_;
     LinkEngine         engine_;

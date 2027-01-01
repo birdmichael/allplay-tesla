@@ -180,7 +180,8 @@ void WirelessTrigger::sendIdentification()
             sent.insert(sent.end(), {kStartCallStateUpdates, 0x4156});
             received.push_back(0x4155);
         }
-        musicOffered_ = extended_ && ::allplay::sessionCards.enabled;
+        musicOffered_ = extended_ && cfg_.projectionServices.nowPlaying &&
+            (::allplay::sessionCards.enabled || cfg_.projectionServices.externalPanel);
         if (musicOffered_) {
             sent.push_back(kStartNowPlayingUpdates);
             received.push_back(0x5001);
@@ -381,7 +382,7 @@ void WirelessTrigger::handleMessage(uint16_t msgId, const std::vector<uint8_t>& 
 {
     if (msgId == 0x5001) {
         if (musicSubscribed_ && sessionIdentified_ && sessionAuthenticated_)
-            ::allplay::sessionCards.playing(body);
+            media_.onNowPlaying(body);
         return;
     }
     // Parse call metadata only on the subscribed projection channel.
@@ -406,6 +407,7 @@ void WirelessTrigger::handleMessage(uint16_t msgId, const std::vector<uint8_t>& 
                 cfg_.projectionServices.phone(::allplay::PhoneState::None);
             if (cfg_.projectionServices.resetMotion) cfg_.projectionServices.resetMotion();
             musicOffered_ = musicSubscribed_ = false;
+            media_ = {};
             ::allplay::sessionCards.reset();
             calls_ = {};
             callsSubscribed_ = false;
@@ -720,11 +722,22 @@ bool WirelessTrigger::run()
             }
         }
 
+        std::vector<uint8_t> packet;
+        while (link_.nextFileTransfer(&packet))
+            if (musicSubscribed_ && sessionIdentified_ && sessionAuthenticated_) media_.onFileTransfer(packet);
         if (musicOffered_ && !musicSubscribed_ && sessionIdentified_ && sessionAuthenticated_ &&
             link_.ready() && link_.outputDrained()) {
-            Params item;
-            item.voidv(1).voidv(4);
-            sendMessage(kStartNowPlayingUpdates, Params().group(0, item));
+            media_.services = cfg_.projectionServices;
+            media_.reply = [this](const auto &packet) {
+                link_.sendFileTransfer(packet,nowMs());
+                std::vector<uint8_t> bytes;
+                if (link_.takeOutput(&bytes) && !stream_->writeAll(bytes.data(),bytes.size()))
+                    error_ = "Artwork response failed";
+            };
+            Params item, play;
+            for (auto id : {0,1,4,6,12,26}) item.voidv(id);
+            for (auto id : {0,1,7}) play.voidv(id);
+            sendMessage(kStartNowPlayingUpdates, Params().group(0,item).group(1,play));
             musicSubscribed_ = true;
         }
         if (extended_ && sessionIdentified_ && sessionAuthenticated_ &&

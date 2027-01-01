@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 
 namespace core::airplay {
 
@@ -23,8 +24,9 @@ AudioStream::AudioStream(core::IAudioOutput::Role role,
                          const std::vector<uint8_t>& sharedSecret,
                          const std::string& streamConnectionIdDecimal,
                          AudioCodec codec, int sampleRate, int channels,
-                         core::IAudioOutput* output)
-    : mainMusic_(role == core::IAudioOutput::Role::Main && codec == AudioCodec::AAC_LC),
+                         core::IAudioOutput* output, core::UdpPeer resendPeer, uint16_t resendPort)
+    : resendPeer_(resendPeer), resendPort_(resendPort), mainMusic_(role == core::IAudioOutput::Role::MediaPCM ||
+                 (role == core::IAudioOutput::Role::Main && codec == AudioCodec::AAC_LC)),
       codec_(codec), sampleRate_(sampleRate), channels_(channels), output_(output)
 {
     const auto key = crypto::hkdfSha512(sharedSecret,
@@ -70,9 +72,22 @@ void AudioStream::stop()
 void AudioStream::run()
 {
     uint8_t buf[kMaxDatagram];
-    AudioReorder reorder(mainMusic_);
-    auto emit = [&](const uint8_t* data, size_t size, uint32_t stamp) {
-        if (output_) output_->feed(data, size, stamp);
+    const char *option = std::getenv("ALLPLAY_AUDIO_RESEND");
+    const bool recover = mainMusic_ && controlPort_ && resendPort_ && resendPeer_.valid &&
+                         (!option || std::strcmp(option,"0"));
+    ResendTracker tracker([&](const uint8_t *p,size_t n) {
+        return controlSock_->sendTo(resendPeer_,resendPort_,p,n);
+    });
+    AudioReorder reorder(mainMusic_,recover ? &tracker : nullptr);
+    const auto ms = [](auto t){return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count();};
+    unsigned lateReplies=0, replies=0;
+    bool pollControl=true;
+    auto emit = [&](const uint8_t* data, size_t size, uint32_t stamp, uint64_t missed) {
+        if (output_) {
+            if (codec_ == AudioCodec::OPUS && missed == 1)
+                output_->concealOpusBefore(data, size);
+            output_->feed(data, size, stamp);
+        }
         std::lock_guard<std::mutex> lock(timingMutex_);
         timing_ = {stamp, std::chrono::system_clock::now()};
         if (mainMusic_ && size > 6) lastMusic_ = std::chrono::steady_clock::now();
@@ -87,18 +102,33 @@ void AudioStream::run()
     uint64_t audioPkts = 0;
 
     while (!stop_.load()) {
-        const int timeout = reorder.receiveTimeout(std::chrono::steady_clock::now(), kTimeoutMs);
-        const int n = timeout ? dataSock_->recv(buf, sizeof buf, timeout) : 0;
+        const auto check=std::chrono::steady_clock::now();
+        reorder.drain(check,emit);
+        if (recover) tracker.tick(ms(check));
+        const int timeout = reorder.receiveTimeout(check, tracker.any()?5:kTimeoutMs);
+        int n=0;
+        if (recover && pollControl) n=controlSock_->recv(buf,sizeof buf,0);
+        const bool controlPacket=n>0;
+        // Give data a turn after every control reply, but never sleep
+        // between replies already queued on the control socket.
+        if (!controlPacket) n=dataSock_->recv(buf,sizeof buf,pollControl ? timeout : 0);
+        pollControl=!controlPacket;
         if (n <= 0) {
-            if (n == 0 && mainMusic_ && !stop_.load())
+            if (n == 0 && !stop_.load())
                 reorder.drain(std::chrono::steady_clock::now(), emit);
             continue;
         }
 
         const auto now = std::chrono::steady_clock::now();
-        const auto gapMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - lastRx).count();
-        lastRx = now;
+        const bool reply = recover && ResendTracker::isAnswer(buf,size_t(n));
+        if (controlPacket && !reply) continue;
+        if (reply) {
+            n-=4;
+            if (size_t(n)<kRtpHeader+16+kNonceTail) continue;
+            std::memmove(buf,buf+4,size_t(n));
+            if (!reorder.requested(uint16_t((buf[2]<<8)|buf[3]))) { ++lateReplies; continue; }
+        }
+        const auto gapMs=ms(now)-ms(lastRx);
 
         // wire = [12B RTP header][ciphertext][16B tag][8B nonce]
         if (size_t(n) < kRtpHeader + 16 + kNonceTail) continue;
@@ -117,20 +147,24 @@ void AudioStream::run()
         const uint32_t sample = (uint32_t(buf[4]) << 24) | (uint32_t(buf[5]) << 16) |
                                 (uint32_t(buf[6]) << 8) | uint32_t(buf[7]);
         const uint16_t seq = uint16_t((buf[2] << 8) | buf[3]);   // RTP sequence number (for reordering)
-        if (mainMusic_ && haveLast && (gapMs > 500 || uint16_t(seq - lastSeq) != 1) && now >= nextIncident) {
+        if (!reply && mainMusic_ && haveLast && (gapMs > 500 || uint16_t(seq - lastSeq) != 1) && now >= nextIncident) {
             LOG_WARN("AAC arrival mono_ms=%lld gap_ms=%lld seq_delta=%d",
                      (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
                      (long long)gapMs, int(int16_t(uint16_t(seq - lastSeq))));
             nextIncident = now + std::chrono::seconds(1);
         }
-        if (gapMs > 80 && gapLogs < 40) {
+        if (!reply && gapMs > 80 && gapLogs < 40) {
             ++gapLogs;
             LOG_WARN("Audio receive gap %lldms (seq %u->%u, dropped %d)", (long long)gapMs,
                      unsigned(haveLast ? lastSeq : seq), unsigned(seq),
                      haveLast ? int(int16_t(uint16_t(seq - lastSeq)) - 1) : 0);
         }
-        lastSeq = seq;
-        haveLast = true;
+        if (reply) ++replies;
+        else {
+            lastSeq = seq;
+            haveLast = true;
+            lastRx = now;
+        }
 
         if (pt.size() > 0) {
             if (++audioPkts == 1) {
@@ -141,6 +175,13 @@ void AudioStream::run()
             }
         }
         reorder.push(pt.data(), pt.size(), sample, seq, now, emit);
+    }
+    if (recover) {
+        const auto& stats=tracker.stats();
+        LOG_INFO("AAC recovery missing=%llu sent=%llu returned=%llu replies=%u late=%u expired=%llu skipped=%llu",
+            (unsigned long long)stats.lost,(unsigned long long)stats.requests,
+            (unsigned long long)stats.recovered,replies,lateReplies,
+            (unsigned long long)stats.concealed,(unsigned long long)stats.notAsked);
     }
 }
 

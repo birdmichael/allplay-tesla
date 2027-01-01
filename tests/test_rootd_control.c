@@ -300,6 +300,10 @@ int main(void) {
     CHECK(command.priority == 1 && !command.forget && !strcmp(command.id,PHONE));
     submit(sender, "normal " ADAPTER " " PHONE);
     CHECK(take_wake(wake) == 1 && rootd_control_device(&command) && command.priority == -1);
+    submit(sender, "manual " ADAPTER " " PHONE);
+    CHECK(take_wake(wake) == 1 && rootd_control_device(&command) && command.priority == 2 && !command.forget);
+    submit(sender, "enable " ADAPTER " " PHONE);
+    CHECK(take_wake(wake) == 1 && rootd_control_device(&command) && command.priority == -2 && !command.forget);
     submit(sender, DISCOVER "\n");
     CHECK(take_wake(wake) == 1 && rootd_control_pair(&pairing));
     CHECK(pairing.action == PAIR_DISCOVER && !strcmp(pairing.adapter, ADAPTER) && !pairing.id[0]);

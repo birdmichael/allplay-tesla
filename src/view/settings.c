@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "../../core/common/product_name.h"
 #include "settings.h"
+#include "update_client.h"
 #define CARPLAY_CONTROLS_CAIRO
 #include "carplay_controls.h"
 #include "car_audio.h"
@@ -561,6 +562,8 @@ SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long
                     return can_pair(s, d) ? SETTINGS_PAIR + row : SETTINGS_DISABLED;
                 return SETTINGS_NONE;
             }
+            if (s->drive>=0 && (d->flags & DEVICE_IAP) && px>=425 && px<560)
+                return SETTINGS_AUTO_LINK+row;
             if (s->drive>=0 && px>=565 && px<702) return SETTINGS_PRIMARY+row;
             if (px >= CONNECT_X-86 && px < CONNECT_X+86)
                 return can_connect(s, d) || switching_possible(s,d) ? SETTINGS_CONNECT + row : SETTINGS_DISABLED;
@@ -604,6 +607,7 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
     if (s->quick && action>=SETTINGS_TAB && action<SETTINGS_THEME) {
         if (s->confirm_id[0]) return;
         if (searching(s)) end_search(s,true);
+        s->update_open=false; s->update_confirm=SETTINGS_NONE;
         s->tab=(PanelPage)(action-SETTINGS_TAB);
         s->reveal=s->qr=false;
         s->notice=NULL;
@@ -613,6 +617,17 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
     }
     if (s->quick && action>=SETTINGS_THEME && action<SETTINGS_PRIMARY) {
         drive_action(s,action);
+        return;
+    }
+    if (action>=SETTINGS_AUTO_LINK && action<SETTINGS_CONNECT) {
+        size_t i=s->page*SETTINGS_ROWS+action-SETTINGS_AUTO_LINK;
+        if (i>=s->devices.count || searching(s)) return;
+        const PairedDevice *d=&s->devices.items[i];
+        if (!(d->flags & DEVICE_IAP)) return;
+        bool automatic=d->flags & DEVICE_MANUAL_ONLY;
+        bool sent=phone_request(s,d,automatic?"enable":"manual");
+        s->notice=sent ? "已请求更改自动回连，保留原车配对" : "请求发送失败，请重试";
+        s->notice_until=now_ms()+3000;
         return;
     }
     if (action>=SETTINGS_PRIMARY && action<SETTINGS_PRIMARY_END) {
@@ -696,6 +711,7 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
         break;
     case SETTINGS_CANCEL_SEARCH: end_search(s, true); break;
     case SETTINGS_BACK:
+        if (s->update_open) { s->update_open=false; s->update_confirm=SETTINGS_NONE; break; }
         if (s->quick && searching(s)) { end_search(s,true); break; }
         s->quick=s->reveal=s->qr=false;
         s->scroll_y = 0;
@@ -1087,7 +1103,7 @@ static void device_row(cairo_t *c, const AllPlaySettings *s, const PairedDevice 
     }
     const char *detail = "";
     if (!scan) {
-        if (f & DEVICE_ACTIVE) detail = " · 请先结束投屏再取消配对";
+        if (f & DEVICE_ACTIVE) detail = s->drive>=0 ? "" : " · 请先结束投屏再取消配对";
         else if (f & (DEVICE_REMOVE_FAILED | DEVICE_CONNECT_FAILED)) {
             detail = f & DEVICE_REMOVE_FAILED ? " · 取消配对失败" : " · 投屏连接失败";
             tint = FAILED;
@@ -1098,7 +1114,7 @@ static void device_row(cairo_t *c, const AllPlaySettings *s, const PairedDevice 
     carplay_rounded(c, 128, y, 66, 66, 18);
     cairo_fill(c);
     phone(c, 128, y, .88);
-    device_name(c,d,188,y-20,s->drive>=0 && !scan ? 360 : 504,false);
+    device_name(c,d,188,y-20,s->drive>=0 && !scan ? 226 : 504,false);
     disc(c, 193, y+21, 5, tint);
     char line[160];
     snprintf(line, sizeof line, "%s  ·  %.2s:%.2s%s", status, d->id+12, d->id+15, detail);
@@ -1108,6 +1124,11 @@ static void device_row(cairo_t *c, const AllPlaySettings *s, const PairedDevice 
         return;
     }
     if (s->drive>=0) {
+        if (d->flags & DEVICE_IAP) {
+            bool manual=(d->flags & DEVICE_MANUAL_ONLY)!=0;
+            button(c,492,y,130,62,manual?"仅手动":"自动连",manual?SUBTLE:0xe5f5eb,
+                   manual?INK:0x117440,true);
+        }
         bool primary=!strcmp(d->id,s->prefs.primary) && !strcmp(s->prefs.adapter,s->devices.adapter);
         button(c,634,y,132,62,primary?"主力手机":"设主力",primary?0xe5f5eb:SUBTLE,primary?0x117440:INK,true);
     }

@@ -43,6 +43,35 @@ if [ -d "$log" ] || [ -L "$log" ] || ! mv -f "$tmp" "$log"; then
 fi
 trap 'status=$?; echo "restart_media exit=$status"; exit "$status"' EXIT
 cd "$base/bin"
+
+# Refuse a mismatched packaged target before touching a running instance.
+# Legacy developer builds without a versioned manifest keep their own path.
+verify_host_lib() {
+    record=$(awk -v name="/$1.so." 'index($6,name) {
+        if (NF != 6 || (path && (path!=$6 || inode!=$5))) { bad=1; exit }
+        path=$6; inode=$5
+    } END { if (bad || !path || !inode) exit 1; print inode,path }' "/proc/$qt_host/maps") || return 1
+    file=${record#* }
+    [ "$(stat -Lc %i "$file")" = "${record%% *}" ] || return 1
+    expected=$(sed -n "s/^ALLPLAY_QTCAR_${2}_BUILD_ID=//p" "$manifest")
+    [ "${#expected}" = 40 ] || return 1
+    case "$expected" in *[!a-f0-9]*) return 1;; esac
+    header=$(od -An -v -tx1 -N65536 "$file" | tr -d ' \n')
+    case "$header" in 7f454c460201*040000001400000003000000474e5500"$expected"*) return 0;; esac
+    return 1
+}
+if [ -d "$base/compatibility" ]; then
+    grep -qi 'model name.*Intel.*Atom' /proc/cpuinfo || { echo "Intel Atom MCU2 required"; exit 1; }
+    fw=$(cat /etc/customer-version)
+    case "$fw" in 2026.26.200.11|2026.2.11) ;; *) echo "Unknown QtCar target"; exit 1;; esac
+    manifest="$base/compatibility/$fw/qtcar.buildids"
+    qt_host=$(cat /run/service/qtcar/qtcar.pid)
+    case "$qt_host" in ''|*[!0-9]*) exit 1;; esac
+    [ -f "$manifest" ] && verify_host_lib libQtCarGUI GUI &&
+        verify_host_lib libQtCarUIFramework FRAMEWORK && verify_host_lib libQtCore QTCORE &&
+        [ "$qt_host" = "$(cat /run/service/qtcar/qtcar.pid)" ] ||
+        { echo "QtCar Build IDs incompatible or unavailable. Keeping existing services."; exit 1; }
+fi
 # A USB-triggered run comes from udev without sshd's inherited XPin exception.
 # Allow the Bm Carplay binaries before launching them.
 if [ -x /usr/bin/xpin ] && [ -e /sys/kernel/security/xpin/control ]; then
@@ -53,6 +82,7 @@ fi
 exe_matches() {
     case "$(readlink "/proc/$1/exe" 2>/dev/null)" in
         "$2"|"$2 (deleted)") return 0 ;;
+        /tmp/.allplay-updates/candidate/"${2#"$base"/}"|/tmp/.allplay-updates/previous/"${2#"$base"/}") return 0 ;;
     esac
     return 1
 }
@@ -147,6 +177,31 @@ if [ -x /usr/bin/pw-cli ]; then
 fi
 timeout 4 /sbin/chpst -u "$user" /usr/bin/audioctl stream-dump | grep -qx 'ok' ||
     { echo "Cannot read native audiod stream state" >&2; exit 1; }
+
+# Only replace a stale updater after permissions and audio preflight
+# are ready. Leave an identical process (including launch checks) alone.
+if [ -x ./allplay-updater ]; then
+    updater_running=false
+    for pid in $(pgrep -x allplay-updater 2>/dev/null || :); do
+        exe_matches "$pid" "$base/bin/allplay-updater" || continue
+        if cmp -s "/proc/$pid/exe" ./allplay-updater; then
+            updater_running=true
+            continue
+        fi
+        kill -TERM "$pid" 2>/dev/null || :
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            exe_matches "$pid" "$base/bin/allplay-updater" || break
+            sleep 0.1
+        done
+        if exe_matches "$pid" "$base/bin/allplay-updater"; then
+            echo "WARNING: Previous updater is still running" >&2
+            updater_running=true
+        fi
+    done
+    if [ "$updater_running" = false ]; then
+        nohup ./allplay-updater </dev/null >/dev/null 2>&1 &
+    fi
+fi
 
 # Intel Atom cars have no kernel Bluetooth/BlueZ; allplay-btbridge exposes the
 # native Synergy/BSA controller as org.bluez for rootd. Stop an older bridge
@@ -312,6 +367,8 @@ set -- /sbin/chpst -u "$user" /usr/bin/env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin
     PIPEWIRE_CONFIG_NAME="$PIPEWIRE_CONFIG_NAME" ALLPLAY_MIC="${ALLPLAY_MIC-on}" \
     ALLPLAY_COLOR="${ALLPLAY_COLOR-auto}" ALLPLAY_XSHM="${ALLPLAY_XSHM-1}" ALLPLAY_DRI3="${ALLPLAY_DRI3-auto}" \
     ALLPLAY_DRI3_OVERLAP="${ALLPLAY_DRI3_OVERLAP-auto}" ALLPLAY_CHROMA="${ALLPLAY_CHROMA-auto}" \
+    ALLPLAY_WIRED="${ALLPLAY_WIRED-0}" ALLPLAY_MEDIA_CARD="${ALLPLAY_MEDIA_CARD-0}" \
+    ALLPLAY_AUDIO_RESEND="${ALLPLAY_AUDIO_RESEND-1}" \
     ALLPLAY_SHARED_FRAMES="${ALLPLAY_SHARED_FRAMES-1}" ALLPLAY_PACING="${ALLPLAY_PACING-on}"
 if [ -n "$LIBVA_DRIVER_NAME" ]; then
     set -- "$@" "LIBVA_DRIVER_NAME=$LIBVA_DRIVER_NAME"

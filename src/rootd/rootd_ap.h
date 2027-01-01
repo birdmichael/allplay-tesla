@@ -22,6 +22,7 @@ bool rootd_ap_start(DBusConnection *bus, const HotspotInfo *info);
 bool rootd_ap_start_24ghz(DBusConnection *bus, const HotspotInfo *info);
 bool rootd_ap_stop(DBusConnection *bus);
 bool rootd_ap_recover(void);
+int rootd_ap_beacon(long long now);
 int rootd_ap_enabled(DBusConnection *bus);
 bool rootd_ap_matches(const Hotspot *link);
 // Read the primary channel of the active AP, not the station or desired channel.

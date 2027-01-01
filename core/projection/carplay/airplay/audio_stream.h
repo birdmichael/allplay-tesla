@@ -39,7 +39,7 @@ public:
                 const std::vector<uint8_t>& sharedSecret,
                 const std::string& streamConnectionIdDecimal,
                 AudioCodec codec, int sampleRate, int channels,
-                core::IAudioOutput* output);
+                core::IAudioOutput* output, core::UdpPeer resendPeer = {}, uint16_t resendPort = 0);
     ~AudioStream();
     AudioStream(const AudioStream&) = delete;
 
@@ -71,6 +71,8 @@ public:
 private:
     void run();
 
+    core::UdpPeer resendPeer_{};
+    uint16_t resendPort_ = 0;
     bool mainMusic_ = false;
     std::unique_ptr<core::IUdpSocket> dataSock_, controlSock_;
     std::unique_ptr<AudioUplink> input_;

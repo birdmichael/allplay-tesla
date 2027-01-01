@@ -9,6 +9,7 @@ void updateAudioMix(allplay::AudioMix mix, bool reset);
 // Receiver control thread only. Pause events are scoped to one phone session.
 bool takeMusicPause(uint64_t generation, bool controlsReady);
 int musicOutputState();
+uint64_t lastAudibleStream();
 bool nativeMusicKeys(uint64_t generation);
 
 // The navigation PCM itself stays enabled even when no prompt is playing.

@@ -64,7 +64,7 @@ static bool valid_row(const PairedDevices *list, size_t i) {
     const PairedDevice *row = &list->items[i];
     char clean[sizeof row->name];
     return device_id_valid(row->id) && (!i || strcmp(list->items[i-1].id, row->id) < 0) &&
-           row->flags <= 255 && memchr(row->name, 0, sizeof row->name) &&
+           row->flags <= 511 && (!(row->flags & DEVICE_MANUAL_ONLY) || (row->flags & DEVICE_IAP)) && memchr(row->name, 0, sizeof row->name) &&
            device_copy_name(clean, sizeof clean, row->name) && !strcmp(clean, row->name);
 }
 
@@ -108,7 +108,7 @@ bool devices_read(const char *path, PairedDevices *out) {
         if (!sep || sep - p != DEVICE_ID_SIZE - 1) return false;
         memcpy(row->id, p, DEVICE_ID_SIZE - 1);
         p = sep + 1;
-        if (!decimal(&p, ' ', 255, &row->flags)) return false;
+        if (!decimal(&p, ' ', 511, &row->flags)) return false;
         char *end = strchr(p, '\n');
         if (!end || (size_t)(end - p) >= sizeof row->name) return false;
         memcpy(row->name, p, end - p);

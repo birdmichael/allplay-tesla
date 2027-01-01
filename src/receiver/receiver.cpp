@@ -2,10 +2,17 @@
 // AllPlay owns the network/decoder threads. Only the pump writes stdout.
 #define CARPLAY_CONTROLS_CAIRO
 #include "frame_transport.h"
+#include "update_client.h"
 #include "session_cards.h"
+#ifdef ALLPLAY_WIRED
+#include "wired/wired_manager.h"
+#include "notices.h"
+#include "media_panel/media_panel.h"
+#endif
 #include "cover_art.h"
 #include <ctime>
 #include "airplay/server.h"
+#include "airplay/video_stream.h"
 #include "receiver_touch.h"
 #include "adapter_address.h"
 #include "app_icon.h"
@@ -25,6 +32,7 @@
 #include "nv12_rgb565.h"
 #include "nv12_bgr0.h"
 #include "video_pacing.h"
+#include "playback_guard.h"
 #include "video_quality.h"
 #include "video_metrics.h"
 #include "media/ffmpeg_decoder.h"
@@ -112,6 +120,10 @@ class Video final : public core::IVideoOutput {
         notify();
     }
 public:
+    std::atomic<uint64_t> received{0};
+    // Never block the UI or audio pump on a wedged decoder. The next
+    // input consumes this request on the decoder's own thread.
+    std::atomic<bool> rebuildChain{false};
     const int ready = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     explicit Video(const NativeVideo& output) {
         decoder.setHardwareDevice(output.device(), output.supportsHevc());
@@ -150,6 +162,7 @@ public:
     void configure(core::VideoCodec codec, int, int, const std::vector<uint8_t>& data) override {
         std::lock_guard<std::mutex> lock(decoderMutex);
         needKeyFrame = false;
+        rebuildChain=false;
         auto action = decoder.configure(codec, data);
         std::lock_guard<std::mutex> publish(pictureMutex);
         if (action == Decoder::Action::Unchanged && !latest.error) return;
@@ -160,6 +173,12 @@ public:
     }
     bool feedAnnexBTimed(const uint8_t* bytes, size_t length, int64_t ptsUs, int64_t arrivalUs) override {
         std::lock_guard<std::mutex> lock(decoderMutex);
+        ++received;
+        if (rebuildChain.exchange(false)) {
+            decoder.reset();
+            if (!core::airplay::ScreenStream::isRandomAccess(decoder.codec(), bytes, length))
+                return false;
+        }
         if (needKeyFrame) {
             needKeyFrame = false;
             return false; // Request an IDR for the new decoder's reference chain.
@@ -189,6 +208,7 @@ public:
     }
     void flush() override {
         std::lock_guard<std::mutex> lock(decoderMutex);
+        rebuildChain=false;
         splitArea = false;
         headersLogged = 0;
         needKeyFrame = false;
@@ -533,12 +553,22 @@ struct ViewAreas {
 };
 
 struct Pump {
-    Receiver& rx;
+    Receiver& wireless;
     Video& video;
     NativeVideo& output;
     allplay::VehicleInputs &inputs;
 #ifdef ALLPLAY_PARK_VIDEO
     allplay::ParkDisplay &park;
+#endif
+    Receiver *current = &wireless;
+#ifdef ALLPLAY_WIRED
+    allplay::wired::WiredManager *wired = nullptr;
+    allplay::media_panel::MediaPanelBridge *panel = nullptr;
+    std::atomic<int> *pendingKey = nullptr;
+    uint64_t publishedMusic = 0;
+    bool wiredFrame = false;
+    Clock::time_point wiredDeadline{};
+    uint64_t panelGeneration = 0;
 #endif
     allplay::TouchInput touch{};
     const bool pacing = pacingEnabled();
@@ -573,7 +603,7 @@ struct Pump {
     int64_t count = 0, longFrames = 0;
     clock_t cpu = std::clock();
     bool warmed = false;
-    void publish(Page page) {
+    void publish(Page page, bool idle) {
         if (dashboard < 0) return;
         const auto now = Clock::now();
         int stage = page == Page::Video ? 2 : page == Page::Connecting ? 1 : page == Page::Error ? 3 : 0;
@@ -612,9 +642,10 @@ struct Pump {
 #endif
         if (pwrite(dashboard, &info, sizeof info, 0) != sizeof info) dashboard = -1;
         nextReport = now + 1s;
+        update_send(idle ? 'I' : 'B');
     }
 
-    ~Pump() { touch.reset(rx); }
+    ~Pump() { if (current==&wireless) touch.reset(wireless); }
 
     // Sample only fully submitted, new decoder frames. Static picture refreshes
     // and layout redraws do not count. The compositor can still merge frames.
@@ -672,6 +703,7 @@ struct Pump {
     }
 
     void event(const std::string& line) {
+        auto &rx = *current;
         char command[16], tail;
         int a, b;
         if (std::sscanf(line.c_str(), "%15s %d %d %c", command, &a, &b, &tail) != 3) return;
@@ -718,7 +750,10 @@ struct Pump {
         } else if (action == "session" && a >= 0 && a <= 2) {
             info.paused = pausedPage = a == 1;
             ++layout;
-            rx.pauseConnections(a != 0);
+            wireless.pauseConnections(a != 0);
+#ifdef ALLPLAY_WIRED
+            if (wired && a) wired->cancel();
+#endif
             reconnect = a == 2 ? Clock::now() + 1500ms : Clock::time_point{};
             nextReport = {};
         } else if (action == "slot") {
@@ -764,20 +799,61 @@ struct Pump {
         std::fprintf(stderr, "AllPlay video pacing=%s maxFPS=%d keyframes=on-demand\n",
                      pacing ? "on" : "off", nativeMaxFps);
         bool active = false, direct = false;
+        allplay::PlaybackGuard watch;
         uint64_t source = 0;
         // Let the viewer announce its mapping before allocating two more
         // full-sized pipe buffers. HID and connection events still wake ppoll.
         const auto handshakeUntil = Clock::now() + 250ms;
         Clock::time_point slotDeadline{};
         while (!stopping) {
+            Receiver *next = &wireless;
+#ifdef ALLPLAY_WIRED
+            auto retained = wired ? wired->activeReceiver() : nullptr;
+            if (retained) next = retained.get();
+            if (current != next) {
+                // No old HID, route request or frame may leak into another transport.
+                current = next;
+                touch = {};
+                areas = {};
+                ++layout;
+                pacer.reset();
+                if (pendingKey) pendingKey->store(-1);
+                wiredFrame=false;
+                wiredDeadline=Clock::now()+20s;
+            }
+#endif
+            auto &rx = *next;
             if (reconnect != Clock::time_point{} && Clock::now() >= reconnect) {
-                rx.pauseConnections(false);
+                wireless.pauseConnections(false);
                 reconnect = {};
             }
             const auto controls = rx.controlsGeneration();
             const bool native = nativeMusicKeys(controls);
             inputs.poll(rx, wheelMode == DRIVE_WHEEL_CAR || (wheelMode == DRIVE_WHEEL_AUTO && native));
             const bool musicControls = inputs.canPauseMusic() && rx.sessionActive() && !info.paused;
+#ifdef ALLPLAY_WIRED
+            if (panel) {
+                if (panelGeneration!=controls) {
+                    pendingKey->store(-1);
+                    panelGeneration=controls;
+                }
+                const bool playing = musicControls && !native && musicOutputState()==DRIVE_MUSIC_PLAYING;
+                const auto stream = lastAudibleStream();
+                if (playing && stream && stream!=publishedMusic) {
+                    panel->on_media_audio_started();
+                    publishedMusic=stream;
+                }
+                if (publishedMusic && (native || !rx.sessionActive() || info.paused)) {
+                    panel->clear();
+                    publishedMusic=0;
+                }
+                int key = pendingKey->exchange(-1);
+                if (key >= 0 && musicControls && !native && controls) {
+                    auto command = static_cast<core::MediaKey>(key);
+                    if (rx.sendMediaKey(command,true,controls)) rx.sendMediaKey(command,false,controls);
+                }
+            }
+#endif
             if (takeMusicPause(controls, musicControls)) {
                 const bool pressed = rx.sendMediaKey(core::MediaKey::Pause, true, controls);
                 const bool released = pressed && rx.sendMediaKey(core::MediaKey::Pause, false, controls);
@@ -788,12 +864,24 @@ struct Pump {
             const bool parkedVideo = park.update();
 #endif
             const bool connected = rx.sessionActive();
-            const bool connecting = !connected && rx.connecting();
+            const bool connecting = !connected && (current!=&wireless || rx.connecting());
             status.update(connected, connecting, Clock::now(), info.paused);
             status.inputs(inputs.ready());
             auto pic = video.snapshot();
+#ifdef ALLPLAY_WIRED
+            if (retained && !wiredFrame) {
+                wiredFrame=connected && pic.frame && !pic.error;
+                if (!wiredFrame && Clock::now()>=wiredDeadline) wired->cancel();
+            }
+#endif
             if (active && !connected) {
                 allplay::sessionCards.reset();
+#ifdef ALLPLAY_WIRED
+                if (panel) {
+                    panel->clear();
+                    publishedMusic=0;
+                }
+#endif
                 warmed = false;
                 output.releaseSession();
                 canvas.quality = {};
@@ -829,6 +917,23 @@ struct Pump {
                 warmed = false;
             }
             // Recover only while a session lacks a picture or reports an error.
+            const bool visible = page==Page::Video && !display.hidden && !info.paused &&
+                                 pic.codec==CARPLAY_CODEC_HEVC &&
+                                 canvas.offset==canvas.bytes.size() && rendering==layout
+#ifdef ALLPLAY_PARK_VIDEO
+                                 && !parkedVideo
+#endif
+                                 ;
+            const auto action=watch.step(micros(now)/1000,video.received.load(),written,visible);
+            if (action!=allplay::PlaybackGuard::NoneNeeded) {
+                std::fprintf(stderr,"HEVC no progress rx=%llu decoded=%llu submitted=%llu recovery=%s\n",
+                    (unsigned long long)video.received.load(),(unsigned long long)pic.number,
+                    (unsigned long long)written,action==allplay::PlaybackGuard::Recover?"chain":"keyframe");
+                if (action==allplay::PlaybackGuard::Recover) {
+                    video.rebuildChain.store(true);
+                    pacer.reset();
+                } else rx.requestKeyFrameNow();
+            }
             // A static navigation screen is a perfectly good picture.
             if (!connected || page == Page::Video) keyframe = {};
             else if (keyframe == Clock::time_point{}) keyframe = now + 3s;
@@ -836,7 +941,11 @@ struct Pump {
                 rx.requestKeyFrameNow();
                 keyframe = now + 10s;
             }
-            publish(page);
+            bool updateIdle = page == Page::Waiting && !connected && !connecting && !active;
+#ifdef ALLPLAY_PARK_VIDEO
+            updateIdle = updateIdle && !parkedVideo;
+#endif
+            publish(page, updateIdle);
             const bool previousSplit = areas.active;
             areas.sync(rx, pic, page == Page::Video);
             const bool split = areas.active;
@@ -1068,6 +1177,27 @@ int receive([[maybe_unused]] const char* state) {
     cfg.parkVideo = player;
 #endif
     inputs.configure(cfg);
+#ifdef ALLPLAY_WIRED
+    std::atomic<int> pendingKey{-1};
+    std::unique_ptr<allplay::media_panel::MediaPanelBridge> panel;
+    if (pipeFlagEnabled("ALLPLAY_MEDIA_CARD")) {
+        panel = std::make_unique<allplay::media_panel::MediaPanelBridge>();
+        panel->set_callback([&](core::MediaKey key) { pendingKey.store(int(key)); });
+        if (!panel->start()) {
+            std::fputs("Media bridge unavailable, retaining local controls only\n", stderr);
+            panel.reset();
+        }
+        cfg.projectionServices.externalPanel = bool(panel);
+    }
+    cfg.projectionServices.nowPlaying = [&](const allplay::NowPlayingInfo& n) {
+        allplay::sessionCards.update(n);
+        if (panel) panel->update_now_playing(n);
+    };
+    cfg.projectionServices.artwork = [&](const std::vector<uint8_t>& bytes) {
+        allplay::sessionCards.cover(bytes);
+        if (panel) panel->update_artwork(bytes);
+    };
+#endif
 #ifdef ALLPLAY_PARK_VIDEO
     // Vehicle and display controls operate on the active item of either source.
     allplay::ParkRoutes routes(player);
@@ -1100,11 +1230,28 @@ int receive([[maybe_unused]] const char* state) {
 #else
     Pump pump{rx, video, output, inputs};
 #endif
+#ifdef ALLPLAY_WIRED
+    std::unique_ptr<allplay::wired::WiredManager> wired;
+    if (panel) {
+        pump.pendingKey = &pendingKey;
+        pump.panel = panel.get();
+    }
+    if (pipeFlagEnabled("ALLPLAY_WIRED") && cfg.mfiIdentity) {
+        wired = std::make_unique<allplay::wired::WiredManager>(cfg,rx);
+        if (wired->start()) pump.wired = wired.get();
+    }
+#endif
     return pump.run();
 }
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef ALLPLAY_WIRED
+    if (argc == 2 && !std::strcmp(argv[1], "--licenses")) {
+        std::fputs(projectionNotices, stdout);
+        return 0;
+    }
+#endif
     if (argc == 2 && !std::strcmp(argv[1], "--check-audio")) return checkMediaOutput();
     if (argc == 2 && !std::strcmp(argv[1], "--check")) {
         // No network, display, identity, or audio device access.

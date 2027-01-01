@@ -186,12 +186,30 @@ static void drive_devices(AllPlaySettings *s, long long now) {
     }
 }
 
+static bool refresh_update(AllPlaySettings *s) {
+    struct UpdateDisplay d={0};
+    FILE *file=fopen("/run/allplay-update.status","r");
+    if (file) {
+        if (fscanf(file,"%d %d %lld %31s %159[^\n] %191[^\n]",&d.flags,&d.build,
+                   &d.checked,d.version,d.status,d.notes)<5) d.flags=0;
+        fclose(file);
+    }
+    if (memcmp(&d,&s->update,sizeof d)) {
+        if (s->update.build!=d.build) s->update_confirm=SETTINGS_NONE;
+        s->update=d;
+        return true;
+    }
+    return false;
+}
+
 bool drive_tick(AllPlaySettings *s, bool hidden) {
     if (s->drive < 0) return false;
     long long now = now_ms();
     bool changed = false;
     if (now >= s->next_status) {
         s->next_status = now + 500;
+        update_send('V');
+        if (s->update_confirm && now>=s->notice_until) s->update_confirm=SETTINGS_NONE;
         HomeState previous = home_state(s);
         DriveStatus next = {0};
         if (pread(s->drive,&next,sizeof next,0) != sizeof next || next.stamp>now ||
@@ -230,6 +248,7 @@ bool drive_tick(AllPlaySettings *s, bool hidden) {
                 next.art=0;
             }
         }
+        if (s->quick && s->update_open && refresh_update(s)) changed=true;
         s->live = next;
         if (now >= s->next_devices || *s->pending_phone) {
             s->next_devices = now+1000;
@@ -263,6 +282,26 @@ static bool switching_possible(const AllPlaySettings *s, const PairedDevice *d) 
 
 static void drive_action(AllPlaySettings *s, SettingsAction action) {
     struct PhoneProfile *p = &s->prefs.phones[s->profile];
+    if (action==SETTINGS_UPDATE) {
+        s->update_open=true; s->update_confirm=SETTINGS_NONE; s->notice=NULL;
+        refresh_update(s);
+        return;
+    }
+    if (action>=SETTINGS_CHECK && action<=SETTINGS_AUTOINSTALL) {
+        if (!s->update_open) return;
+        if ((action==SETTINGS_INSTALL || action==SETTINGS_ROLLBACK ||
+             (action==SETTINGS_AUTOINSTALL && !(s->update.flags&4))) &&
+            (s->update_confirm!=action || now_ms()>=s->notice_until)) {
+            s->update_confirm=action;
+            s->notice="更新原安装目录，下次启动生效。再次点击确认";
+            s->notice_until=now_ms()+6000;
+            return;
+        }
+        s->update_confirm=SETTINGS_NONE;
+        s->notice=update_send("cdirosatx"[action-SETTINGS_CHECK])?"已提交请求":"更新服务不可用";
+        s->notice_until=now_ms()+2500;
+        return;
+    }
     if (action >= SETTINGS_WHEEL && action < SETTINGS_PRIMARY) {
         s->wheel_mode = action - SETTINGS_WHEEL;
         if (s->drive >= 0) {

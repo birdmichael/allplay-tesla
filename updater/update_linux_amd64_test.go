@@ -1,0 +1,247 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func must(t *testing.T, e error) {
+	t.Helper()
+	if e != nil {
+		t.Fatal(e)
+	}
+}
+func put(t *testing.T, p, s string, mode os.FileMode) {
+	t.Helper()
+	must(t, os.MkdirAll(filepath.Dir(p), 0755))
+	must(t, os.WriteFile(p, []byte(s), mode))
+}
+func setup(t *testing.T) {
+	root := t.TempDir()
+	live = root + "/live"
+	store = root + "/store"
+	must(t, os.Mkdir(store, 0700))
+	for name, mode := range files {
+		put(t, live+"/"+name, "old", mode)
+	}
+}
+func TestLocate(t *testing.T) {
+	setup(t)
+	base := filepath.Dir(live)
+	run := base + "/runtime"
+	must(t, os.Mkdir(run, 0755))
+	if d, e := locate(base+"/absent", run); e != nil || d != run {
+		t.Fatal(d, e)
+	}
+	if _, e := locate(base, run); e == nil {
+		t.Fatal("unrecognized home")
+	}
+	put(t, base+"/autostart.sh", "SOURCE=/home/allplay-tesla/live", 0700)
+	if _, e := locate(base, run); e == nil {
+		t.Fatal("different versions")
+	}
+	for name, mode := range files {
+		put(t, run+"/"+name, "old", mode)
+	}
+	if d, e := locate(base, run); e != nil || d != live {
+		t.Fatal(d, e)
+	}
+	put(t, run+"/bin/carplay-view", "other", 0755)
+	if _, e := locate(base, run); e == nil {
+		t.Fatal("conflict")
+	}
+}
+func bundle(t *testing.T, extra string) (Manifest, []byte) {
+	var b bytes.Buffer
+	z := gzip.NewWriter(&b)
+	w := tar.NewWriter(z)
+	add := func(name string, mode int64) {
+		must(t, w.WriteHeader(&tar.Header{Name: "allplay-tesla/" + name, Mode: mode, Size: 3}))
+		_, e := w.Write([]byte("new"))
+		must(t, e)
+	}
+	for name, mode := range files {
+		add(name, int64(mode))
+	}
+	if extra != "" {
+		add(extra, 0755)
+	}
+	must(t, w.Close())
+	must(t, z.Close())
+	return Manifest{Commit: strings.Repeat("b", 40), Size: int64(b.Len()), SHA: hash(b.Bytes())}, b.Bytes()
+}
+func TestArchive(t *testing.T) {
+	setup(t)
+	for _, extra := range []string{"../outside", "bin/carplay-view", "identity/key"} {
+		m, b := bundle(t, extra)
+		if stage(m, b) == nil {
+			t.Fatal(extra)
+		}
+	}
+	m, b := bundle(t, "")
+	b[0] ^= 1
+	if stage(m, b) == nil {
+		t.Fatal("digest")
+	}
+}
+func TestSwap(t *testing.T) {
+	for _, health := range []bool{true, false} {
+		setup(t)
+		m, b := bundle(t, "")
+		must(t, stage(m, b))
+		for _, n := range []string{"phone-state", "wired-pair", "identity"} {
+			put(t, live+"/"+n+"/data", "personal", 0600)
+		}
+		if activate(8, false, func(string) bool { return false }) == nil {
+			t.Fatal("parking gate")
+		}
+		yes := func(string) bool { return true }
+		must(t, activate(8, false, yes))
+		j, e := transaction()
+		must(t, e)
+		if read(live+"/bin/carplay-view") != "new" {
+			t.Fatal("switch")
+		}
+		if activate(9, false, yes) == nil {
+			t.Fatal("pending ignored")
+		}
+		must(t, finish(j, health))
+		if health {
+			put(t, live+"/phone-state/data", "changed", 0600)
+			must(t, activate(8, true, yes))
+			j, e = transaction()
+			must(t, e)
+			must(t, finish(j, true))
+			if read(live+"/phone-state/data") != "changed" {
+				t.Fatal("pair lost")
+			}
+		}
+		if read(live+"/bin/carplay-view") != "old" || read(live+"/identity/data") != "personal" || read(live+"/wired-pair/data") != "personal" {
+			t.Fatal("rollback")
+		}
+	}
+}
+func TestSigned(t *testing.T) {
+	pub, priv, e := ed25519.GenerateKey(nil)
+	must(t, e)
+	publicKey = hex.EncodeToString(pub)
+	m, _ := bundle(t, "")
+	m.Channel = "stable"
+	m.Platform = "atom"
+	m.Firmware = firmware
+	m.Variant = "full"
+	m.Build = 8
+	m.Minimum = 1
+	m.Version = "0.1.0"
+	m.Asset = "bm-carplay-atom-" + firmware + "-full-" + m.Commit + ".tar.gz"
+	b, e := json.Marshal(m)
+	must(t, e)
+	sig := ed25519.Sign(priv, b)
+	_, e = verify(b, sig, "stable")
+	must(t, e)
+	if _, e = verify(b, sig, "preview"); e == nil {
+		t.Fatal("channel")
+	}
+	other := m
+	other.Firmware = "2026.26.200.11"
+	if firmware == other.Firmware {
+		other.Firmware = "2026.2.11"
+	}
+	wrong, _ := json.Marshal(other)
+	if _, e = verify(wrong, ed25519.Sign(priv, wrong), "stable"); e == nil {
+		t.Fatal("foreign firmware")
+	}
+	sig[0] ^= 1
+	if _, e = verify(b, sig, "stable"); e == nil {
+		t.Fatal("tampered")
+	}
+	a := app{current: 7, m: m, State: State{Check: true}}
+	if !a.available() || a.auto(time.Now()) != 'c' {
+		t.Fatal("new version")
+	}
+	a.Highest = 9
+	if a.available() {
+		t.Fatal("replay")
+	}
+}
+func TestPublished(t *testing.T) {
+	if os.Getenv("CHECK_PACKAGE") == "" {
+		t.Skip("optional local CI package")
+	}
+	publicKey = read("/dist/public")
+	sig, e := os.ReadFile("/dist/" + manifestName() + ".sig")
+	must(t, e)
+	b, e := os.ReadFile("/dist/" + manifestName())
+	must(t, e)
+	m, e := verify(b, sig, "stable")
+	must(t, e)
+	archive, e := os.ReadFile("/dist/" + m.Asset)
+	must(t, e)
+	must(t, extract(m, archive, t.TempDir()))
+}
+
+func TestRecovery(t *testing.T) {
+	setup(t)
+	m, b := bundle(t, "")
+	must(t, stage(m, b))
+	old, e := inventory(live)
+	must(t, e)
+	newer, e := inventory(store + "/candidate")
+	must(t, e)
+	// Power lost after durable journal write, before the directory switch.
+	j := Transaction{old, newer, 8, false}
+	must(t, writeJSON("pending", j))
+	must(t, finish(j, false))
+	if read(live+"/bin/carplay-view") != "old" {
+		t.Fatal("changed live")
+	}
+	must(t, activate(8, false, func(string) bool { return true }))
+	// Power lost after promoting the backup but before clearing pending.
+	must(t, os.Rename(store+"/candidate", store+"/previous"))
+	must(t, finish(j, true))
+	put(t, store+"/previous/bin/carplay-view", "altered", 0755)
+	if activate(8, true, func(string) bool { return true }) == nil {
+		t.Fatal("restored corrupted backup")
+	}
+	if read(live+"/bin/carplay-view") != "new" {
+		t.Fatal("damaged live")
+	}
+}
+
+func TestPolicy(t *testing.T) {
+	now := time.Now()
+	receiver.record(5, true)
+	if receiver.idle() {
+		t.Fatal("premature")
+	}
+	receiver.since = now.Add(-11 * time.Second)
+	a := app{current: 8, m: Manifest{Build: 9}, State: State{Download: true}}
+	if a.auto(now) != 'd' {
+		t.Fatal("automatic download")
+	}
+	a.ready = true
+	if a.auto(now) != 0 {
+		t.Fatal("installed without opt in")
+	}
+	a.Install = true
+	if a.auto(now) != 'i' {
+		t.Fatal("automatic install")
+	}
+	receiver.record(5, false)
+	if a.auto(now) != 0 {
+		t.Fatal("active session")
+	}
+	receiver.record(6, true)
+	if receiver.idle() {
+		t.Fatal("new worker")
+	}
+}

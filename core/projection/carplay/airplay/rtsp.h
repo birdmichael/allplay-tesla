@@ -81,6 +81,14 @@ public:
     /// listener must already be bound (start() returned true); this takes ownership and starts accepting.
     void start(std::unique_ptr<core::ITcpListener> listener, Handler handler);
     void stop();
+    // Reserve only an idle listener. A phone on a USB charging cable
+    // cannot evict an existing wireless control stream.
+    bool reserveWired(bool take) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (take && (wired_ || paused_ || stop_.load() || !connStreams_.empty())) return false;
+        wired_ = take;
+        return true;
+    }
     void pauseConnections(bool paused) {
         std::lock_guard<std::mutex> lock(mu_);
         paused_ = paused;
@@ -118,7 +126,7 @@ private:
 
     std::atomic<bool>       stop_{false};
     std::thread             acceptThread_;
-    bool paused_ = false;
+    bool paused_ = false, wired_ = false;
     std::mutex              mu_;
     std::vector<std::shared_ptr<core::ITcpStream>> connStreams_;
     std::vector<std::thread> connThreads_;

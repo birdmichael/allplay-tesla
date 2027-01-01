@@ -343,3 +343,15 @@ allplay_test(drive-panel test_drive_panel.c "${src}/view/settings.c"
 target_compile_definitions(test-drive-panel PRIVATE DEVICES_VIEW_ONLY ALLPLAY_VERSION="${PROJECT_VERSION}")
 target_link_libraries(test-drive-panel PRIVATE adapter_address PkgConfig::CAIRO)
 add_test(NAME release-slots COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/test_release_slots.py")
+
+allplay_test(projection-extensions test_projection_extensions.cpp)
+target_link_libraries(test-projection-extensions PRIVATE allplay_wired allplay_media_panel)
+set_tests_properties(projection-extensions PROPERTIES TIMEOUT 15)
+
+allplay_test(media-ports test_media_ports.cpp)
+target_link_libraries(test-media-ports PRIVATE allplay_media_panel)
+set_tests_properties(media-ports PROPERTIES TIMEOUT 10 RESOURCE_LOCK media_loopback_ports)
+
+allplay_test(resend-stream test_resend_stream.cpp)
+target_link_libraries(test-resend-stream PRIVATE allplay_core Threads::Threads)
+set_tests_properties(resend-stream PROPERTIES TIMEOUT 10)

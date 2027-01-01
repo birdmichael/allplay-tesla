@@ -423,7 +423,10 @@ void EventChannel::run()
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (stop_.load()) break;
-            ++generation_;
+            // The wired and wireless receivers share input and audio sinks.
+            // A freshly created channel must not recycle the last phone's id.
+            static std::atomic<uint64_t> serial{0};
+            generation_ = ++serial;
             videoNotice_ = {};
             received_ = {};
             unsequenced_ = {};

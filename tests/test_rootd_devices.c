@@ -1,6 +1,7 @@
 // No adapter, bus or saved device records. Synthesize GetManagedObjects replies.
 #define _GNU_SOURCE
 #include "rootd_devices.h"
+#include "manual_list.h"
 #include "rootd_reconnect.h"
 #include <fcntl.h>
 #include <stdio.h>
@@ -177,5 +178,23 @@ int main(void) {
         CHECK(!devices_read(PATH, &copy) && copy.ready && copy.count == 4);
     }
     CHECK(!unlink(PATH) && !chdir("/") && !rmdir(dir));
+    char base[]="/tmp/allplay-manual-XXXXXX", storage[64];
+    CHECK(mkdtemp(base));
+    snprintf(storage,sizeof storage,"%s/allplay/bt",base);
+    ManualList saved={.ids={FIRST},.count=1}, restored={0};
+    CHECK(manual_list_file(storage,MAC,&saved,true));
+    CHECK(manual_list_file(storage,MAC,&restored,false) && manual_list_has(&restored,FIRST));
+    CHECK(!manual_list_file(storage,"00:00:00:00:00:00",&restored,true));
+    CHECK(!manual_list_file(storage,"02:00:00:00:00:FE",&restored,false) && !restored.count);
+    CHECK(manual_list_file(storage,MAC,&restored,true));
+    CHECK(manual_list_file(storage,MAC,&saved,false) && saved.count==0);
+    char prefs[128];
+    snprintf(prefs,sizeof prefs,"%s/manual-%s",storage,MAC);
+    CHECK(!unlink(prefs) && !rmdir(storage));
+    CHECK(!symlink(base,storage));
+    CHECK(!manual_list_file(storage,MAC,&saved,true));
+    CHECK(!unlink(storage));
+    snprintf(storage,sizeof storage,"%s/allplay",base);
+    CHECK(!rmdir(storage) && !rmdir(base));
     puts("PASS paired phone inventory, names, policy, stable IDs and atomic snapshots");
 }

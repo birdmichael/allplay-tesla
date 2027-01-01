@@ -34,6 +34,7 @@ MediaRoute cabinRoute("/var/run/audiod/audiod.sock", atomMixer ? nativePlayback 
                       atomMixer ? pauseNativePlayback : nullptr, atomMixer ? nativePlayerRunning : nullptr);
 std::atomic<uint64_t> controlGeneration{0};
 std::atomic<int64_t> musicControlsUntil{0};
+std::atomic<uint64_t> audibleStream{0};
 std::atomic<int64_t> lastOutput{0}, lastInput{0};
 int64_t audioNowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -233,7 +234,7 @@ class Player {
                 std::unique_lock<std::mutex> lock(mutex);
                 const auto queuedMs = queued / queueChannels / 48;
                 buffer.underrun();
-                ready.wait_for(lock, std::chrono::milliseconds(MusicBuffer::restartMs), [&]{
+                ready.wait_for(lock, std::chrono::milliseconds(MusicBuffer::refillMs(queuedMs)), [&]{
                     return stopping.load() || pendingStart || queued >= 24000 * queueChannels;
                 });
                 const bool superseded = pendingStart;
@@ -294,8 +295,10 @@ class Player {
                                    (buffered && (queued >= 36 * 1024 * queueChannels ||
                                                  revision != audioRevision.load()));
                         };
+                        // A fresh burst after a route or policy reset needs the
+                        // same headroom as the first one, even on the same SETUP.
                         if (!ready.wait_until(lock, begin + delay, readyToStart) && buffered &&
-                            !written && MusicBuffer::burst(queued / queueChannels)) {
+                            MusicBuffer::burst(queued / queueChannels)) {
                             ready.wait_until(lock, begin + std::chrono::milliseconds(MusicBuffer::burstMs),
                                              readyToStart);
                         }
@@ -413,8 +416,10 @@ class Player {
             peak = std::max(peak, blockPeak);
             if (music && !alternate && sink->route && blockPeak > 8) {
                 lastOutput = audioNowMs();
-                if (session == controlGeneration.load())
+                if (session && session == controlGeneration.load()) {
                     sink->route->musicWritten(blockStream, session);
+                    audibleStream.store(blockStream);
+                }
             }
             if (n && Clock::now() >= report) {
                 std::fprintf(stderr, "playback device=%s frames_written=%llu underruns=%u stream=%s peak=%d\n",
@@ -526,6 +531,7 @@ public:
 class Audio final : public core::IAudioOutput {
     const Outputs outputs;
     Player player;
+    const bool mediaPcm;
     Codec codec = Codec::AAC_LC;
     int inputRate = 0, inputChannels = 0;
     AVCodecContext* aac = nullptr;
@@ -588,7 +594,7 @@ class Audio final : public core::IAudioOutput {
 
 public:
     explicit Audio(const Outputs& devices, Role role = Role::Main)
-        : outputs(devices), player(outputs, role == Role::Alternate) {}
+        : outputs(devices), player(outputs, role == Role::Alternate), mediaPcm(role == Role::MediaPCM) {}
     ~Audio() override { reset(); }
     std::unique_ptr<core::IAudioOutput> makeStream(Role role) override {
         return std::make_unique<Audio>(outputs, role);
@@ -610,7 +616,23 @@ public:
             configured = opus && status == OPUS_OK;
         } else if (codec == Codec::LPCM) configured = true;
         if (!configured) { error("decoder unavailable"); return; }
-        player.start(codec == Codec::AAC_LC);
+        player.start(codec == Codec::AAC_LC || (mediaPcm && codec==Codec::LPCM));
+    }
+
+    // As in DooperJ/MCU2-CarPlay 53bba5b, decode the following packet
+    // twice. libopus uses PLC when that packet has no in-band FEC.
+    void concealOpusBefore(const uint8_t* next, size_t length) override {
+        if (!configured || !opus || !next || !length || length > 65535) return;
+        int previous = 0;
+        // Avoid generating a long tail across a format change or stream reset.
+        if (opus_decoder_ctl(opus, OPUS_GET_LAST_PACKET_DURATION(&previous)) != OPUS_OK ||
+            previous <= 0 || previous > inputRate / 50 ||
+            opus_packet_get_nb_samples(next, int(length), inputRate) != previous) return;
+        Block decoded(size_t(previous) * inputChannels);
+        const int n = opus_decode(opus, next, int(length), decoded.data(), previous, 1);
+        if (n <= 0) return;
+        const uint8_t* plane = reinterpret_cast<const uint8_t*>(decoded.data());
+        submit(&plane, n, AV_SAMPLE_FMT_S16);
     }
 
     void feed(const uint8_t* data, size_t length, uint32_t stamp) override {
@@ -648,9 +670,16 @@ public:
             for (size_t i = 0; i < decoded.size(); ++i)
                 decoded[i] = int16_t((uint16_t(data[2*i]) << 8) | data[2*i+1]);
             count = int(decoded.size()) / inputChannels;
+            if (mediaPcm && inputRate==rate && inputChannels==queueChannels) {
+                ++frames;
+                samples += count;
+                if (!outputs.media.name.empty())
+                    player.enqueue(std::move(decoded),false,stamp,count,inputRate);
+                return;
+            }
         }
         const uint8_t* plane = reinterpret_cast<const uint8_t*>(decoded.data());
-        submit(&plane, count, AV_SAMPLE_FMT_S16);
+        submit(&plane, count, AV_SAMPLE_FMT_S16,false,stamp);
     }
 
     void reset() override {
@@ -674,6 +703,7 @@ bool takeMusicPause(uint64_t generation, bool controlsReady) {
     if (controlGeneration.load() != generation) {
         controlGeneration = generation;
         lastOutput = lastInput = 0;
+        audibleStream.store(0);
     }
     musicControlsUntil = controlsReady && generation ? audioNowMs() + 250 : 0;
     if (!cabinRoute.takePause(generation)) return false;
@@ -688,6 +718,8 @@ bool nativeMusicKeys(uint64_t generation) {
     return native || cabinRoute.failed() || (atomMixer &&
         (!carAudioEnabled() || !currentMix().gain(false, true, false)));
 }
+
+uint64_t lastAudibleStream() { return audibleStream.load(); }
 
 int musicOutputState() {
     if (!carAudioEnabled() || !currentMix().gain(false, true, false)) return DRIVE_MUSIC_MUTED;

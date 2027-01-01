@@ -1,8 +1,10 @@
+#define _GNU_SOURCE
 // Only BlueZ's cached, bonded phone objects are eligible. A directed
 // ConnectProfile asks BlueZ to page the peer and do its own SDP lookup.
 // Do not start discovery, pair, change trust, unblock, or connect audio.
 #include "rootd_reconnect.h"
 #include "rootd_iap2.h"
+#include "manual_list.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -24,6 +26,12 @@ typedef char DevicePath[DEVICE_PATH_SIZE];
 // The dispatcher alone touches the D-Bus connection and iAP2 sessions.
 // Under this lock the main thread can snapshot status and submit an intent.
 // No blocking bus call runs while the mutex is held.
+static ManualList manualList;
+static const char manualDir[]="/home/thirdparty/allplay/bt";
+static bool manual_only(const char *id) {
+    return manual_list_has(&manualList,id);
+}
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool enabled;
 static DBusConnection *bus;
@@ -145,8 +153,11 @@ static bool waiting_for_direct(long long now) {
 
 void rootd_reconnect_start(DBusConnection *connection, const char *owner, bool client,
                            const AllplayAdapter *adapter) {
+    ManualList saved={0};
+    manual_list_file(manualDir,adapter->address,&saved,false);
     pthread_mutex_lock(&lock);
     bus = connection;
+    manualList = saved;
     memset(&state, 0, sizeof state);
     state.adapter = *adapter;
     snprintf(state.adapter.owner, sizeof state.adapter.owner, "%s", owner);
@@ -272,6 +283,7 @@ static void choose(DBusMessage *m) {
         DevicePath path;
         path_for(path, &state.adapter, phone->id);
         if (!strcmp(path, state.removing)) continue;
+        if (!state.manual[0] && manual_only(phone->id)) continue;
         if (state.manual[0] && strcmp(state.manual, path)) continue;
         // First prefer the selected bond, then live ACL and last success. After
         // an unanswered page walk all candidates in stable path order.
@@ -311,6 +323,7 @@ void rootd_reconnect_status(PairedDevices *list, const AllplayAdapter *adapter) 
         PairedDevice *row = &list->items[i];
         DevicePath path;
         path_for(path, adapter, row->id);
+        if ((row->flags & DEVICE_IAP) && manual_only(row->id)) row->flags |= DEVICE_MANUAL_ONLY;
         if (!strcmp(state.removing, path)) row->flags |= DEVICE_REMOVING;
         else if (!strcmp(state.link, path))
             row->flags |= rx == RX_ACTIVE ? DEVICE_ACTIVE : DEVICE_CONNECTING;
@@ -320,6 +333,38 @@ void rootd_reconnect_status(PairedDevices *list, const AllplayAdapter *adapter) 
             row->flags |= DEVICE_CONNECT_FAILED;
     }
     pthread_mutex_unlock(&lock);
+}
+
+bool rootd_reconnect_manual_only(const char *id, const AllplayAdapter *adapter, bool manual) {
+    if (!adapter || !device_id_valid(id)) return false;
+    pthread_mutex_lock(&lock);
+    ManualList next=manualList;
+    bool ok=same_adapter(adapter);
+    if (ok && manual_only(id)!=manual) {
+        if (manual) {
+            if (next.count==DEVICE_LIMIT) ok=false;
+            else strcpy(next.ids[next.count++],id);
+        } else {
+            for (size_t i=0; i<next.count; ++i) if (!strcmp(next.ids[i],id)) {
+                --next.count;
+                if (i!=next.count) strcpy(next.ids[i],next.ids[next.count]);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&lock);
+        ok=ok && manual_list_file(manualDir,adapter->address,&next,true);
+        pthread_mutex_lock(&lock);
+        ok=ok && same_adapter(adapter);
+        if (ok) {
+            manualList=next;
+            DevicePath path;
+            path_for(path,adapter,id);
+            if (!state.manual[0] && !strcmp(state.target,path)) wait_ms(0);
+            if (!manual && state.phase==WAIT) wait_ms(0);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
 }
 
 bool rootd_reconnect_primary(const char *id, const AllplayAdapter *adapter, bool prefer) {
@@ -434,6 +479,8 @@ static bool accept_connection(const char *device, bool client) {
     if (rootd_iap2_receiver_state() == RX_PAUSED) return false;
     if (!device_on_adapter(&state.adapter, device) || !strcmp(state.removing, device)) return false;
     if (state.manual[0] && strcmp(device, state.manual)) return false;
+    const char *id = device + strlen(state.adapter.path) + strlen("/dev_");
+    if (!state.manual[0] && strcmp(state.link,device) && manual_only(id)) return false;
     if (!client) {
         // Both inbound profiles may belong to one handoff. Never attribute a
         // second phone to an existing AirPlay session.

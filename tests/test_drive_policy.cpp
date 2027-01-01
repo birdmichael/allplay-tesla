@@ -110,8 +110,14 @@ int main() {
     link.receive(0x5201,Params().u8(1,0).encode(),10);
     assert(sessionCards.read().remaining_m == -1);
     Params item;
-    item.str(1,"测试标题").str(4,"测试艺人");
-    sessionCards.playing(Params().group(0,item).encode());
+    item.str(1,"测试标题").u32(4,210000).str(12,"测试艺人");
+    NowPlayingDecoder media;
+    media.services.nowPlaying = [](const auto &n){ sessionCards.update(n); };
+    media.onNowPlaying(Params().group(0,item).encode());
+    assert(!strcmp(sessionCards.read().artist,"测试艺人"));
+    assert(sessionCards.read().duration_ms==210000);
+    media.onNowPlaying(Params().group(0,Params().str(12,"歌手")).encode());
+    assert(!strcmp(sessionCards.read().artist,"歌手"));
     assert(!strcmp(sessionCards.read().title,"测试标题"));
     cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_RGB24,64,64);
     auto *ctx = cairo_create(surface);

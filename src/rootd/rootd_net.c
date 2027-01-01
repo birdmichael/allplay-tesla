@@ -61,6 +61,10 @@ int wifi_exec(const char *const args[], char *output, size_t cap) {
 }
 
 int wifi_bcm_channel(char *output, size_t cap) {
+    return wifi_bcm_status("channel",output,cap);
+}
+
+int wifi_bcm_status(const char *query, char *output, size_t cap) {
     const char *argv[MAX_ARGS] = {"/usr/bin/timeout", "2", "/usr/bin/wl"};
-    return execute(argv, 3, (const char *[]){"-i", ROOTD_AP_NAME, "channel", NULL}, output, cap);
+    return execute(argv, 3, (const char *[]){"-i", ROOTD_AP_NAME, query, NULL}, output, cap);
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "drive_status.h"
+#include "now_playing.h"
 #include "iap2/wire.h"
 #include <map>
 #include <algorithm>
@@ -111,31 +112,46 @@ public:
         seen=revision;
         return true;
     }
-    void playing(const std::vector<uint8_t>& bytes) {
-        if (!enabled || bytes.size() > 8192) return;
-        Fields f, item;
-        if (!core::iap2::parseParams(bytes.data(), bytes.size(), &f)) return;
-        auto *p = core::iap2::findParam(f, 0);
-        if (!p || !core::iap2::parseParams(p->payload.data(), p->payload.size(), &item)) return;
+    void update(const NowPlayingInfo& n) {
         std::lock_guard<std::mutex> guard(lock);
-        if (!core::iap2::findParam(item,1)) return;
-        if (data.title[0] && text(item,1)!=data.title) {
+        if (!enabled) return;
+        auto now = Clock::now();
+        const bool changed = (data.track && n.trackId && data.track != n.trackId) ||
+            (data.title[0] && n.title != data.title && !(data.track && data.track == n.trackId));
+        if (changed) {
             image.clear();
             ++revision;
+            data.elapsed_ms = 0;
+        } else if (data.playback==1 && data.duration_ms) {
+            data.elapsed_ms = position(now);
         }
-        put(data.title, text(item, 1));
-        put(data.artist, text(item, 4));
-        media = Clock::now();
+        if (n.hasElapsed) data.elapsed_ms = n.elapsedMs;
+        data.track = n.trackId;
+        data.playback = n.playbackStatus;
+        data.duration_ms = n.durationMs;
+        put(data.title,n.title);
+        put(data.artist,n.artist);
+        put(data.album,n.album);
+        media = now;
+    }
+    uint32_t position(Clock::time_point now) const {
+        if (!data.duration_ms) return 0;
+        auto offset = data.playback == 1 ?
+            std::chrono::duration_cast<std::chrono::milliseconds>(now-media).count() : 0;
+        return static_cast<uint32_t>(std::min<int64_t>(data.duration_ms,data.elapsed_ms+offset));
     }
     DriveCards read() {
         std::lock_guard<std::mutex> guard(lock);
         if (Clock::now()-nav > std::chrono::seconds(15)) clearNav();
-        if (data.title[0] && Clock::now()-media > std::chrono::minutes(5)) {
+        if (data.title[0] && Clock::now()-media > std::chrono::milliseconds(300000LL + data.duration_ms)) {
             image.clear();
             ++revision;
-            put(data.title, {}); put(data.artist, {});
+            put(data.title, {}); put(data.artist, {}); put(data.album, {});
+            data.track = data.elapsed_ms = data.duration_ms = data.playback = 0;
         }
-        return enabled ? data : DriveCards{};
+        DriveCards result = data;
+        result.elapsed_ms = position(Clock::now());
+        return enabled ? result : DriveCards{};
     }
 };
 inline SessionCards sessionCards;

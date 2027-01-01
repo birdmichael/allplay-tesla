@@ -68,6 +68,7 @@ public:
 
     bool start(const ReceiverConfig& cfg, const core::PlatformServices& services, std::string* err);
     void stop();
+    bool reserveWired(bool take) { return rtsp_ && rtsp_->reserveWired(take); }
     void pauseConnections(bool paused) { if (rtsp_) rtsp_->pauseConnections(paused); }
     bool running() const { return rtsp_ != nullptr; }
 

@@ -367,11 +367,15 @@ static void phones_page(Panel *p) {
             char detail[100];
             snprintf(detail,sizeof detail,"%s  ·  %.2s:%.2s",state,d->id+12,d->id+15);
             panel_icon(c,l+23,y,PANEL_PHONES,active?p->accent:SECONDARY);
-            device_name(c,d,l+62,y-17,r-l-474,false);
+            device_name(c,d,l+62,y-17,r-l-(scan?474:617),false);
             label(c,detail,l+62,y+22,21,false,active?CONNECTED:SECONDARY);
         }
         if (scan) option(p,r-137,y,137,"配对",can_pair(s,d)?SETTINGS_PAIR+i:SETTINGS_DISABLED,true);
         else {
+            if (f&DEVICE_IAP) {
+                bool manual=(f&DEVICE_MANUAL_ONLY)!=0;
+                option(p,r-538,y,131,manual?"仅手动":"自动回连",SETTINGS_AUTO_LINK+i,false);
+            }
             option(p,r-397,y,131,primary?"主力手机":"设为主力",SETTINGS_PRIMARY+i,primary);
             if (!active) {
                 bool change=switching_possible(s,d);
@@ -501,8 +505,38 @@ static void hotspot_page(Panel *p) {
     }
 }
 
+static void update_page(Panel *p) {
+    const AllPlaySettings *s=p->s;
+    const struct UpdateDisplay *u=&s->update;
+    int f=u->flags, l=p->left, w=(p->right-l-24)/3;
+    bool online=f&128, available=f&16, ready=f&32;
+    char version[128], last[100]="尚未检查";
+    snprintf(version,sizeof version,"当前 " ALLPLAY_VERSION);
+    if(u->build>0) snprintf(version,sizeof version,"当前 " ALLPLAY_VERSION "    最新 %s (#%d)",u->version,u->build);
+    time_t stamp=u->checked;
+    struct tm tm;
+    if(stamp>0 && localtime_r(&stamp,&tm)) strftime(last,sizeof last,"上次检查  %m-%d %H:%M",&tm);
+    panel_group(p,98,346);
+    row_text(p,152,version,u->status[0]?u->status:"更新服务不可用，请检查完整包");
+    if(p->c && u->notes[0]) label(p->c,u->notes,l+6,228,22,false,SECONDARY);
+    option(p,l,294,w,"检查更新",online?SETTINGS_CHECK:SETTINGS_DISABLED,false);
+    option(p,l+w+12,294,w,ready?(s->update_confirm==SETTINGS_INSTALL?"确认安装":"安装更新"):"下载更新",
+           available?(ready?SETTINGS_INSTALL:SETTINGS_DOWNLOAD):SETTINGS_DISABLED,true);
+    option(p,l+2*w+24,294,w,"忽略此版本",available?SETTINGS_IGNORE:SETTINGS_DISABLED,false);
+    panel_group(p,364,750);
+    toggle_row(p,416,"自动检查更新",last,f&1,online?SETTINGS_AUTOCHECK:SETTINGS_DISABLED);
+    rule(p,464);
+    toggle_row(p,511,"自动下载更新","空闲时下载安装包",f&2,online?SETTINGS_AUTODOWNLOAD:SETTINGS_DISABLED);
+    rule(p,559);
+    toggle_row(p,607,"自动安装更新","仅在 P 挡静止且无投屏时安装，下次启动生效",f&4,online?SETTINGS_AUTOINSTALL:SETTINGS_DISABLED);
+    rule(p,655);
+    toggle_row(p,702,"体验版通道",f&8?"跟随主分支构建":"仅接收稳定版",f&8,online?SETTINGS_CHANNEL:SETTINGS_DISABLED);
+    option(p,l,812,w+60,s->update_confirm==SETTINGS_ROLLBACK?"确认回退":"回退上一版本",f&64?SETTINGS_ROLLBACK:SETTINGS_DISABLED,false);
+}
 static void advanced_page(Panel *p) {
     const AllPlaySettings *s=p->s;
+    if(s->update_open) { update_page(p); return; }
+    option(p,p->right-252,590,248,"软件更新",SETTINGS_UPDATE,false);
     panel_group(p,99,492);
     toggle_row(p,156,"导航与音乐卡片","重新连接后订阅手机提供的信息",s->prefs.cards,SETTINGS_CARDS);
     rule(p,225);
@@ -562,7 +596,7 @@ static SettingsAction panel_layout(cairo_t *c,const AllPlaySettings *s,int w,int
         return p.hit;
     }
     if (c) {
-        label(c,titles[s->tab],p.left-19,51,40,true,INK);
+        label(c,s->update_open?"软件更新":titles[s->tab],p.left-19,51,40,true,INK);
         if (s->tab==PANEL_HOME && !s->mfi_missing && s->live.connected_since && s->live.stage==2) {
             char duration[72];
             long long min=(s->live.stamp-s->live.connected_since)/60000;

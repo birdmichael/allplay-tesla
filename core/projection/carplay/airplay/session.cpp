@@ -451,10 +451,18 @@ RtspResponse Session::handleSetup(const RtspRequest& req)
                 if (!services_ || !services_->makeUdpSocket || !audio_ || shared_.empty()) continue;
                 const AudioFmt fmt = parseAudioFormat(bplist::uintOf(bplist::dictGet(s, "audioFormat")));
                 using Role = core::IAudioOutput::Role;
-                const auto role = type == 101 ? Role::Alternate : Role::Main;
+                const bool musicPcm = type==100 && fmt.codec==AudioCodec::LPCM &&
+                    fmt.channels==2 && (fmt.rate==44100 || fmt.rate==48000) &&
+                    bplist::strOf(bplist::dictGet(s,"audioType"))=="media" &&
+                    !bplist::boolOf(bplist::dictGet(s,"input")) && !bplist::uintOf(bplist::dictGet(s,"input"));
+                const auto role = type==101 ? Role::Alternate : musicPcm ? Role::MediaPCM : Role::Main;
+                const auto port = bplist::uintOf(bplist::dictGet(s, "controlPort"));
+                // Only authenticated AAC music may request recovery from its own control peer.
+                const bool recover = type==102 && fmt.codec==AudioCodec::AAC_LC && req.encrypted &&
+                                     req.verifiedPeer.valid && port>=1024 && port<=65535;
                 auto stream = std::make_unique<AudioStream>(role,
                     services_->makeUdpSocket, shared_, std::to_string(scid),
-                    fmt.codec, fmt.rate, fmt.channels, audio_);
+                    fmt.codec, fmt.rate, fmt.channels, audio_, req.verifiedPeer, recover ? uint16_t(port) : 0);
                 if (type == 100 && makeInput_) {
                     // Replacing MainAudio also revokes the previous input turn.
                     for (auto& a : audioStreams_) a.receiver->stopInput();

@@ -118,7 +118,10 @@ void rootd_phones_sync(DBusConnection *bus, const char *path, gid_t group,
         PairedDevice *row = lookup(&list, command->id);
         error_until = 0;
         bool ok = false;
-        if (row && command->priority) {
+        if (row && (command->priority==2 || command->priority==-2)) {
+            ok = (row->flags & DEVICE_IAP) &&
+                 rootd_reconnect_manual_only(row->id,adapter,command->priority==2);
+        } else if (row && command->priority) {
             ok = rootd_reconnect_primary(row->id, adapter, command->priority > 0);
         } else if (row && command->forget && rootd_reconnect_forget(row->id, adapter)) {
             publish(path, group, &list, adapter);

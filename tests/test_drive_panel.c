@@ -59,6 +59,19 @@ static void test_home(int fd) {
         settings_activate(&s,SETTINGS_BACK);
         assert(settings_home_visible(&s));
     }
+    settings_activate(&s,SETTINGS_TAB+PANEL_ADVANCED);
+    assert(settings_hit(&s,1180,1020,975,590+40)==SETTINGS_UPDATE);
+    s.update.build=-1; // a stale snapshot must not survive until the next tick
+    settings_activate(&s,SETTINGS_UPDATE);
+    assert(s.update_open && s.update.build!=-1);
+    s.update.flags=128|16|32|64|3;
+    assert(settings_hit(&s,1180,1020,630,294+40)==SETTINGS_INSTALL);
+    settings_activate(&s,SETTINGS_INSTALL);
+    assert(s.update_confirm==SETTINGS_INSTALL);
+    render(&s,"update-night");
+    settings_activate(&s,SETTINGS_BACK);
+    assert(!s.update_open && !s.update_confirm && s.quick);
+    settings_activate(&s,SETTINGS_BACK);
     assert(settings_hit(&s,1180,1020,87,155)==SETTINGS_DISABLED);
     assert(settings_hit(&s,1180,1020,161,309)==SETTINGS_DISABLED);
     assert(settings_hit(&s,1920,1040,1030,826)==SETTINGS_PHONES);
@@ -168,6 +181,11 @@ int main(void) {
     s.devices.count=2;
     s.devices.items[0]=(PairedDevice){"02_00_00_00_00_01",DEVICE_ACTIVE|DEVICE_CONNECTED|DEVICE_IAP,"iPhone Air"};
     s.devices.items[1]=(PairedDevice){"02_00_00_00_00_02",DEVICE_IAP,"iPhone 16 Pro"};
+    s.devices.items[1].flags|=DEVICE_MANUAL_ONLY;
+    s.tab=PANEL_PHONES;
+    assert(settings_hit(&s,1180,1020,640,531)==SETTINGS_AUTO_LINK);
+    assert(settings_hit(&s,1180,1020,640,634)==SETTINGS_AUTO_LINK+1);
+    s.tab=PANEL_HOME;
     strcpy(s.prefs.primary,s.devices.items[0].id);
     strcpy(s.prefs.adapter,s.devices.adapter);
     if (getenv("ALLPLAY_PREVIEW_DIR")) {

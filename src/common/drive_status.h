@@ -15,6 +15,10 @@ enum { DRIVE_MUSIC_IDLE, DRIVE_MUSIC_PLAYING, DRIVE_MUSIC_HELD, DRIVE_MUSIC_MUTE
 typedef struct {
     char instruction[160], lane[96], title[128], artist[96];
     int next_m, remaining_m, remaining_s;
+    char album[96];
+    uint64_t track;
+    uint32_t elapsed_ms, duration_ms;
+    int playback;
 } DriveCards;
 typedef struct {
     int64_t stamp, connected_since;

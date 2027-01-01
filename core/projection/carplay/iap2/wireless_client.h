@@ -20,6 +20,7 @@
 
 #include "iap2/link.h"
 #include "location.h"
+#include "now_playing.h"
 #include "phone_state.h"
 #include "route_guidance.h"
 #include "iap2/wire.h"
@@ -141,6 +142,7 @@ private:
 
     IByteStream*           stream_;
     WirelessTriggerConfig cfg_;
+    ::allplay::NowPlayingDecoder media_;
     LinkEngine            link_;
     CsmFramer             framer_;
     ::allplay::LocationReporter location_;

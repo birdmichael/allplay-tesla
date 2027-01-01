@@ -136,7 +136,7 @@ static struct {
     bool ap_off_requested, ap_cycled, ap_restart, ap_link_repair;
     unsigned ap_attempts;
     long long freeze_until, watch_until, bt_due, ap_due, ap_bad_since;
-    long long onboard_wake, idle_since, confirm_until;
+    long long onboard_wake, idle_since, confirm_until, beacon_due;
 } radio;
 
 static void on_signal(int sig) {
@@ -259,6 +259,8 @@ static void observe_suspend(void) {
     radio.freeze_until = 0;
     radio.watch = radio.repair = radio.wanted;
     radio.watch_until = t + 30000;
+    radio.beacon_due = 0;
+    rootd_ap_beacon(0);
     radio.bt_due = t + 2000;
     // A restored TCU retains its firmware grace period. Onboard adapters
     // can start as soon as the station and supplicant agree on the link.
@@ -2058,6 +2060,27 @@ static void resume_radios(void) {
     if (check & WAKE_BT) resume_bluetooth(t);
     if (running && (check & WAKE_AP)) resume_hotspot(now_ms());
     if (actual_hotspot == 0) radio.ap_off_requested = false;
+    // Default to observation. Active sessions and newly arrived stations
+    // must never be interrupted by a stale driver observation.
+    if (actual_hotspot==1 && rootd_ap_owned() && !radio.repair && t>=radio.freeze_until &&
+        !radio.ap_off_requested && radios.wifi==WIFI_READY &&
+        rootd_iap2_receiver_state()==RX_IDLE && !rootd_iap2_busy() &&
+        !(rootd_control_pending() & WAKE_AP)) {
+        int result=-1;
+        if (t>=radio.beacon_due) {
+            result=rootd_ap_beacon(t);
+            radio.beacon_due=t+(result==1?10000:500);
+        }
+        if (!result) {
+            const char *mode=getenv("ALLPLAY_BSS_REPAIR");
+            logmsg("onboard AP: driver confirmed BSS down twice");
+            if (mode && !strcmp(mode,"1") && !radio.ap_cycled && radio.ap_attempts<3 &&
+                (radio.watch & WAKE_AP) && !rootd_wifi_station(&hotspot) &&
+                rootd_iap2_receiver_state()==RX_IDLE && !rootd_iap2_busy() && rootd_ap_matches(&hotspot) &&
+                now_ms()<radio.watch_until)
+                restart_hotspot(false);
+        }
+    } else { rootd_ap_beacon(0); radio.beacon_due=0; }
     // Outside a resume, follow native hotspot changes as before. Never
     // adopt a transient off from a suspend hook or a failed D-Bus read.
     if (!(check & WAKE_AP) && t >= radio.freeze_until && !radio.ap_off_requested) {
@@ -2067,7 +2090,7 @@ static void resume_radios(void) {
         // A TCU-only reset has no system resume event. WIFI_NO_LINK has
         // already waited 15 s for the interface. Require a second, independent
         // negative report and re-check intent after the modem call.
-        if (radios.wifi == WIFI_READY) radio.ap_cycled = false;
+        if (radios.wifi == WIFI_READY && !rootd_ap_owned()) radio.ap_cycled = false;
         if (actual_bt == 1 && actual_hotspot == 1 && radios.wifi == WIFI_NO_LINK &&
             !radio.ap_cycled && t >= radio.ap_due && !radio.repair && !rootd_ap_owned() &&
             rootd_wifi_tcu() == 1 && !front_radio_blocker(false)) {

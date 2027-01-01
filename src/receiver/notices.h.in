@@ -1,0 +1,6 @@
+#pragma once
+static constexpr char projectionNotices[] = R"NOTICE(@extension_notice@
+@extension_license@
+@lwip_license@
+@webrtc_license@
+@abseil_license@)NOTICE";

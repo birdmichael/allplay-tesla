@@ -31,6 +31,7 @@ void rootd_reconnect_hotspot_changed(void);
 void rootd_reconnect_station(bool present);
 // Main thread. Commands use a validated BlueZ device id, never a row index.
 void rootd_reconnect_status(PairedDevices *list, const AllplayAdapter *adapter);
+bool rootd_reconnect_manual_only(const char *id, const AllplayAdapter *adapter, bool manual);
 bool rootd_reconnect_primary(const char *id, const AllplayAdapter *adapter, bool prefer);
 bool rootd_reconnect_manual(const char *id, const AllplayAdapter *adapter);
 bool rootd_reconnect_forget(const char *id, const AllplayAdapter *adapter);

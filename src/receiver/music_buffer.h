@@ -13,6 +13,11 @@ public:
     using Block = std::vector<int16_t>;
     static constexpr unsigned initialMs = 160;
     static constexpr unsigned burstMs = 240;
+    // After an actual ALSA underrun, rebuild some reserve for a late batch.
+    // This path never delays first play, prompts or calls.
+    static constexpr unsigned refillMs(size_t queuedMs) {
+        return queuedMs<160 ? 140 : queuedMs<240 ? 100 : restartMs;
+    }
     static constexpr unsigned restartMs = 75;
     // 12 frames in 160 ms already exceed real-time delivery. Reserve
     // extra headroom only for batched music, never for prompt audio.

@@ -76,7 +76,80 @@ else()
     set_property(TARGET carplay-allplay PROPERTY SKIP_BUILD_RPATH TRUE)
 endif()
 
+# Userspace wired CarPlay transport (usbdevfs + NCM + lwIP 2.2.0 IPv6-only)
+set(LWIP_DIR "${PROJECT_SOURCE_DIR}/third_party/lwip")
+set(LWIP_SRCS
+    "${LWIP_DIR}/src/core/init.c"
+    "${LWIP_DIR}/src/core/def.c"
+    "${LWIP_DIR}/src/core/inet_chksum.c"
+    "${LWIP_DIR}/src/core/ip.c"
+    "${LWIP_DIR}/src/core/mem.c"
+    "${LWIP_DIR}/src/core/memp.c"
+    "${LWIP_DIR}/src/core/netif.c"
+    "${LWIP_DIR}/src/core/pbuf.c"
+    "${LWIP_DIR}/src/core/raw.c"
+    "${LWIP_DIR}/src/core/stats.c"
+    "${LWIP_DIR}/src/core/sys.c"
+    "${LWIP_DIR}/src/core/tcp.c"
+    "${LWIP_DIR}/src/core/tcp_in.c"
+    "${LWIP_DIR}/src/core/tcp_out.c"
+    "${LWIP_DIR}/src/core/timeouts.c"
+    "${LWIP_DIR}/src/core/udp.c"
+    "${LWIP_DIR}/src/core/ipv6/ethip6.c"
+    "${LWIP_DIR}/src/core/ipv6/icmp6.c"
+    "${LWIP_DIR}/src/core/ipv6/inet6.c"
+    "${LWIP_DIR}/src/core/ipv6/ip6.c"
+    "${LWIP_DIR}/src/core/ipv6/ip6_addr.c"
+    "${LWIP_DIR}/src/core/ipv6/ip6_frag.c"
+    "${LWIP_DIR}/src/core/ipv6/mld6.c"
+    "${LWIP_DIR}/src/core/ipv6/nd6.c"
+    "${LWIP_DIR}/src/netif/ethernet.c"
+)
+add_library(lwip_static STATIC ${LWIP_SRCS})
+target_include_directories(lwip_static PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/wired"
+    "${LWIP_DIR}/src/include"
+)
+target_compile_options(lwip_static PRIVATE -O2 -Wall -Wno-unused-parameter -Wno-sign-compare)
+
+add_library(allplay_wired STATIC
+    wired/ncm_codec.c
+    wired/usb_host.cpp
+    wired/net_stack.cpp
+    wired/lwip_stack.cpp
+    wired/lwip_ports.cpp
+    wired/wired_manager.cpp
+)
+target_include_directories(allplay_wired PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/wired"
+    "${PROJECT_SOURCE_DIR}/core/projection/carplay"
+    "${PROJECT_SOURCE_DIR}/src/common"
+)
+target_link_libraries(allplay_wired PUBLIC allplay_core lwip_static Threads::Threads)
+target_compile_options(allplay_wired PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+
+add_library(allplay_media_panel STATIC
+    media_panel/cover_store.cpp
+    media_panel/media_card.cpp
+    media_panel/media_panel.cpp
+)
+target_include_directories(allplay_media_panel PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/media_panel"
+)
+target_link_libraries(allplay_media_panel PUBLIC allplay_core OpenSSL::Crypto Threads::Threads)
+target_compile_options(allplay_media_panel PRIVATE -O2 -Wall -Wextra)
+
 target_sources(carplay-allplay PRIVATE receiver.cpp microphone.cpp ../common/mfi_channel.cpp)
+target_compile_definitions(carplay-allplay PRIVATE ALLPLAY_WIRED)
 target_include_directories(carplay-allplay PRIVATE "${platform}")
 target_link_libraries(carplay-allplay PRIVATE app_icon adapter_address allplay_audio vehicle_inputs
-    native_video PkgConfig::CAIRO PkgConfig::PLAYBACK)
+    native_video allplay_wired allplay_media_panel PkgConfig::CAIRO PkgConfig::PLAYBACK)
+
+# Keep third-party notices available with the executable in both package
+# variants, including hosts that only install the receiver component.
+set(extensions_dir "${PROJECT_SOURCE_DIR}/third_party/allplay-extensions")
+file(READ "${extensions_dir}/NOTICE.md" extension_notice)
+file(READ "${extensions_dir}/LICENSE" extension_license)
+file(READ "${LWIP_DIR}/COPYING" lwip_license)
+configure_file(notices.h.in notices.h @ONLY)
+target_include_directories(carplay-allplay PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

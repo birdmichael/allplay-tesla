@@ -62,6 +62,14 @@ LocationLink::LocationLink(core::iap2::WirelessTriggerConfig config, Generation 
         if (onCall) cfg.projectionServices.phone = [this, onCall](PhoneState state) {
             if (!closed_ && current_() == generation_) onCall(state);
         };
+        auto onNowPlaying = cfg.projectionServices.nowPlaying;
+        if (onNowPlaying) cfg.projectionServices.nowPlaying = [this, onNowPlaying](const NowPlayingInfo& info) {
+            if (!closed_ && current_() == generation_) onNowPlaying(info);
+        };
+        auto onArtwork = cfg.projectionServices.artwork;
+        if (onArtwork) cfg.projectionServices.artwork = [this, onArtwork](const std::vector<uint8_t>& jpeg) {
+            if (!closed_ && current_() == generation_) onArtwork(jpeg);
+        };
         core::iap2::WirelessTrigger client(this, std::move(cfg));
         client.run();
         if (resetMotion && current_() == generation_) resetMotion();

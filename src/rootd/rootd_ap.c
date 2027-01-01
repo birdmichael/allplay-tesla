@@ -394,6 +394,45 @@ static bool valid_primary_channel(unsigned channel) {
            (channel >= 149 && channel <= 165 && channel % 4 == 1);
 }
 
+// Main thread only. Never sleep between confirmations. An unreadable
+// driver, retune, suspend or interface replacement invalidates the evidence.
+int rootd_ap_beacon(long long now) {
+    static long long due, first;
+    static bool seen_up;
+    static unsigned index;
+    if (!now || !ap.managed || !ap.configured || !marked(ap.link.index)) {
+        index=0; first=due=0; seen_up=false;
+        return -1;
+    }
+    if (index!=ap.link.index) { index=ap.link.index; first=due=0; seen_up=false; }
+    if (now<due) return -1;
+    char value[64];
+    due=now+5000;
+    if (wifi_bcm_status("bss",value,sizeof value) || !marked(index)) {
+        first=0;
+        return -1;
+    }
+    if (strcmp(value,"down") && strcmp(value,"down\n")) {
+        first=0;
+        if (!strcmp(value,"up") || !strcmp(value,"up\n")) {
+            seen_up=true;
+            return 1;
+        }
+        return -1;
+    }
+    // Do not cycle a radio on which the driver has never confirmed a beacon.
+    if (!seen_up) { due=now+500; return -1; }
+    if (first && now-first<=5000) {
+        first=0;
+        seen_up=false;
+        due=now+30000;
+        return 0;
+    }
+    first=now;
+    due=now+500;
+    return -1;
+}
+
 // On BCM4359 iw can omit the channel even when the AP is up. Query the
 // running AP itself, never the station or the originally requested frequency.
 static bool bcm_primary_channel(unsigned *out) {
@@ -499,6 +538,7 @@ int rootd_ap_enabled(DBusConnection *bus) {
 }
 
 bool rootd_ap_stop(DBusConnection *bus) {
+    rootd_ap_beacon(0);
     if (!rootd_ap_owned()) return true;
     ap.configured = false;
     explicit_bzero(&ap.credentials, sizeof ap.credentials);

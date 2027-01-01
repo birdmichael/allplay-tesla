@@ -16,6 +16,7 @@
 #include "car_audio.h"
 #include "park_audio.h"
 #include <alsa/asoundlib.h>
+#include <opus/opus.h>
 
 // Run the real PCM workers against a private daemon and null output only.
 // Never connect to a factory bus, even when this test is run on Atom.
@@ -24,7 +25,7 @@ bool pauseNativePlayback() { std::abort(); }
 bool nativeMixerAvailable() { return false; }
 MediaRoute::Playback nativePlayback() { std::abort(); }
 static sockaddr_un endpoint{};
-static std::atomic<int> writes{0}, writeError{0};
+static std::atomic<int> writes{0}, writeError{0}, framesWritten{0};
 extern "C" int __real_connect(int, const sockaddr*, socklen_t);
 extern "C" int __wrap_connect(int fd, const sockaddr* addr, socklen_t size) {
     if (addr->sa_family != AF_UNIX) { errno = ECONNREFUSED; return -1; }
@@ -35,6 +36,7 @@ extern "C" int __wrap_connect(int fd, const sockaddr* addr, socklen_t size) {
 extern "C" snd_pcm_sframes_t __real_snd_pcm_writei(snd_pcm_t*, const void*, snd_pcm_uframes_t);
 extern "C" snd_pcm_sframes_t __wrap_snd_pcm_writei(snd_pcm_t* pcm, const void* data, snd_pcm_uframes_t n) {
     ++writes;
+    framesWritten += int(n);
     int error = writeError.load();
     return error ? -error : __real_snd_pcm_writei(pcm, data, n);
 }
@@ -71,6 +73,11 @@ void promptActivity(const char *dir) {
         stream.configure(core::AudioCodec::LPCM, 48000, 1);
         for (int i = 0; i < 4; ++i) stream.feed(data, sizeof data, i * 960);
     };
+    auto stereo=audio->makeStream(Role::MediaPCM);
+    const uint8_t music[960*4]={};
+    stereo->configure(core::AudioCodec::LPCM,48000,2);
+    for (unsigned i=0;i<12;i++) stereo->feed(music,sizeof music,i*960);
+    stereo->reset();
     write(*main);
     std::this_thread::sleep_for(100ms);
     CHECK(!activity.active());
@@ -88,6 +95,37 @@ void promptActivity(const char *dir) {
     CHECK(!activity.active());
     fallback->reset();
     std::puts("OK: wheel focus follows navigation PCM writes, short gaps, expiry and media fallback");
+}
+
+// Use the null music device created above. A 20 ms gap may add exactly
+// one block, with or without in-band FEC. A different duration must add none.
+void opusGap(bool fec) {
+    using namespace std::chrono_literals;
+    int error = 0;
+    auto* enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &error);
+    CHECK(error == OPUS_OK && enc);
+    CHECK(opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(int(fec))) == OPUS_OK);
+    CHECK(opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(15)) == OPUS_OK);
+    auto out = makeAudioOutput("music", "");
+    out->configure(core::AudioCodec::OPUS, 48000, 1);
+    framesWritten = 0;
+    for (int i = 0; i < 5; ++i) {
+        int16_t samples[960];
+        for (int j = 0; j < 960; ++j) samples[j] = (j % 80 - 40) * 200;
+        uint8_t packet[1400];
+        const int length = opus_encode(enc, samples, i == 4 ? 480 : 960, packet, sizeof packet);
+        CHECK(length > 0);
+        if (i == 1) continue;
+        if (i == 0 || i == 2 || i == 4) out->concealOpusBefore(packet, length);
+        out->feed(packet, length, 960*i);
+    }
+    opus_encoder_destroy(enc);
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (framesWritten < 4320 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(2ms);
+    out->reset();
+    CHECK(framesWritten == 4320);
+    std::puts("OK: Opus gap adds one 20 ms block, no startup or duration change padding");
 }
 
 struct Daemon {
@@ -588,6 +626,8 @@ int main() {
     char dir[] = "/tmp/allplay-route-XXXXXX";
     CHECK(mkdtemp(dir));
     promptActivity(dir);
+    opusGap(false);
+    opusGap(true);
     auto& addr = endpoint;
     addr.sun_family = AF_UNIX;
     std::snprintf(addr.sun_path, sizeof addr.sun_path, "%s/audiod.sock", dir);

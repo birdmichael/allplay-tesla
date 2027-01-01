@@ -207,7 +207,8 @@ static void receive_one(bool *confirmed) {
         heartbeat(cmd, cred.pid, confirmed);
         return;
     }
-    const int priority = !strncmp(cmd, "prefer ", 7) ? 1 : !strncmp(cmd, "normal ", 7) ? -1 : 0;
+    const int priority = !strncmp(cmd, "manual ", 7) ? 2 : !strncmp(cmd, "enable ", 7) ? -2 :
+                         !strncmp(cmd, "prefer ", 7) ? 1 : !strncmp(cmd, "normal ", 7) ? -1 : 0;
     if (priority || !strncmp(cmd, "connect ", 8) || !strncmp(cmd, "forget ", 7)) {
         bool forget = *cmd == 'f';
         char *adapter = cmd + (forget || priority ? 7 : 8);

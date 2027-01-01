@@ -14,7 +14,8 @@ static void reorder(bool music) {
     AudioReorder q(music);
     auto t = AudioReorder::Clock::time_point{};
     std::vector<uint32_t> out;
-    auto emit = [&](const uint8_t* data, size_t len, uint32_t stamp) {
+    auto emit = [&](const uint8_t* data, size_t len, uint32_t stamp, uint64_t missed) {
+        if (!out.empty()) assert(stamp == out.back() + missed + 1);
         assert(len == 1 && *data == uint8_t(stamp));
         out.push_back(stamp);
     };
@@ -34,24 +35,34 @@ static void reorder(bool music) {
     t += 34ms;
     send(65538);
     t += 5ms;
-    assert(q.receiveTimeout(t, 50) == (music ? 1 : 50));
+    assert(q.receiveTimeout(t, 50) == (music ? 1 : 6));
     q.drain(t, emit);
     assert(out.size() == 3);
     t += 1ms;
-    assert(q.receiveTimeout(t, 50) == (music ? 0 : 50));
+    assert(q.receiveTimeout(t, 50) == (music ? 0 : 5));
     q.drain(t, emit);
     // A lost packet at the tail of a batch may only hold AAC until the
-    // next receive timeout. Voice and prompts keep the original policy.
+    // next receive timeout. Voice and prompts still have 5 ms left.
     assert(out.size() == (music ? 5 : 3));
-    assert(q.receiveTimeout(t, 50) == 50);
+    assert(q.receiveTimeout(t, 50) == (music ? 50 : 5));
     send(65537);
     assert(out.back() == 65539 && out.size() == (music ? 5 : 6));
 
     const auto count = out.size();
-    for (int i = 0; i < 8; ++i) send(65541+i);
+    const int limit = 8;
+    for (int i = 0; i < limit; ++i) send(65541+i);
     assert(out.size() == count);
-    send(65549);
-    assert(out.size() == count + 9);
+    send(65541+limit);
+    assert(out.size() == count + limit + 1);
+    if (!music) {
+        send(65551); // no more packets after a missing 65550
+        q.drain(t+44ms, emit);
+        assert(out.back() == 65549);
+        q.drain(t+45ms, emit);
+        assert(out.back() == 65551);
+        send(65550);
+        assert(out.back() == 65551);
+    }
 }
 
 static Block tone(int period) {
@@ -136,7 +147,48 @@ static void testLimits() {
     }
 }
 
+static void resendTimeline() {
+    using core::airplay::ResendTracker;
+    auto t = AudioReorder::Clock::time_point{};
+    unsigned asked=0;
+    ResendTracker requests([&](const uint8_t* p,size_t n) {
+        assert(n==8 && p[1]==0xd5 && p[4]==0xff && p[5]==0xff && p[7]==1);
+        ++asked; return true;
+    });
+    AudioReorder queue(true,&requests);
+    std::vector<uint32_t> out;
+    auto emit=[&](const uint8_t*,size_t,uint32_t s,uint64_t){out.push_back(s);};
+    auto send=[&](unsigned seq) {
+        uint8_t v=0;
+        queue.push(&v,1,seq,uint16_t(seq),t,emit);
+    };
+    send(65534); send(65536); send(65537);
+    assert(asked==1 && queue.requested(65535));
+    t+=65ms; requests.tick(65);
+    assert(asked==2 && out.size()==1);
+    for (int i=66; i<=139; ++i) {
+        t+=1ms;
+        queue.drain(t,emit);
+        requests.tick(i);
+        assert(asked==2 && queue.requested(65535) && out.size()==1);
+    }
+    send(65535); send(65535);
+    assert((out==std::vector<uint32_t>{65534,65535,65536,65537}));
+    assert(!requests.any() && requests.stats().recovered==1);
+    ResendTracker lost(nullptr);
+    AudioReorder fail(true,&lost);
+    uint8_t b=0;
+    fail.push(&b,1,50,50,t,emit);
+    fail.push(&b,1,52,52,t,emit);
+    fail.drain(t+139ms,emit); assert(out.back()==50);
+    fail.drain(t+140ms,emit); assert(out.back()==52 && !lost.any());
+    assert(!fail.requested(51));
+    assert(MusicBuffer::refillMs(128)==140 && MusicBuffer::refillMs(192)==100 &&
+           MusicBuffer::refillMs(340)==MusicBuffer::restartMs);
+}
+
 int main() {
+    resendTimeline();
     assert(!MusicBuffer::burst(8 * 1024));
     assert(MusicBuffer::burst(18 * 1024));
     assert(!MusicBuffer::burst(36 * 1024));

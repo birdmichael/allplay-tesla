@@ -73,6 +73,15 @@ bool write_marker(unsigned index) {
 bool clear_marker(void) { assert(!index_ap && !filter); marker = 0; return true; }
 bool local_ipv4_only(void) { assert(marked(marker)); return fail != IPV6; }
 
+static const char *bss;
+int wifi_bcm_status(const char *query, char *out, size_t cap) {
+    const char *value=!strcmp(query,"bss") ? bss : NULL;
+    if (!value) return 1;
+    assert(strlen(value)<cap);
+    strcpy(out,value);
+    return 0;
+}
+
 int wifi_bcm_channel(char *out, size_t cap) {
     assert(marked(marker));
     ++wl_queries;
@@ -378,6 +387,18 @@ static void check_bcm_channel(void) {
         assert(!rootd_ap_channel(&link, &channel) && channel == 6);
     }
     wl_channel = WL_CHANNEL("149");
+    bss="down\n";
+    assert(rootd_ap_beacon(10)<0 && rootd_ap_beacon(510)<0);
+    rootd_ap_beacon(0);
+    assert(rootd_ap_beacon(1000)<0 && rootd_ap_beacon(1499)<0);
+    bss="up";
+    assert(rootd_ap_beacon(1500)==1);
+    bss="down";
+    assert(rootd_ap_beacon(6600)<0);
+    bss=NULL;
+    assert(rootd_ap_beacon(7200)<0);
+    bss="down";
+    assert(rootd_ap_beacon(13000)<0 && rootd_ap_beacon(13500)==0);
     lose_alias_on_query = true;
     assert(!rootd_ap_channel(&link, &channel) && channel == 6 && !alias);
     lose_alias_on_query = false;

@@ -193,7 +193,37 @@ void WiredLink::sendMessage(uint16_t msgId, const Params& params)
     flush();
 }
 
-void WiredLink::sendIdentification(const WiredConfig& cfg)
+void WiredLink::sendLocationNmea(const std::string& nmea)
+{
+    if (nmea.empty()) return;
+    sendMessage(0xfffb, Params().str(0, nmea));
+}
+
+void WiredLink::sendVehicleStatus(const std::vector<std::pair<uint16_t, uint32_t>>& changes)
+{
+    if (changes.empty()) return;
+    Params report;
+    for (const auto& value : changes) {
+        const auto id = value.first;
+        if (id == 6 || id == 15 || id == 25) report.u8(id, uint8_t(value.second));
+        else if (id >= 21 && id <= 24) report.u32(id, value.second);
+        else report.u16(id, uint16_t(value.second));
+    }
+    sendMessage(0xa101, report);
+}
+
+bool WiredLink::nextFileTransfer(std::vector<uint8_t>* out)
+{
+    return engine_.nextFileTransfer(out);
+}
+
+void WiredLink::sendFileTransfer(const std::vector<uint8_t>& pkt)
+{
+    engine_.sendFileTransfer(pkt, monoMs());
+    flush();
+}
+
+void WiredLink::sendIdentification(const WiredConfig& cfg, bool includeVehicleLocation)
 {
     Params g10;
     g10.u8(0, 1).str(1, cfg.eaProtocol).u8(2, 0);
@@ -207,6 +237,25 @@ void WiredLink::sendIdentification(const WiredConfig& cfg)
     Params g30;
     g30.u16(0, 42).str(1, "RouteGuidance").u16(2, 64).u16(4, 64).u16(6, 8);
 
+    std::vector<uint16_t> sent = kMessagesSent;
+    std::vector<uint16_t> recv = kMessagesReceived;
+    const bool loc = includeVehicleLocation && cfg.offerLocation;
+    const bool vs  = includeVehicleLocation && cfg.offerVehicleStatus;
+    if (vs) {
+        sent.push_back(0xa101);
+        recv.push_back(0xa100);
+        recv.push_back(0xa102);
+    }
+    if (loc) {
+        sent.push_back(0xfffb);
+        recv.push_back(0xfffa);
+        recv.push_back(0xfffc);
+    }
+    for (auto* v : {&sent, &recv}) {
+        std::sort(v->begin(), v->end());
+        v->erase(std::unique(v->begin(), v->end()), v->end());
+    }
+
     Params body;
     body.str(0, cfg.name)
         .str(1, cfg.model)
@@ -214,19 +263,41 @@ void WiredLink::sendIdentification(const WiredConfig& cfg)
         .str(3, cfg.serial)
         .str(4, cfg.firmware)
         .str(5, cfg.hardware)
-        .u16List(6, kMessagesSent)
-        .u16List(7, kMessagesReceived)
+        .u16List(6, sent)
+        .u16List(7, recv)
         .u8(8, 2)      // power capability: we power the phone over the USB path
         .u16(9, 20)    // the phone can draw at most 20mA from us? — copied from DiPlay, do not change
         .group(10, g10)
         .str(12, cfg.language)
         .strList(13, {cfg.language})
-        .group(16, g16)
-        .group(30, g30);
+        .group(16, g16);
+
+    if (loc || vs) {
+        Params vehicle;
+        vehicle.u16(0, 3).str(1, "Vehicle").u8(2, 2).str(6, "Tesla").str(8, "Tesla");
+        if (cfg.gbConnectors) vehicle.u8(11, 5).u8(11, 6);
+        body.group(20, vehicle);
+    }
+    if (vs) {
+        Params status;
+        status.u16(0, 4).str(1, "Vehicle Status");
+        for (uint16_t id : {uint16_t(3), uint16_t(4), uint16_t(5), uint16_t(6),
+                            uint16_t(11), uint16_t(15), uint16_t(21), uint16_t(30)}) {
+            status.voidv(id);
+        }
+        body.group(21, status);
+    }
+    if (loc) {
+        Params gps;
+        gps.u16(0, 0).str(1, "Location").voidv(17).voidv(18);
+        if (cfg.offerMotion) gps.voidv(20);
+        body.group(22, gps);
+    }
+    body.group(30, g30);
 
     sendMessage(kIdentificationInformation, body);
-    LOG_INFO("[%s] Sent IdentificationInformation (0x1d01, USBHostTransport interface number %d)", kTag,
-             cfg.carPlayUsbInterfaceNumber);
+    LOG_INFO("[%s] Sent IdentificationInformation (0x1d01, usb_if=%d loc=%d motion=%d vstatus=%d)",
+             kTag, cfg.carPlayUsbInterfaceNumber, int(loc), int(loc && cfg.offerMotion), int(vs));
 }
 
 bool WiredLink::pumpMessages(int readTimeoutMs, std::vector<Message>* out)
@@ -246,6 +317,7 @@ bool WiredLink::identify(const WiredConfig& cfg, std::string* err)
 {
     const uint64_t deadline = monoMs() + uint64_t(cfg.timeoutMs > 0 ? cfg.timeoutMs : 30000);
     bool sent = false;
+    bool tryExtended = cfg.offerLocation || cfg.offerVehicleStatus;
 
     while (monoMs() < deadline) {
         if (engine_.dead()) {
@@ -260,7 +332,7 @@ bool WiredLink::identify(const WiredConfig& cfg, std::string* err)
 
         for (const Message& m : msgs) {
             if (m.id == kStartIdentification) {
-                sendIdentification(cfg);
+                sendIdentification(cfg, tryExtended);
                 sent = true;
             } else if (m.id == kIdentificationAccepted) {
                 LOG_INFO("[%s] Phone accepted identification (0x1d02)", kTag);
@@ -274,6 +346,13 @@ bool WiredLink::identify(const WiredConfig& cfg, std::string* err)
                         if (!which.empty()) which += " ";
                         which += hex4(p.id);
                     }
+                }
+                if (tryExtended) {
+                    LOG_WARN("[%s] Extended 0x1d01 rejected (%s); retrying without vehicle/location groups",
+                             kTag, which.empty() ? "(not listed)" : which.c_str());
+                    tryExtended = false;
+                    sendIdentification(cfg, false);
+                    continue;
                 }
                 if (err != nullptr) {
                     *err = "Phone rejected identification (0x1d03), rejected parameters: " + (which.empty() ? "(not listed)" : which);
@@ -384,7 +463,7 @@ void WiredLink::sendSubscriptions()
 {
     Params nowPlaying;
     Params np0, np1;
-    for (int id : {1, 4, 6, 12, 26}) np0.voidv(uint16_t(id));
+    for (int id : {0, 1, 4, 6, 12, 26}) np0.voidv(uint16_t(id));
     for (int id : {0, 1, 7}) np1.voidv(uint16_t(id));
     nowPlaying.group(0, np0).group(1, np1);
     sendMessage(kStartNowPlayingUpdates, nowPlaying);
