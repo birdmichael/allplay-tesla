@@ -1501,6 +1501,15 @@ int main() {
         CHECK(mp.pendingProfileLayout() == Layout::Full);
         CHECK(mp.update(ds, ALLPLAY_SHRINK, 50) == Action::Idle);
         CHECK(mp.pendingProfileLayout() == Layout::Off);
+        // Switching to global while still in Drive cancels the old phone request.
+        CHECK(mp.update(ds, ALLPLAY_PROFILE_FULL, 51) == Action::Idle);
+        CHECK(mp.pendingProfileLayout() == Layout::Full);
+        CHECK(mp.update(ds, ALLPLAY_PROFILE_CANCEL, 52) == Action::Idle);
+        CHECK(mp.pendingProfileLayout() == Layout::Off);
+        ds.gear = Gear::Park;
+        mp.update(ds, 0, 53);
+        CHECK(mp.savedLayout() != Layout::Full);
+        ds.gear = Gear::Drive;
         // Disconnect clears pending profile width.
         CHECK(mp.update(ds, ALLPLAY_PROFILE_FULL, 60) == Action::Idle);
         ds.connected = false;

@@ -16,6 +16,6 @@ public:
 
 private:
     const std::uintptr_t gui;
-    bool requested = false;
+    bool requested = false, detachFailed = false;
 };
 } // namespace allplay

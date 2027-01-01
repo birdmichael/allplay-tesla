@@ -69,10 +69,10 @@ void drive_save_options(AllPlaySettings *s) {
         .auto_restore = s->auto_restore ? 1 : 0,
         .fixed_size = s->fixed_size ? 1 : 0,
         .restore_seconds = (unsigned char)s->restore_seconds,
-        .show_speed = s->show_speed ? 1 : 0,
-        .assist_label = (s->show_speed && s->assist_label) ? 1 : 0,
-        .voice_recovery = s->voice_recovery ? 1 : 0,
-        .atom_aec = s->atom_aec ? 1 : 0,
+        .show_speed = s->saved_options.speed,
+        .assist_label = s->saved_options.assist,
+        .voice_recovery = s->saved_options.retry,
+        .atom_aec = s->saved_options.aec,
     };
     if (!drive_write("options-v1", &opt, sizeof opt)) {
         s->notice = "选项保存失败，本次仍生效";
@@ -117,6 +117,10 @@ void drive_init(AllPlaySettings *s) {
             s->options_loaded = true;
         }
     }
+    s->saved_options.speed = s->show_speed;
+    s->saved_options.assist = s->assist_label;
+    s->saved_options.retry = s->voice_recovery;
+    s->saved_options.aec = s->atom_aec;
     int flag;
     if ((flag = env_toggle("ALLPLAY_SPEED")) >= 0) s->show_speed = flag != 0;
     if ((flag = env_toggle("ALLPLAY_ASSIST_LABEL")) >= 0) s->assist_label = flag != 0;
@@ -265,7 +269,17 @@ static bool refresh_update(AllPlaySettings *s) {
                    &d.checked,d.version,d.status,d.notes)<5) d.flags=0;
         fclose(file);
     }
+    return settings_sync_update(s, d);
+}
+
+bool settings_sync_update(AllPlaySettings *s, struct UpdateDisplay d) {
     if (memcmp(&d,&s->update,sizeof d)) {
+        if ((s->update.flags & 128) && (d.flags & 128) && (d.flags >> 9) &&
+            (s->update.flags >> 9) != (d.flags >> 9)) {
+            s->notice = "请求未受理，更新服务忙，请重试";
+            s->notice_until = now_ms() + 3500;
+            s->update_confirm = SETTINGS_NONE;
+        }
         if (s->update.build!=d.build) s->update_confirm=SETTINGS_NONE;
         s->update=d;
         return true;
@@ -363,9 +377,7 @@ static void drive_action(AllPlaySettings *s, SettingsAction action) {
     }
     if (action>=SETTINGS_CHECK && action<=SETTINGS_AUTOINSTALL) {
         if (!s->update_open) return;
-        bool heavy = action == SETTINGS_CHECK || action == SETTINGS_DOWNLOAD ||
-                     action == SETTINGS_INSTALL || action == SETTINGS_ROLLBACK;
-        if ((s->update.flags & 256) && heavy) {
+        if (s->update.flags & 256) {
             s->notice = "正在执行上一项操作，请稍候";
             s->notice_until = now_ms() + 2500;
             return;
@@ -379,7 +391,7 @@ static void drive_action(AllPlaySettings *s, SettingsAction action) {
             return;
         }
         s->update_confirm=SETTINGS_NONE;
-        s->notice=update_send("cdirosatx"[action-SETTINGS_CHECK])?"已提交请求":"更新服务不可用";
+        s->notice=update_send("cdirosatx"[action-SETTINGS_CHECK])?"已发送，等待更新服务确认":"更新服务不可用";
         s->notice_until=now_ms()+2500;
         return;
     }
@@ -402,6 +414,7 @@ static void drive_action(AllPlaySettings *s, SettingsAction action) {
         s->restore_width_sent = 0;
         s->pending_width_request = 0;
         if (p->width == 0) {
+            if (s->profile && s->native) s->pending_width_request = ALLPLAY_PROFILE_CANCEL;
             s->notice = "已改为跟随全局窗口大小";
             s->notice_until = now_ms() + 3500;
         } else if (!s->profile) {
@@ -448,25 +461,26 @@ static void drive_action(AllPlaySettings *s, SettingsAction action) {
     case SETTINGS_IDLE_SHARE: s->prefs.idle_share=!s->prefs.idle_share; break;
     case SETTINGS_SHOW_SPEED:
         s->show_speed = !s->show_speed;
-        if (!s->show_speed) s->assist_label = false;
+        s->saved_options.speed = s->show_speed;
+        if (!s->show_speed) s->saved_options.assist = s->assist_label = false;
         drive_save_options(s);
         if (s->drive >= 0)
             printf("speed %d %d\n", s->show_speed ? 1 : 0, (s->show_speed && s->assist_label) ? 1 : 0);
         return;
     case SETTINGS_ASSIST_LABEL:
         if (!s->show_speed) return;
-        s->assist_label = !s->assist_label;
+        s->saved_options.assist = s->assist_label = !s->assist_label;
         drive_save_options(s);
         if (s->drive >= 0) printf("speed 1 %d\n", s->assist_label ? 1 : 0);
         return;
     case SETTINGS_VOICE_RECOVERY:
-        s->voice_recovery = !s->voice_recovery;
+        s->saved_options.retry = s->voice_recovery = !s->voice_recovery;
         drive_save_options(s);
         if (s->drive >= 0) printf("voice %d %d\n", s->voice_recovery ? 1 : 0, s->atom_aec ? 1 : 0);
         return;
     case SETTINGS_ATOM_AEC:
         if (!(s->live.capabilities & DRIVE_CAP_ATOM_VOICE)) return;
-        s->atom_aec = !s->atom_aec;
+        s->saved_options.aec = s->atom_aec = !s->atom_aec;
         drive_save_options(s);
         if (s->drive >= 0) printf("voice %d %d\n", s->voice_recovery ? 1 : 0, s->atom_aec ? 1 : 0);
         return;

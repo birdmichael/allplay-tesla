@@ -50,7 +50,7 @@ void GeofenceFilter::sync(bool on) {
         requested = true;
         hookStatus = ALLPLAY_HOOK_ACTIVE;
     } else {
-        if (hookStatus != ALLPLAY_HOOK_ACTIVE) {
+        if (hookStatus != ALLPLAY_HOOK_ACTIVE && hookStatus != ALLPLAY_HOOK_DETACH_FAILED) {
             requested = false;
             hookStatus = ALLPLAY_HOOK_INACTIVE;
             return;
@@ -61,6 +61,7 @@ void GeofenceFilter::sync(bool on) {
             return;
         }
         if (!installAll(false)) {
+            hookStatus = ALLPLAY_HOOK_DETACH_FAILED;
             std::fputs("[AllPlayGeofence] could not restore every hook\n", stderr);
             if (!users) ++users; // Retry on the next poll while requested stays true.
             return;

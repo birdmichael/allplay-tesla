@@ -2,6 +2,8 @@
 #include "settings.h"
 #include "car_audio.h"
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -235,6 +237,11 @@ int main(void) {
     assert(!strcmp(settings_toggle_label(TOGGLE_PENDING),"请稍候"));
     assert(settings_hit(&s,1180,1020,1040,400+offset)==SETTINGS_DISABLED);
     AllPlaySettings audio_panel={.native=true,.open=true,.quick=true,.drive=fd,.tab=PANEL_HOME};
+    struct sockaddr_un addr={.sun_family=AF_UNIX,.sun_path="rootd.sock"};
+    assert(!setenv("ALLPLAY_ROOTD_SOCK",addr.sun_path,1));
+    assert(!setenv("ALLPLAY_ROOTD_STATE","radio.state",1));
+    int daemon_fd=socket(AF_UNIX,SOCK_DGRAM,0);
+    assert(daemon_fd>=0 && !bind(daemon_fd,(struct sockaddr*)&addr,sizeof addr));
     assert(car_audio_publish(NULL,false));
     settings_refresh(&audio_panel);
     assert(audio_panel.car_audio.state==0 && settings_confirmed_state(&audio_panel.car_audio)==TOGGLE_READY);
@@ -248,11 +255,41 @@ int main(void) {
     assert(settings_confirmed_state(&audio_panel.car_audio)==TOGGLE_PENDING);
     assert(settings_hit(&audio_panel,1180,1020,1040,400+offset)==SETTINGS_DISABLED);
     audio_panel.car_audio.wait_until=0;
+    // A crashed service leaves both the socket pathname and snapshots behind.
+    FILE *state_file=fopen("radio.state","w");
+    assert(state_file && fputs("v1 0 1 3\n",state_file)>=0 && !fclose(state_file));
+    audio_panel.bluetooth.on=true;
+    audio_panel.bluetooth.prev_on=false;
+    audio_panel.hotspot.on=false;
+    audio_panel.hotspot.prev_on=true;
+    audio_panel.bluetooth.wait_until=audio_panel.hotspot.wait_until=999999999999LL;
+    audio_panel.next_refresh=0;
+    settings_refresh(&audio_panel);
+    assert(audio_panel.bluetooth.pending && audio_panel.hotspot.pending);
+    assert(!close(daemon_fd));
+    audio_panel.next_refresh=0;
+    settings_refresh(&audio_panel);
+    assert(audio_panel.car_audio.state==-1 && settings_confirmed_state(&audio_panel.car_audio)==TOGGLE_UNAVAILABLE);
+    assert(!audio_panel.bluetooth.pending && !audio_panel.hotspot.pending);
+    assert(!audio_panel.bluetooth.on && audio_panel.hotspot.on);
+    assert(audio_panel.bluetooth.error && audio_panel.hotspot.error);
+    assert(!unlink(addr.sun_path));
+    daemon_fd=socket(AF_UNIX,SOCK_DGRAM,0);
+    assert(daemon_fd>=0 && !bind(daemon_fd,(struct sockaddr*)&addr,sizeof addr));
+    state_file=fopen("radio.state","w");
+    assert(state_file && fputs("v1 1 0 0\n",state_file)>=0 && !fclose(state_file));
+    audio_panel.next_refresh=0;
+    settings_refresh(&audio_panel);
+    assert(audio_panel.car_audio.state==1 && audio_panel.bluetooth.on && !audio_panel.hotspot.on);
+    assert(!audio_panel.bluetooth.error && !audio_panel.hotspot.error);
+    assert(!unlink("radio.state"));
+    unsetenv("ALLPLAY_ROOTD_STATE");
     assert(unlink("car-audio")==0);
     audio_panel.next_refresh=0;
     settings_refresh(&audio_panel);
     assert(audio_panel.car_audio.state==-1 && settings_confirmed_state(&audio_panel.car_audio)==TOGGLE_UNAVAILABLE);
     assert(settings_hit(&audio_panel,1180,1020,1040,400+offset)==SETTINGS_DISABLED);
+    assert(!close(daemon_fd) && !unlink(addr.sun_path));
     // Bug #6: Bluetooth/Hotspot refuse fake optimistic flip when rootd is offline and block clicks while pending.
     AllPlaySettings radio_panel={.native=true,.open=true,.quick=true,.drive=fd,.tab=PANEL_PHONES};
     assert(!setenv("ALLPLAY_ROOTD_SOCK","/tmp/nonexistent-allplay-rootd.sock",1));
@@ -290,6 +327,10 @@ int main(void) {
     width_panel.layout_flags=ALLPLAY_CONTROLS; // cannot expand right now
     settings_activate(&width_panel,SETTINGS_WIDTH+2);
     assert(width_panel.restore_width==2 && width_panel.pending_width_request==0 && width_panel.notice!=NULL);
+    width_panel.restore_width_sent=2;
+    settings_activate(&width_panel,SETTINGS_WIDTH);
+    assert(!width_panel.restore_width && !width_panel.restore_width_sent);
+    assert(width_panel.pending_width_request==ALLPLAY_PROFILE_CANCEL);
     // Bug #7: Display page restore/fixed_size/delay persist to options-v1.
     width_panel.auto_restore=true;
     width_panel.fixed_size=false;
@@ -308,6 +349,13 @@ int main(void) {
     settings_sync_hooks(&width_panel,ALLPLAY_HOOK_FAILED,ALLPLAY_HOOK_FAILED);
     assert(!width_panel.geofence && width_panel.geofence_error!=NULL && width_panel.ota_hook==ALLPLAY_HOOK_FAILED);
     render(&width_panel,"advanced-hook-failed");
+    settings_sync_hooks(&width_panel,ALLPLAY_HOOK_DETACH_FAILED,ALLPLAY_HOOK_DETACH_FAILED);
+    assert(width_panel.geofence_error && strstr(width_panel.geofence_error,"关闭失败"));
+    assert(width_panel.ota_hook==ALLPLAY_HOOK_DETACH_FAILED);
+    assert(settings_hit(&width_panel,1180,1020,1040,356+offset)==SETTINGS_DISABLED);
+    render(&width_panel,"advanced-detach-failed");
+    settings_sync_hooks(&width_panel,ALLPLAY_HOOK_INACTIVE,ALLPLAY_HOOK_INACTIVE);
+    assert(!width_panel.geofence_error && !width_panel.geofence);
     // Bug #9: Updater busy flag disables controls and blocks heavy commands with busy notice.
     width_panel.update_open=true;
     width_panel.update.flags=128|16|256; // online + available + busy
@@ -315,6 +363,15 @@ int main(void) {
     assert(settings_hit(&width_panel,1180,1020,1040,416+offset)==SETTINGS_DISABLED);
     settings_activate(&width_panel,SETTINGS_CHECK);
     assert(width_panel.notice!=NULL && strstr(width_panel.notice,"正在执行"));
+    settings_activate(&width_panel,SETTINGS_AUTOCHECK);
+    assert(strstr(width_panel.notice,"正在执行"));
+    // An intervening completion must not swallow a rejected request.
+    struct UpdateDisplay finished={.flags=128|512};
+    assert(settings_sync_update(&width_panel,finished));
+    assert(strstr(width_panel.notice,"未受理"));
+    width_panel.notice=NULL;
+    finished.flags|=1;
+    assert(settings_sync_update(&width_panel,finished) && !width_panel.notice);
     // Dynamic hot-toggle settings: speed + linked assist label, voice recovery, Atom AEC capability.
     width_panel.update_open=false;
     width_panel.tab=PANEL_DISPLAY;
@@ -355,8 +412,19 @@ int main(void) {
     drive_init(&overridden);
     assert(!overridden.show_speed && !overridden.assist_label &&
            overridden.voice_recovery && !overridden.atom_aec);
+    assert(!setenv("ALLPLAY_ASSIST_LABEL","0",1) && !setenv("ALLPLAY_VOICE_RECOVERY","0",1));
+    drive_init(&overridden);
+    assert(!overridden.show_speed && !overridden.assist_label && !overridden.voice_recovery && !overridden.atom_aec);
+    overridden.native=overridden.open=overridden.quick=true;
+    bool old_fixed=overridden.fixed_size;
+    settings_activate(&overridden,SETTINGS_FIXED_SIZE);
+    unsetenv("ALLPLAY_VOICE_RECOVERY");
+    unsetenv("ALLPLAY_ASSIST_LABEL");
     unsetenv("ALLPLAY_SPEED");
     unsetenv("ALLPLAY_ATOM_AEC");
+    drive_init(&persisted);
+    assert(persisted.fixed_size!=old_fixed && persisted.show_speed && persisted.assist_label &&
+           persisted.voice_recovery && persisted.atom_aec);
     unlink(".allplay-options-v1");
     settings_activate(&s,settings_hit(&s,1180,1020,587,215+offset));
     assert(s.tab==PANEL_PHONES);

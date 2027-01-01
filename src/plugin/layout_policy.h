@@ -341,6 +341,10 @@ public:
     }
 
     Action update(WindowState s, unsigned request, long long now) {
+        if (request == ALLPLAY_PROFILE_CANCEL) {
+            pendingProfile = Layout::Off;
+            request = 0;
+        }
         if (!s.connected) pendingProfile = Layout::Off;
         if (request == ALLPLAY_EXPAND || request == ALLPLAY_SHRINK) pendingProfile = Layout::Off;
         // One-shot connection actions. Unlike manual toolbar requests these

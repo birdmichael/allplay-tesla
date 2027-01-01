@@ -104,6 +104,7 @@ bool bindCheck(Check check, bool install) {
 
 void StagedUpdateFilter::sync(bool on) {
     if (requested == on) return;
+    detachFailed = false;
     if (on) {
         resolveChecks(gui);
         if (!gui || api.gui != gui) {
@@ -131,10 +132,14 @@ void StagedUpdateFilter::sync(bool on) {
         // when the other check is successfully enabled later.
         const bool detachPage = pageBound.exchange(false);
         const bool detachStaged = stagedBound.exchange(false);
-        if (detachPage && !bindCheck(Check::SoftwarePage, false))
+        if (detachPage && !bindCheck(Check::SoftwarePage, false)) {
+            detachFailed = true;
             std::fputs("AllPlay: could not detach software page check\n", stderr);
-        if (detachStaged && !bindCheck(Check::Staged, false))
+        }
+        if (detachStaged && !bindCheck(Check::Staged, false)) {
+            detachFailed = true;
             std::fputs("AllPlay: could not detach staged reader\n", stderr);
+        }
         if (!masked.exchange(false) || QCoreApplication::closingDown()) return;
     }
     // Re-evaluate current files, including a package removed while hidden.
@@ -142,6 +147,7 @@ void StagedUpdateFilter::sync(bool on) {
 }
 
 int StagedUpdateFilter::status() const {
+    if (detachFailed) return ALLPLAY_HOOK_DETACH_FAILED;
     if (!requested) return ALLPLAY_HOOK_INACTIVE;
     const bool staged = stagedBound.load();
     const bool page = pageBound.load();

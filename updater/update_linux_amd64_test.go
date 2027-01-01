@@ -317,12 +317,12 @@ func TestCommandQueueAndBusyStatus(t *testing.T) {
 	// Verify busy bit (256) and non-destructive busy notice formatting.
 	a := app{current: 5, State: State{Check: true}}
 	a.setBusy(true)
-	line := a.formatStatusLocked("正在执行上一项操作，请稍候")
+	line := a.formatStatus("正在执行上一项操作，请稍候").encode(0)
 	if !strings.HasPrefix(line, "385 ") || !strings.Contains(line, "正在执行上一项操作，请稍候") {
 		t.Fatalf("unexpected busy status line: %q", line)
 	}
 	a.setBusy(false)
-	idleLine := a.formatStatusLocked("更新服务就绪")
+	idleLine := a.formatStatus("更新服务就绪").encode(0)
 	if !strings.HasPrefix(idleLine, "129 ") {
 		t.Fatalf("unexpected idle status line: %q", idleLine)
 	}
@@ -521,5 +521,37 @@ func TestMirrorFallbackAndVerification(t *testing.T) {
 	releases = router.URL + "/primary/missing/"
 	if _, _, _, err = fetchVerifiedLatest("preview"); err == nil {
 		t.Fatal("expected error when all sources fail or tamper")
+	}
+}
+
+func TestConcurrentBusyRejection(t *testing.T) {
+	var last string
+	a := app{current: 100}
+	a.publisher.write = func(line string) { last = line }
+	q := newCommandQueue(a.publisher.reject)
+	q.setBusy(true)
+	a.setBusy(true)
+	a.show("开始")
+	if q.enqueue('c') || !strings.Contains(last, "请求未受理") {
+		t.Fatal(last)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			q.enqueue('c')
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		a.Check = !a.Check
+		a.m.Build = i
+		a.show("执行中")
+	}
+	<-done
+	a.setBusy(false)
+	a.show("完成")
+	// 101 rejections survive immediate completion, busy bit clears.
+	if !strings.HasPrefix(last, "51840 99 ") || !strings.Contains(last, "完成") {
+		t.Fatal(last)
 	}
 }

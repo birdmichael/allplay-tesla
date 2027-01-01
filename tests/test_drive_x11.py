@@ -66,6 +66,22 @@ with tempfile.TemporaryDirectory() as home, sp.Popen(
         # Switch to Advanced page and toggle voice recovery.
         ui.root_click(win,87,705,left)
         ui.wait_for(lambda: ui.pixel(target,115,705)==0x606c78)
+        # A simulated plugin reports a failed detach, then a successful retry.
+        # The geofence row must lose its toggle and regain it without input.
+        root=x.XDefaultRootWindow(display)
+        hooks=x.XInternAtom(display,b"_ALLPLAY_HOOK_STATUS_V1",False)
+        def publish_hooks(value):
+            values=(c.c_ulong*2)(value,value)
+            x.XChangeProperty(display,root,hooks,6,32,0,values,2)
+            x.XSync(display,False)
+        def switch_pixel():
+            return ui.pixel(target,1040,396)
+        normal=0xfefefe
+        ui.wait_for(lambda: switch_pixel()==normal)
+        publish_hooks(4)
+        ui.wait_for(lambda: switch_pixel()!=normal)
+        publish_hooks(0)
+        ui.wait_for(lambda: switch_pixel()==normal)
         ui.root_click(win,1040,500,left)
         ui.root_click(win,87,917,left)
         ui.wait_for(lambda: ui.pixel(target,590,510)==0x112233)

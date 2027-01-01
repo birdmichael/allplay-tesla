@@ -52,7 +52,7 @@ type State struct {
 }
 type app struct {
 	State
-	mu              sync.Mutex
+	publisher       statusPublisher
 	busy            bool
 	lastMsg         string
 	current         int
@@ -72,19 +72,27 @@ func (a *app) available() bool {
 	return a.m.Build > a.current && a.m.Build >= a.Highest && a.m.Build != a.Ignored
 }
 func (a *app) setBusy(busy bool) {
-	a.mu.Lock()
 	a.busy = busy
-	a.mu.Unlock()
 }
 func (a *app) lastMessage() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.lastMsg == "" {
 		return "更新服务就绪"
 	}
 	return a.lastMsg
 }
-func (a *app) formatStatusLocked(msg string) string {
+
+type statusLine struct {
+	flags int
+	text  string
+}
+
+func (line statusLine) encode(rejected uint32) string {
+	// Low nine bits are the existing flags. Keep the rejection sequence
+	// across subsequent writes so a fast completion cannot hide a refusal.
+	return fmt.Sprintf("%d %s", line.flags|int(rejected<<9), line.text)
+}
+
+func (a *app) formatStatus(msg string) statusLine {
 	f := 128
 	for i, v := range []bool{a.Check, a.Download, a.Install, a.Preview, a.available(), a.ready, a.previous} {
 		if v {
@@ -106,20 +114,35 @@ func (a *app) formatStatusLocked(msg string) string {
 	if live == runtimeDir {
 		which = "临时副本"
 	}
-	return fmt.Sprintf("%d %d %d %s %s · %s\n%s\n", f, a.m.Build, a.Last, v, which, msg, notes)
+	return statusLine{f, fmt.Sprintf("%d %d %s %s · %s\n%s\n", a.m.Build, a.Last, v, which, msg, notes)}
+}
+
+// Only the command loop reads or mutates app state. The socket reader
+// republishes an immutable snapshot and never touches the live manifest.
+type statusPublisher struct {
+	mu       sync.Mutex
+	busyLine statusLine
+	rejected uint32
+	write    func(string)
+}
+
+func (p *statusPublisher) update(line, busyLine statusLine) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.busyLine = busyLine
+	p.write(line.encode(p.rejected))
+}
+func (p *statusPublisher) reject() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rejected = p.rejected%0x3fffff + 1
+	if p.busyLine.text != "" {
+		p.write(p.busyLine.encode(p.rejected))
+	}
 }
 func (a *app) show(msg string) {
-	a.mu.Lock()
 	a.lastMsg = msg
-	line := a.formatStatusLocked(msg)
-	a.mu.Unlock()
-	status(line)
-}
-func (a *app) showBusyNotice() {
-	a.mu.Lock()
-	line := a.formatStatusLocked("正在执行上一项操作，请稍候")
-	a.mu.Unlock()
-	status(line)
+	a.publisher.update(a.formatStatus(msg), a.formatStatus("请求未受理，更新服务忙，请重试"))
 }
 func status(s string) {
 	if e := atomic("/run/allplay-update.status", []byte(s), 0644); e != nil {
@@ -322,7 +345,8 @@ func run() error {
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	cmds := newCommandQueue(func() { a.showBusyNotice() })
+	a.publisher.write = status
+	cmds := newCommandQueue(a.publisher.reject)
 	if e = listen(cmds); e != nil {
 		return e
 	}
@@ -374,11 +398,10 @@ func run() error {
 		}
 		cmds.setBusy(true)
 		a.setBusy(true)
+		a.show("正在执行请求")
 		e = a.command(c)
 		if _, err := transaction(); !os.IsNotExist(err) {
-			cmds.setBusy(false)
-			a.setBusy(false)
-			status("0 0 0 - 已写入原安装目录，下次启动验证\n")
+			a.publisher.update(statusLine{text: "0 0 - 已写入原安装目录，下次启动验证\n"}, statusLine{})
 			return nil
 		}
 		cmds.setBusy(false)

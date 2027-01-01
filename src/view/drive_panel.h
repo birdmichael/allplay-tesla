@@ -597,7 +597,8 @@ static void update_page(Panel *p) {
 static void advanced_page(Panel *p) {
     const AllPlaySettings *s=p->s;
     if(s->update_open) { update_page(p); return; }
-    const char *va_sub = s->va_block.error ? s->va_block.error :
+    const char *va_sub = s->ota_hook == ALLPLAY_HOOK_DETACH_FAILED ? "车机拦截已停用，但 Hook 未完全卸载" :
+        s->va_block.error ? s->va_block.error :
         s->va_block.state < 0 ? "屏蔽服务不可用" :
         s->va_block.state > 0 && s->ota_hook == ALLPLAY_HOOK_FAILED ? "域名已屏蔽，但车机弹窗拦截 Hook 失败" :
         s->va_block.state > 0 && s->ota_hook == ALLPLAY_HOOK_PARTIAL ? "域名已屏蔽，车机拦截部分生效" :
@@ -616,7 +617,7 @@ static void advanced_page(Panel *p) {
     rule(p,304);
     toggle_row(p,356,"解除服务模式地理围栏",geo_sub,
                s->geofence && s->geofence_hook != ALLPLAY_HOOK_FAILED,
-               SETTINGS_GEOFENCE,TOGGLE_READY);
+               SETTINGS_GEOFENCE,s->geofence_hook == ALLPLAY_HOOK_DETACH_FAILED ? TOGGLE_PENDING : TOGGLE_READY);
     rule(p,408);
     toggle_row(p,460,"语音采集失败自动重试","非通话语音打开或采集失败时最多重试 2 次",
                s->voice_recovery,SETTINGS_VOICE_RECOVERY,TOGGLE_READY);

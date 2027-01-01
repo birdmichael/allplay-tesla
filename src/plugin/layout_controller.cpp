@@ -1021,7 +1021,7 @@ class LayoutController final : public QObject {
                 const auto *values = reinterpret_cast<unsigned long *>(data);
                 for (unsigned long i = 0; i < count; ++i) {
                     if (values[i] == ALLPLAY_EXPAND || values[i] == ALLPLAY_SHRINK ||
-                        (values[i] >= ALLPLAY_ON_CONNECT && values[i] <= ALLPLAY_PROFILE_FULL))
+                        (values[i] >= ALLPLAY_ON_CONNECT && values[i] <= ALLPLAY_PROFILE_CANCEL))
                         actions.append(unsigned(values[i]));
                 }
             } else if (type != None) XDeleteProperty(d, DefaultRootWindow(d), request);

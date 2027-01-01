@@ -19,24 +19,35 @@
 // root-owned allplay-rootd (started by restart_media.sh) to perform the
 // privileged settings changes. Sending is deliberately
 // non-blocking and best-effort so a missing daemon cannot stall the viewer.
-static bool ask_allplay_rootd(const char *what, const char *arg) {
+static int rootd_endpoint(void) {
     const char *path = getenv("ALLPLAY_ROOTD_SOCK");
     if (!path || !*path) path = "/run/allplay-rootd.sock";
-    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
     struct sockaddr_un a;
     memset(&a, 0, sizeof a);
     a.sun_family = AF_UNIX;
     if (strlen(path) >= sizeof a.sun_path) {
         close(fd);
-        return false;
+        return -1;
     }
     strcpy(a.sun_path, path);
+    // A pathname survives a daemon crash. Probe the actual listener without
+    // sending any command, including when only a stale snapshot remains.
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool ask_allplay_rootd(const char *what, const char *arg) {
+    int fd = rootd_endpoint();
+    if (fd < 0) return false;
     char line[64];
     int n = snprintf(line, sizeof line, "%s %s\n", what, arg);
     bool sent = n > 0 && (size_t)n < sizeof line &&
-                sendto(fd, line, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT,
-                       (struct sockaddr *)&a, sizeof a) == n;
+                send(fd, line, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) == n;
     if (!sent && getenv("ALLPLAY_SETTINGS_DEBUG"))
         perror("allplay settings request");
     close(fd);
@@ -162,16 +173,18 @@ static bool sync_switch(SettingsSwitch *s, int actual, unsigned mask, unsigned b
     bool starting = bit == 1 && pending && actual == 0 && (!keep || s->on || s->starting);
     bool changed = s->wait_until || on != s->on || pending != s->pending || (actual < 0) != s->unknown ||
                    starting != s->starting || s->error != NULL;
-    *s = (SettingsSwitch){.on = on, .prev_on = on, .pending = pending, .unknown = actual < 0,
+    bool previous = pending && (s->wait_until || s->pending) ? s->prev_on : on;
+    *s = (SettingsSwitch){.on = on, .prev_on = previous, .pending = pending, .unknown = actual < 0,
                           .starting = starting, .wait_until = 0, .error = NULL};
     return changed;
 }
 
 static bool expire_switch(SettingsSwitch *s, long long now) {
-    if (!s->wait_until || now < s->wait_until) return false;
+    if (!s->pending && (!s->wait_until || now < s->wait_until)) return false;
     s->on = s->prev_on;
     s->wait_until = 0;
     s->pending = false;
+    s->starting = false;
     s->unknown = true;
     s->error = "确认超时，请重试";
     return true;
@@ -188,12 +201,15 @@ const char *settings_toggle_label(ToggleState state) {
 }
 
 void settings_sync_hooks(AllPlaySettings *s, int geofence_hook, int ota_hook) {
+    bool recovering = s->geofence_hook == ALLPLAY_HOOK_DETACH_FAILED;
     s->geofence_hook = geofence_hook;
     s->ota_hook = ota_hook;
     if (geofence_hook == ALLPLAY_HOOK_FAILED && s->geofence) {
         s->geofence = false;
         s->geofence_error = "底层 Hook 安装失败，未生效";
-    } else if (geofence_hook == ALLPLAY_HOOK_ACTIVE) {
+    } else if (geofence_hook == ALLPLAY_HOOK_DETACH_FAILED) {
+        s->geofence_error = "关闭失败，仍可能生效，正在重试";
+    } else if (geofence_hook == ALLPLAY_HOOK_ACTIVE || recovering) {
         s->geofence_error = NULL;
     }
 }
@@ -219,7 +235,10 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
     // Each snapshot is atomically replaced in /run. Reopen it to follow
     // restarts and changes made outside the settings page.
     RootdState next = {.radios.hci = HCI_UNKNOWN};
-    bool available = rootd_state_read(getenv("ALLPLAY_ROOTD_STATE"), &next);
+    int endpoint = rootd_endpoint();
+    bool online = endpoint >= 0;
+    if (online) close(endpoint);
+    bool available = online && rootd_state_read(getenv("ALLPLAY_ROOTD_STATE"), &next);
     // The endpoint can change without a switch or readiness transition.
     Hotspot network = {0};
     if (next.radios.wifi == WIFI_READY) {
@@ -241,7 +260,7 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
     if (sync_confirmed(&s->sim_share, available ? next.sim_share : SIM_SHARE_UNAVAILABLE, now))
         changed = true;
     bool car_enabled = false;
-    int car_state = car_audio_read(NULL, &car_enabled) ? (car_enabled ? 1 : 0) : -1;
+    int car_state = online && car_audio_read(NULL, &car_enabled) ? (car_enabled ? 1 : 0) : -1;
     if (sync_confirmed(&s->car_audio, car_state, now)) changed = true;
     if (available) {
         if (sync_switch(&s->bluetooth, next.bluetooth, next.pending, 1, now)) changed = true;

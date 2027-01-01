@@ -95,6 +95,8 @@ typedef struct {
     } prefs;
     bool fixed_size, auto_restore, geofence, options_loaded;
     bool show_speed, assist_label, voice_recovery, atom_aec;
+    // Stored preferences are separate from temporary launch overrides.
+    struct { bool speed, assist, retry, aec; } saved_options;
     unsigned restore_seconds;
     int geofence_hook, ota_hook;
     const char *geofence_error;
@@ -137,6 +139,7 @@ void drive_init(AllPlaySettings *s);
 bool drive_tick(AllPlaySettings *s, bool hidden);
 void drive_save(AllPlaySettings *s);
 void drive_save_options(AllPlaySettings *s);
+bool settings_sync_update(AllPlaySettings *s, struct UpdateDisplay d);
 void settings_sync_hooks(AllPlaySettings *s, int geofence_hook, int ota_hook);
 ToggleState settings_confirmed_state(const ConfirmedSwitch *c);
 const char *settings_toggle_label(ToggleState state);
