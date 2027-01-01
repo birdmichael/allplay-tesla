@@ -128,13 +128,12 @@ func status(s string) {
 }
 func (a *app) check() error {
 	a.show("正在检查更新")
-	b, s, e := latest(a.channel())
+	m, b, s, e := fetchVerifiedLatest(a.channel())
 	if e != nil {
+		if errors.Is(e, bad) {
+			return bad
+		}
 		return errors.New("无法获取发布清单，稍后重试")
-	}
-	m, e := verify(b, s, a.channel())
-	if e != nil {
-		return e
 	}
 	same := a.ready && a.m.SHA == m.SHA
 	a.m = m
@@ -157,8 +156,11 @@ func (a *app) fetch() error {
 		return errors.New("无可用更新或空间不足")
 	}
 	a.show("正在下载并校验")
-	b, e := download(a.m)
+	b, e := downloadVerified(a.m)
 	if e != nil {
+		if errors.Is(e, bad) {
+			return bad
+		}
 		return errors.New("下载失败，稍后重试")
 	}
 	if int64(len(b)) != a.m.Size || hash(b) != a.m.SHA {

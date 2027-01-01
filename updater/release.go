@@ -11,7 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,7 +22,26 @@ import (
 	"time"
 )
 
-const releases = "https://github.com/birdmichael/allplay-tesla/releases/"
+var releases = "https://github.com/birdmichael/allplay-tesla/releases/"
+
+// Built-in HTTPS GitHub acceleration prefixes tried in order before falling
+// back to direct github.com. Every source is subject to the same Ed25519
+// manifest signature and SHA-256 package verification.
+var defaultMirrors = []string{
+	"https://gh-proxy.org/",
+	"https://gh-proxy.com/",
+	"https://ghproxy.net/",
+	"",
+}
+
+// Configurable timeouts per source (overridable in tests).
+var (
+	sourceDialTimeout     = 8 * time.Second
+	sourceHeaderTimeout   = 10 * time.Second
+	manifestSourceTimeout = 20 * time.Second
+	packageSourceTimeout  = 90 * time.Second
+	baseTransport         *http.Transport
+)
 
 // The build job pins the target before the package allowlist is constructed.
 var firmware = "2026.2.11"
@@ -65,16 +87,105 @@ func verify(data, sig []byte, channel string) (m Manifest, err error) {
 	return m, nil
 }
 
-var client = &http.Client{Timeout: 90 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-	h := r.URL.Hostname()
-	if len(via) > 6 || r.URL.Scheme != "https" || !(h == "github.com" || strings.HasSuffix(h, ".githubusercontent.com")) {
-		return bad
+func parseMirrors(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		out := make([]string, len(defaultMirrors))
+		copy(out, defaultMirrors)
+		return out
 	}
-	return nil
-}}
+	var out []string
+	seen := map[string]bool{}
+	hasDirect := false
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if strings.EqualFold(p, "direct") || strings.EqualFold(p, "none") {
+			if !seen[""] {
+				out = append(out, "")
+				seen[""] = true
+			}
+			hasDirect = true
+			continue
+		}
+		u, err := url.Parse(p)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+			continue
+		}
+		if !strings.HasSuffix(p, "/") {
+			p += "/"
+		}
+		if !seen[p] {
+			out = append(out, p)
+			seen[p] = true
+		}
+	}
+	if !hasDirect && !seen[""] {
+		out = append(out, "")
+	}
+	return out
+}
 
-func get(url string, n int64) ([]byte, error) {
-	r, e := client.Get(url)
+func configuredMirrors() []string {
+	return parseMirrors(os.Getenv("ALLPLAY_UPDATE_MIRRORS"))
+}
+
+func sourceURL(prefix, target string) string {
+	if prefix == "" {
+		return target
+	}
+	return prefix + target
+}
+
+func sourceLabel(prefix string) string {
+	if prefix == "" {
+		return "github.com"
+	}
+	if u, err := url.Parse(prefix); err == nil && u.Hostname() != "" {
+		return u.Hostname()
+	}
+	return "mirror"
+}
+
+func newSourceClient(prefix string, totalTimeout time.Duration) *http.Client {
+	mirrorHost := ""
+	if prefix != "" {
+		if u, err := url.Parse(prefix); err == nil {
+			mirrorHost = strings.ToLower(u.Hostname())
+		}
+	}
+	var tr *http.Transport
+	if baseTransport != nil {
+		tr = baseTransport.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+		}
+	}
+	tr.DialContext = (&net.Dialer{Timeout: sourceDialTimeout}).DialContext
+	tr.TLSHandshakeTimeout = sourceDialTimeout
+	tr.ResponseHeaderTimeout = sourceHeaderTimeout
+	return &http.Client{
+		Transport: tr,
+		Timeout:   totalTimeout,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			h := strings.ToLower(r.URL.Hostname())
+			allowed := h == "github.com" || strings.HasSuffix(h, ".githubusercontent.com")
+			if !allowed && mirrorHost != "" {
+				allowed = h == mirrorHost || strings.HasSuffix(h, "."+mirrorHost)
+			}
+			if len(via) > 6 || r.URL.Scheme != "https" || !allowed {
+				return bad
+			}
+			return nil
+		},
+	}
+}
+
+func getWithClient(c *http.Client, targetURL string, n int64) ([]byte, error) {
+	r, e := c.Get(targetURL)
 	if e != nil {
 		return nil, e
 	}
@@ -88,21 +199,63 @@ func get(url string, n int64) ([]byte, error) {
 	}
 	return b, nil
 }
-func latest(channel string) ([]byte, []byte, error) {
-	url := releases + "latest/download/" + manifestName()
+
+func fetchVerifiedLatest(channel string) (Manifest, []byte, []byte, error) {
+	target := releases + "latest/download/" + manifestName()
 	if channel == "stable" {
-		url = releases + "download/allplay-stable/" + manifestName()
+		target = releases + "download/allplay-stable/" + manifestName()
 	}
-	b, e := get(url, 32768)
-	if e != nil {
-		return nil, nil, e
+	var lastErr error
+	for _, prefix := range configuredMirrors() {
+		c := newSourceClient(prefix, manifestSourceTimeout)
+		b, e := getWithClient(c, sourceURL(prefix, target), 32768)
+		if e != nil {
+			log.Printf("updater manifest source=%s err=%v", sourceLabel(prefix), e)
+			lastErr = e
+			continue
+		}
+		s, e := getWithClient(c, sourceURL(prefix, target+".sig"), 64)
+		if e != nil {
+			log.Printf("updater signature source=%s err=%v", sourceLabel(prefix), e)
+			lastErr = e
+			continue
+		}
+		m, e := verify(b, s, channel)
+		if e != nil {
+			log.Printf("updater manifest verify failed source=%s", sourceLabel(prefix))
+			lastErr = e
+			continue
+		}
+		return m, b, s, nil
 	}
-	s, e := get(url+".sig", 64)
-	return b, s, e
+	if lastErr == nil {
+		lastErr = errors.New("无法获取发布清单，稍后重试")
+	}
+	return Manifest{}, nil, nil, lastErr
 }
-func download(m Manifest) ([]byte, error) {
-	url := fmt.Sprintf("%sdownload/atom-%d-%s/%s", releases, m.Build, m.Commit[:10], m.Asset)
-	return get(url, m.Size)
+
+func downloadVerified(m Manifest) ([]byte, error) {
+	target := fmt.Sprintf("%sdownload/atom-%d-%s/%s", releases, m.Build, m.Commit[:10], m.Asset)
+	var lastErr error
+	for _, prefix := range configuredMirrors() {
+		c := newSourceClient(prefix, packageSourceTimeout)
+		b, e := getWithClient(c, sourceURL(prefix, target), m.Size)
+		if e != nil {
+			log.Printf("updater package source=%s err=%v", sourceLabel(prefix), e)
+			lastErr = e
+			continue
+		}
+		if int64(len(b)) != m.Size || hash(b) != m.SHA {
+			log.Printf("updater package digest mismatch source=%s", sourceLabel(prefix))
+			lastErr = bad
+			continue
+		}
+		return b, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("下载失败，稍后重试")
+	}
+	return nil, lastErr
 }
 
 var files = map[string]os.FileMode{

@@ -7,9 +7,12 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	syncatomic "sync/atomic"
 	"testing"
 	"time"
 )
@@ -322,5 +325,201 @@ func TestCommandQueueAndBusyStatus(t *testing.T) {
 	idleLine := a.formatStatusLocked("更新服务就绪")
 	if !strings.HasPrefix(idleLine, "129 ") {
 		t.Fatalf("unexpected idle status line: %q", idleLine)
+	}
+}
+
+func TestParseMirrors(t *testing.T) {
+	def := parseMirrors("")
+	if len(def) < 2 || def[len(def)-1] != "" {
+		t.Fatalf("expected default mirrors with direct fallback, got %v", def)
+	}
+	custom := parseMirrors("https://m1.example.com, http://insecure.example.com, https://m2.example.com/")
+	want := []string{"https://m1.example.com/", "https://m2.example.com/", ""}
+	if len(custom) != len(want) {
+		t.Fatalf("got %v, want %v", custom, want)
+	}
+	for i := range want {
+		if custom[i] != want[i] {
+			t.Fatalf("got[%d]=%q, want %q", i, custom[i], want[i])
+		}
+	}
+	directOnly := parseMirrors("direct")
+	if len(directOnly) != 1 || directOnly[0] != "" {
+		t.Fatalf("expected direct-only, got %v", directOnly)
+	}
+}
+
+func TestMirrorFallbackAndVerification(t *testing.T) {
+	pub, priv, e := ed25519.GenerateKey(nil)
+	must(t, e)
+	oldKey := publicKey
+	oldReleases := releases
+	oldTransport := baseTransport
+	oldDial := sourceDialTimeout
+	oldHeader := sourceHeaderTimeout
+	oldManifestTimeout := manifestSourceTimeout
+	oldPackageTimeout := packageSourceTimeout
+	t.Cleanup(func() {
+		publicKey = oldKey
+		releases = oldReleases
+		baseTransport = oldTransport
+		sourceDialTimeout = oldDial
+		sourceHeaderTimeout = oldHeader
+		manifestSourceTimeout = oldManifestTimeout
+		packageSourceTimeout = oldPackageTimeout
+	})
+	publicKey = hex.EncodeToString(pub)
+
+	m, pkgBytes := bundle(t, "")
+	m.Channel = "preview"
+	m.Platform = "atom"
+	m.Firmware = firmware
+	m.Variant = "full"
+	m.Build = 42
+	m.Minimum = 1
+	m.Version = "0.1.0"
+	m.Asset = "bm-carplay-atom-" + firmware + "-full-" + m.Commit + ".tar.gz"
+	manifestBytes, e := json.Marshal(m)
+	must(t, e)
+	manifestSig := ed25519.Sign(priv, manifestBytes)
+
+	tamperedBytes := append([]byte(nil), manifestBytes...)
+	tamperedBytes[0] ^= 0x20 // invalid JSON/signature mismatch
+	tamperedPkg := append([]byte(nil), pkgBytes...)
+	tamperedPkg[0] ^= 0xFF
+
+	manifestPath := "/https://github.com/birdmichael/allplay-tesla/releases/latest/download/" + manifestName()
+	sigPath := manifestPath + ".sig"
+	pkgPath := "/https://github.com/birdmichael/allplay-tesla/releases/download/atom-42-" + m.Commit[:10] + "/" + m.Asset
+
+	// Share one TLS client transport that trusts our local test server.
+	// Use path-based mirror prefixes so primary and backup share the cert.
+	var mode syncatomic.Int32 // 0=ok, 1=http500, 2=timeout, 3=tampered
+	var primaryHits, backupHits syncatomic.Int32
+	router := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/primary/") {
+			primaryHits.Add(1)
+			rel := strings.TrimPrefix(r.URL.Path, "/primary")
+			switch mode.Load() {
+			case 1:
+				http.Error(w, "upstream down", http.StatusBadGateway)
+				return
+			case 2:
+				time.Sleep(400 * time.Millisecond)
+				http.Error(w, "too slow", http.StatusGatewayTimeout)
+				return
+			case 3:
+				switch rel {
+				case manifestPath:
+					_, _ = w.Write(tamperedBytes)
+				case sigPath:
+					_, _ = w.Write(manifestSig)
+				case pkgPath:
+					_, _ = w.Write(tamperedPkg)
+				default:
+					http.NotFound(w, r)
+				}
+				return
+			}
+			switch rel {
+			case manifestPath:
+				_, _ = w.Write(manifestBytes)
+			case sigPath:
+				_, _ = w.Write(manifestSig)
+			case pkgPath:
+				_, _ = w.Write(pkgBytes)
+			default:
+				http.NotFound(w, r)
+			}
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/backup/") {
+			backupHits.Add(1)
+			rel := strings.TrimPrefix(r.URL.Path, "/backup")
+			switch rel {
+			case manifestPath:
+				_, _ = w.Write(manifestBytes)
+			case sigPath:
+				_, _ = w.Write(manifestSig)
+			case pkgPath:
+				_, _ = w.Write(pkgBytes)
+			default:
+				http.NotFound(w, r)
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer router.Close()
+
+	baseTransport = router.Client().Transport.(*http.Transport).Clone()
+	sourceDialTimeout = 200 * time.Millisecond
+	sourceHeaderTimeout = 150 * time.Millisecond
+	manifestSourceTimeout = 200 * time.Millisecond
+	packageSourceTimeout = 200 * time.Millisecond
+
+	t.Setenv("ALLPLAY_UPDATE_MIRRORS", router.URL+"/primary/,"+router.URL+"/backup/,direct")
+
+	// 1) Primary mirror succeeds without touching backup.
+	mode.Store(0)
+	primaryHits.Store(0)
+	backupHits.Store(0)
+	gotM, _, _, err := fetchVerifiedLatest("preview")
+	must(t, err)
+	if gotM != m || primaryHits.Load() < 2 || backupHits.Load() != 0 {
+		t.Fatalf("primary success mismatch: primary=%d backup=%d", primaryHits.Load(), backupHits.Load())
+	}
+	gotPkg, err := downloadVerified(gotM)
+	must(t, err)
+	if !bytes.Equal(gotPkg, pkgBytes) || backupHits.Load() != 0 {
+		t.Fatalf("primary package download mismatch: backup=%d", backupHits.Load())
+	}
+
+	// 2) Primary mirror fails with 502 -> falls back to backup mirror.
+	mode.Store(1)
+	primaryHits.Store(0)
+	backupHits.Store(0)
+	gotM, _, _, err = fetchVerifiedLatest("preview")
+	must(t, err)
+	if gotM != m || primaryHits.Load() == 0 || backupHits.Load() == 0 {
+		t.Fatalf("502 fallback failed: primary=%d backup=%d", primaryHits.Load(), backupHits.Load())
+	}
+	gotPkg, err = downloadVerified(gotM)
+	must(t, err)
+	if !bytes.Equal(gotPkg, pkgBytes) {
+		t.Fatal("502 package fallback mismatch")
+	}
+
+	// 3) Primary mirror times out -> falls back to backup mirror.
+	mode.Store(2)
+	primaryHits.Store(0)
+	backupHits.Store(0)
+	gotM, _, _, err = fetchVerifiedLatest("preview")
+	must(t, err)
+	if gotM != m || primaryHits.Load() == 0 || backupHits.Load() == 0 {
+		t.Fatalf("timeout fallback failed: primary=%d backup=%d", primaryHits.Load(), backupHits.Load())
+	}
+
+	// 4) Primary mirror returns tampered manifest/package -> rejected by Ed25519 / SHA-256 and falls back to backup.
+	mode.Store(3)
+	primaryHits.Store(0)
+	backupHits.Store(0)
+	gotM, _, _, err = fetchVerifiedLatest("preview")
+	must(t, err)
+	if gotM != m || primaryHits.Load() < 2 || backupHits.Load() < 2 {
+		t.Fatalf("tampered manifest fallback failed: primary=%d backup=%d", primaryHits.Load(), backupHits.Load())
+	}
+	gotPkg, err = downloadVerified(gotM)
+	must(t, err)
+	if !bytes.Equal(gotPkg, pkgBytes) {
+		t.Fatal("tampered package fallback mismatch")
+	}
+
+	// 5) When every source returns tampered data, verification must fail and never accept it.
+	t.Setenv("ALLPLAY_UPDATE_MIRRORS", router.URL+"/primary/")
+	// Make direct fallback point to an invalid unreachable local port by overriding releases
+	releases = router.URL + "/primary/missing/"
+	if _, _, _, err = fetchVerifiedLatest("preview"); err == nil {
+		t.Fatal("expected error when all sources fail or tamper")
 	}
 }
