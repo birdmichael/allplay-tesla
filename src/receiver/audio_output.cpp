@@ -33,7 +33,7 @@ namespace {
 // The Atom configuration routes chromium_app through ALSA's shared mixer.
 // Use mediaserver only when no factory web mixer is present.
 const bool atomMixer = nativeMixerAvailable();
-MediaRoute cabinRoute("/var/run/audiod/audiod.sock", atomMixer ? nativePlayback : nullptr, atomMixer,
+MediaRoute cabinRoute("/var/run/audiod/audiod.sock", nativePlayback, atomMixer,
                       atomMixer ? pauseNativePlayback : nullptr, atomMixer ? nativePlayerRunning : nullptr);
 std::atomic<uint64_t> controlGeneration{0};
 std::atomic<int64_t> musicControlsUntil{0};

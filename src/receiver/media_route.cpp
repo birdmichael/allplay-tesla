@@ -143,9 +143,16 @@ MediaRoute::Snapshot MediaRoute::status() const {
             result.takeover = !priority && (bluetoothActive == 1 ||
                               (bluetooth && bluetoothActive != 0) || (otherMusic && musicActive == 1));
             result.native = priority || result.takeover || (nativeMusic && musicActive != 0);
-            if (readPlayback && (web || atomMixer)) {
+            if (readPlayback && !atomMixer && nativeMusic && !priority && bluetoothActive == 0) {
+                // Legacy audiod can retain a selected music stream too. It
+                // uses mediaserver, never the Atom-specific ALSA device.
+                const auto playback = readPlayback();
+                result.takeover = playback == Playback::playing || playback == Playback::transitioning;
+                result.native = result.takeover || playback == Playback::unknown;
+            } else if (readPlayback && atomMixer) {
                 // Without a web mixer use the normal verified cabin route.
                 // Never enable a second path alongside an existing web mixer.
+                result.takeover = result.bluetoothPlaying;
                 if (priority || bluetoothActive != 0 || (!web && !result.priorityKnown) ||
                     (web && result.state != State::absent)) {
                     result.native = true;
@@ -249,7 +256,6 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start, bool* ret
                 route = status(); // verify mixer, priority flags and both player fields again
                 if (!route.playerUnknown) break;
             }
-            if (playback == Playback::otherSource) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
         }
         const bool confirmed = route.state == State::web && !route.native && !fault.load() &&
@@ -557,6 +563,6 @@ void MediaRoute::repair() {
 
 void MediaRoute::recover() {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!atomMixer && !users) disableIfOwned();
+    if (!users) disableIfOwned();
     if (idlePlaying) startMonitor();
 }

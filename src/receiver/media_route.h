@@ -15,7 +15,7 @@
 // route until the last PCM closes. A route provided by another app is borrowed.
 class MediaRoute {
 public:
-    enum class Playback { unknown, paused, playing, transitioning, otherSource };
+    enum class Playback { unknown, paused, playing, transitioning };
     using ReadPlayback = Playback (*)();
     using PauseNative = bool (*)();
     using IdlePlaying = bool (*)();

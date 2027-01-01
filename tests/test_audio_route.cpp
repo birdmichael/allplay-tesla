@@ -264,13 +264,23 @@ void webPlayback(Daemon& daemon) {
     daemon.extra = "stream: chromium-app\nowner: master-source-controller\n"
                    "role: ROLE_MUSIC\nenabled: 1\npcm: chromium-app\nsink: SINK_CABIN\n"
                    "sink_dev: SINK_DEV_MEDIA0\n";
-    for (auto state : {Playback::unknown, Playback::playing, Playback::transitioning, Playback::otherSource}) {
+    daemon.owner = "usb";
+    for (auto state : {Playback::paused, Playback::playing, Playback::transitioning}) {
+        player = state;
+        MediaRoute legacy(endpoint.sun_path, sample);
+        const char *device = "mediaserver";
+        CHECK(legacy.acquire(&device) == (state == Playback::paused));
+        CHECK(!std::strcmp(device, "mediaserver"));
+        legacy.release();
+    }
+    daemon.owner = nullptr;
+    for (auto state : {Playback::unknown, Playback::playing, Playback::transitioning}) {
         player = state;
         MediaRoute route(endpoint.sun_path, sample, true);
         const char *pcm = "mediaserver";
         CHECK(!route.acquire(&pcm) && route.blocked() && !route.takePause(7));
     }
-    for (auto state : {Playback::playing, Playback::transitioning, Playback::otherSource, Playback::unknown}) {
+    for (auto state : {Playback::playing, Playback::transitioning, Playback::unknown}) {
         player = Playback::paused;
         MediaRoute route(endpoint.sun_path, sample, true);
         const char *pcm = "mediaserver";
@@ -323,7 +333,7 @@ void webPlayback(Daemon& daemon) {
         const char *pcm = "mediaserver";
         CHECK(route.acquire(&pcm));
         if (stale) route.musicWritten(route.beginMusic(), 7);
-        player = Playback::otherSource;
+        player = Playback::transitioning;
         for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
         CHECK(!route.valid() && !route.takePause(8) && !route.takePause(7));
         route.release();
@@ -333,7 +343,7 @@ void webPlayback(Daemon& daemon) {
                       "a2dp_active: 0\necall_active: 1\n", "music_active: 1\n"}) {
         daemon.flags = flag;
         const char *pcm = "mediaserver";
-        CHECK(!MediaRoute(endpoint.sun_path,sample).acquire(&pcm));
+        CHECK(!MediaRoute(endpoint.sun_path,sample,true).acquire(&pcm));
     }
     // Native music can start before the first AAC SETUP. The last player
     // retains the buttons on pause, never across a phone session change.
@@ -469,7 +479,7 @@ void webPlayback(Daemon& daemon) {
     daemon.flags = safe;
     CHECK(!MediaRoute(endpoint.sun_path, sample, true, pause).acquire(&pcm));
     CHECK(!MediaRoute(endpoint.sun_path, sample, true, pause).acquire(&pcm, [] {return false;}));
-    for (auto state : {Playback::transitioning, Playback::unknown, Playback::otherSource}) {
+    for (auto state : {Playback::transitioning, Playback::unknown}) {
         player = state;
         CHECK(!MediaRoute(endpoint.sun_path, sample, true, pause).acquire(&pcm, start));
     }
@@ -505,7 +515,7 @@ void webPlayback(Daemon& daemon) {
         CHECK(!retry && pauses == before+1);
         daemon.flags = safe;
     }
-    for (auto next : {Playback::playing, Playback::unknown, Playback::otherSource, Playback::paused}) {
+    for (auto next : {Playback::playing, Playback::unknown, Playback::paused}) {
         player = Playback::playing;
         afterPause = next;
         int before = pauses;
