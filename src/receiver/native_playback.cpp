@@ -77,8 +77,9 @@ MediaRoute::Playback nativePlayback() {
         static thread_local std::chrono::steady_clock::time_point nextLog{};
         const auto now = std::chrono::steady_clock::now();
         if (now >= nextLog) {
-            std::fprintf(stderr, "native media unavailable field=%s elapsed_ms=%lld mono_ms=%lld\n",
-                field, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now-begin).count(),
+            std::fprintf(stderr, "native media unavailable field=%s source=%.24s music=%.24s gui=%.24s elapsed_ms=%lld mono_ms=%lld\n",
+                field, source.c_str(), music.c_str(), gui.c_str(),
+                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now-begin).count(),
                 (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
             nextLog = now + std::chrono::seconds(3);
         }
@@ -89,15 +90,9 @@ MediaRoute::Playback nativePlayback() {
     if (source != "0") return unknown("source-state");
     if (!reader.get("MUSIC_playbackState", music)) return unknown("music-read");
     if (!reader.get("GUI_mediaPlaybackStatus", gui)) return unknown("gui-read");
-    const bool mediaPlaying = !strcasecmp(music.c_str(), "playing");
-    const bool guiPlaying = !strcasecmp(gui.c_str(), "playing");
-    if (mediaPlaying && guiPlaying) return Playback::playing;
-    if (mediaPlaying || guiPlaying) return Playback::transitioning;
-    auto idle = [](const std::string& s) {
-        return !strcasecmp(s.c_str(), "paused") || !strcasecmp(s.c_str(), "stopped");
-    };
-    if (!idle(music)) return unknown("music-state");
-    return idle(gui) ? Playback::paused : unknown("gui-state");
+    const char *reason = "state";
+    const auto result = classifyNativePlayback(source, music, gui, &reason);
+    return result == Playback::unknown ? unknown(reason) : result;
 }
 
 // Only called after a matching player snapshot on this worker. Use the
