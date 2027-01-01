@@ -857,9 +857,10 @@ void pump_thread(std::string mac, std::string path, std::string sender, int sock
     std::vector<uint8_t> buf(2048);
     auto send_all = [&](const uint8_t *data, size_t len) -> bool {
         size_t off = 0;
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(4);
         while (off < len) {
-            if (g_pump_stop.load()) return false;
-            ssize_t n = ::send(sock, data + off, len - off, MSG_NOSIGNAL);
+            if (g_pump_stop.load() || std::chrono::steady_clock::now()>=deadline) return false;
+            ssize_t n = ::send(sock, data + off, len - off, MSG_NOSIGNAL|MSG_DONTWAIT);
             if (n > 0) { off += static_cast<size_t>(n); continue; }
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -1163,7 +1164,10 @@ void handle_dial_done(Event &ev) {
         finish_dial_reply(false, "cannot start RFCOMM pump");
         return;
     }
-    if (g_dial_cancel.load() || g_phone_profile.empty()) {
+    const auto current=g_devs.find(ev.mac);
+    if (g_dial_cancel.load() || g_phone_profile.empty() || ev.mac!=g_dial_mac ||
+        ev.sender!=g_dial_sender || ev.path!=g_dial_path || current==g_devs.end() ||
+        !current->second.paired() || !g_bsa.is_rfcomm_open()) {
         g_pump_stop.store(true);
         close(fd);
         finish_dial_reply(false, "connection cancelled");
@@ -1721,6 +1725,8 @@ int main() {
     auto next_native = start;
     auto next_xml = start + std::chrono::seconds(3);
     auto next_connected = start + std::chrono::seconds(2);
+    struct stat previousServer{};
+    bool seenServer = false;
 
     while (true) {
         // D-Bus input
@@ -1740,6 +1746,23 @@ int main() {
         auto now = std::chrono::steady_clock::now();
         if (now >= next_native) {
             next_native = now + (g_adapter_ready ? std::chrono::seconds(3) : std::chrono::milliseconds(800));
+            struct stat server{};
+            if (!::stat("/var/run/bsa_server/bt-daemon-socket",&server) && S_ISSOCK(server.st_mode)) {
+                if (seenServer && (previousServer.st_dev != server.st_dev ||
+                    previousServer.st_ino != server.st_ino ||
+                    previousServer.st_ctim.tv_sec != server.st_ctim.tv_sec ||
+                    previousServer.st_ctim.tv_nsec != server.st_ctim.tv_nsec)) {
+                    if (g_dial_active) g_dial_cancel.store(true);
+                    g_pump_stop.store(true);
+                    g_bsa.serverReplaced();
+                    for (auto &entry : g_devs) entry.second.connected=false;
+                    publish_sync();
+                    next_connected = next_xml = now;
+                    LOGI(kTag, "BSA service instance changed, retiring old link");
+                }
+                previousServer = server;
+                seenServer = true;
+            }
             poll_native_adapter();
         }
         const bool refreshDevices = now >= next_xml || now >= next_connected;

@@ -394,6 +394,30 @@ static bool valid_primary_channel(unsigned channel) {
            (channel >= 149 && channel <= 165 && channel % 4 == 1);
 }
 
+// On BCM4359 iw can omit the channel even when the AP is up. Query the
+// running AP itself, never the station or the originally requested frequency.
+// Adapted from XiaoMiku01/allplay-tesla 8843719.
+// Accept only a primary channel, optional bandwidth/sideband and the
+// driver's parenthesized hex value. Caller checks the channel and link.
+static bool bcm_chanspec(unsigned *out) {
+    char line[80];
+    if (wifi_bcm_status("chanspec", line, sizeof line)) return false;
+    size_t n = strspn(line, "0123456789");
+    if (n < 1 || n > 3 || line[0] == '0') return false;
+    const char *p = line + n;
+    if (*p == 'l' || *p == 'u') ++p;
+    else if (!strncmp(p, "/20", 3) || !strncmp(p, "/40", 3) || !strncmp(p, "/80", 3)) p += 3;
+    if (!strncmp(p, " (0x", 4)) {
+        p += 4;
+        n = strspn(p, "0123456789abcdefABCDEF");
+        if (!n || n > 4 || p[n] != ')') return false;
+        p += n + 1;
+    }
+    if (*p && strcmp(p, "\n")) return false;
+    *out = (unsigned)strtoul(line, NULL, 10);
+    return true;
+}
+
 // Main thread only. Never sleep between confirmations. An unreadable
 // driver, retune, suspend or interface replacement invalidates the evidence.
 int rootd_ap_beacon(long long now) {
@@ -433,11 +457,9 @@ int rootd_ap_beacon(long long now) {
     return -1;
 }
 
-// On BCM4359 iw can omit the channel even when the AP is up. Query the
-// running AP itself, never the station or the originally requested frequency.
 static bool bcm_primary_channel(unsigned *out) {
     char text[256], *save;
-    if (wifi_bcm_channel(text, sizeof text)) return false;
+    if (wifi_bcm_channel(text, sizeof text)) return bcm_chanspec(out) && valid_primary_channel(*out);
     unsigned current = 0, target = 0;
     for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         if (!strcmp(line, "No scan in progress.")) continue;

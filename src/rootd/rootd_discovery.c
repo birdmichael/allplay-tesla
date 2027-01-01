@@ -542,6 +542,14 @@ void rootd_discovery_tick(DBusConnection *bus, const AllplayAdapter *adapter,
                 if (scan.searching || now < scan.confirm_after) return;
                 if (!current(bus)) goto failed;
             }
+            if (atom_bridge() && !scan.selected_native[0]) {
+                // Require the same bond on a second sample after the native
+                // scan has ended; one transient paired event is not enough.
+                if (!paired) { scan.confirm_after=0; return; }
+                if (!scan.confirm_after) scan.confirm_after=now+1500;
+                if (scan.searching || now<scan.confirm_after) return;
+                if (!current(bus)) goto failed;
+            }
             if (paired) {
                 fputs(LOG "confirmed bond on selected phone\n", stderr);
                 finish(bus, path, group, false);

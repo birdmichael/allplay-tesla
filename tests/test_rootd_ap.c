@@ -73,9 +73,9 @@ bool write_marker(unsigned index) {
 bool clear_marker(void) { assert(!index_ap && !filter); marker = 0; return true; }
 bool local_ipv4_only(void) { assert(marked(marker)); return fail != IPV6; }
 
-static const char *bss;
+static const char *spec, *bss;
 int wifi_bcm_status(const char *query, char *out, size_t cap) {
-    const char *value=!strcmp(query,"bss") ? bss : NULL;
+    const char *value=!strcmp(query,"bss") ? bss : spec;
     if (!value) return 1;
     assert(strlen(value)<cap);
     strcpy(out,value);
@@ -387,6 +387,15 @@ static void check_bcm_channel(void) {
         assert(!rootd_ap_channel(&link, &channel) && channel == 6);
     }
     wl_channel = WL_CHANNEL("149");
+    wl_channel=NULL;
+    spec="149/80 (0xe09b)\n";
+    assert(rootd_ap_channel(&link,&channel) && channel==149);
+    spec="37/80";
+    assert(!rootd_ap_channel(&link,&channel));
+    spec="6l (0x1808)\n";
+    assert(rootd_ap_channel(&link,&channel) && channel==6);
+    spec=NULL;
+    wl_channel=WL_CHANNEL("149");
     bss="down\n";
     assert(rootd_ap_beacon(10)<0 && rootd_ap_beacon(510)<0);
     rootd_ap_beacon(0);

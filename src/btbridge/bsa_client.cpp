@@ -273,7 +273,9 @@ BsaClient::~BsaClient() {
 }
 
 bool BsaClient::load_symbols() {
-    if (dl_bsa_) return true;
+    // dlopen can succeed with an incompatible firmware library. The
+    // handle alone says nothing about the completeness of our ABI table.
+    if (dl_bsa_) return symbols_ready_;
 
     // libbsa.so is linked with BIND_NOW and references ALSA + FDK-AAC without DT_NEEDED.
     dl_asound_ = ::dlopen("libasound.so.2", RTLD_LAZY | RTLD_GLOBAL);
@@ -337,6 +339,7 @@ bool BsaClient::load_symbols() {
     LOAD_SYM(GKI_freebuf);
 #undef LOAD_SYM
 
+    symbols_ready_ = true;
     return true;
 }
 
@@ -372,6 +375,12 @@ bool BsaClient::connect(const std::string& uipc_path) {
     }
     LOGI(kTag, "Connected to bsa_server at %s", uipc_path.c_str());
     return true;
+}
+
+void BsaClient::serverReplaced() {
+    // The old server may have vanished before dispatching MGT_DISCONNECT.
+    // Do not close an old DG handle against a freshly started server.
+    mgt_cback_trampoline(kManagementLost, nullptr);
 }
 
 void BsaClient::disconnect() {
@@ -648,6 +657,8 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
         }
         if (!connected_.load()) return false;
         dg_open_done_ = false;
+        dg_target_ = target;
+        dg_match_ = false;
         dg_open_status_ = 0xffff;
         dg_handle_ = 0;
         uipc_channel_ = 0;
@@ -676,6 +687,7 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
     }
     LOGI(kTag, "BSA_DgOpen(iAP2 UUID) pending...");
 
+    bool matches = false;
     uint16_t open_status = 0xffff;
     uint16_t handle = 0;
     uint8_t ch = 0;
@@ -689,6 +701,7 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
         }
         if (!connected_.load() || (dg_open_status_ == 0 && rfcomm_eof_.load())) return false;
         open_status = dg_open_status_;
+        matches = dg_match_;
         handle = dg_handle_;
         ch = uipc_channel_;
     }
@@ -699,6 +712,11 @@ bool BsaClient::open_rfcomm(const BdAddr& target, const std::array<uint8_t, 16>&
         return false;
     }
 
+    if (!matches || (cancelled && cancelled())) {
+        LOGW(kTag, "Discarding stale gateway result");
+        close_dg(handle);
+        return false;
+    }
     uint8_t uok = sym_->UIPC_Open(ch, &BsaClient::uipc_cback_trampoline);
     if (!uok) {
         LOGE(kTag, "UIPC_Open(ch=%u) failed!", ch);
@@ -1013,6 +1031,8 @@ void BsaClient::on_dg_evt(int evt, void* data) {
         // A successful OPEN starts a new channel lifetime. Any CLOSE
         // received before this point belonged to the preceding connection.
         if (msg->status == 0) rfcomm_eof_.store(false);
+        dg_match_ = msg->service == 1 && msg->uipc_channel>=11 && msg->uipc_channel<=30 &&
+                    !std::memcmp(msg->bd_addr,dg_target_.data(),dg_target_.size());
         dg_open_status_ = msg->status;
         dg_handle_ = msg->handle;
         uipc_channel_ = msg->uipc_channel;
@@ -1035,6 +1055,10 @@ void BsaClient::on_uipc_evt(bsa_abi::BtHdr* p_msg) {
     uint8_t ch = static_cast<uint8_t>(p_msg->layer_specific & 0xffu);
 
     if (evt == bsa_abi::kUipcRxDataReadyEvt) {
+        {
+            std::lock_guard<std::mutex> lk(dg_mu_);
+            if (!connected_.load() || ch!=uipc_channel_ || !ch) return;
+        }
         uint8_t tmp[1024];
         uint16_t dummy_evt = 0;
         size_t total = 0;
@@ -1043,6 +1067,15 @@ void BsaClient::on_uipc_evt(bsa_abi::BtHdr* p_msg) {
             if (n == 0) break;
             total += n;
             std::lock_guard<std::mutex> lk(rx_mu_);
+            if (n>sizeof tmp || rx_queue_.size()+n > 128*1024) {
+                // RFCOMM is a byte stream. Never drop a fragment and then
+                // feed the remainder into a desynchronised iAP2 parser.
+                rx_queue_.clear();
+                rfcomm_eof_.store(true);
+                rx_cv_.notify_all();
+                LOGW(kTag, "BSA receive backlog exceeded, closing this stream");
+                return;
+            }
             rx_queue_.insert(rx_queue_.end(), tmp, tmp + n);
         }
         if (total > 0) rx_cv_.notify_all();

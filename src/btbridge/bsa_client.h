@@ -294,6 +294,7 @@ public:
     // Preloads libasound.so.2 + libfdk-aac.so.2, dlopens libbsa.so, and calls BSA_MgtOpen.
     bool connect(const std::string& uipc_path = "/var/run/bsa_server/");
     void disconnect();
+    void serverReplaced();
     bool is_connected() const { return connected_.load(); }
 
     // Queries local Bluetooth adapter MAC + name via BSA_DmGetConfig.
@@ -364,6 +365,7 @@ private:
     void* dl_asound_ = nullptr;
     void* dl_aac_ = nullptr;
     void* dl_bsa_ = nullptr;
+    bool symbols_ready_ = false;
 
     struct Symbols;
     Symbols* sym_ = nullptr;
@@ -395,6 +397,8 @@ private:
     std::condition_variable dg_cv_;
     bool dg_close_pending_ = false;
     bool dg_open_done_ = false;
+    BdAddr dg_target_{};
+    bool dg_match_ = false;
     bool dg_abandoned_ = false; // we stopped waiting; the phone may still answer
     uint16_t dg_open_status_ = 0xffff;
     uint16_t dg_handle_ = 0;

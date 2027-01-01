@@ -39,6 +39,15 @@ int main(void) {
     assert(write(input[1], buffer, sizeof buffer) == sizeof buffer);
     stalled(&s, output[1]);
     assert(s.sent == 4);
+    int events[2];
+    assert(!pipe2(events,O_NONBLOCK));
+    s.events=events[1];
+    // A dead viewer left the final 4096 bytes in the relay and a held touch.
+    s.sent=s.size-sizeof buffer;
+    assert(reset_view(&s));
+    assert(s.size==4 && !s.used && !s.sent);
+    assert(read(events[0],buffer,sizeof buffer)==11 && !memcmp(buffer,"cancel 0 0\n",11));
+    assert(read(input[0],buffer,sizeof buffer)<0 && errno==EAGAIN);
     assert(carplay_payload_bytes(1920, true, true, true, false, false) == 1180 * 1020 * 4);
     assert(carplay_payload_bytes(1920, true, true, false, true, true) == 1920 * 1080 * 4);
     assert(carplay_payload_bytes(1920, true, false, true, true, false) == 1920 * 1080 * 2);

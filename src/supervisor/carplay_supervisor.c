@@ -22,6 +22,7 @@
 static int drive = -1;
 #include <sys/syscall.h>
 #include <linux/memfd.h>
+#include "restart_window.h"
 #include "carplay_log.h"
 
 static volatile sig_atomic_t stopping;
@@ -441,6 +442,7 @@ int main(int argc, char **argv) {
     }
     unsigned generation = 0;
     int backoff = 1;
+    RestartWindow failures = {0};
     while (!shutdown_requested()) {
         pid_t view = 0;
         int output = -1, heartbeat = -1;
@@ -458,13 +460,23 @@ int main(int argc, char **argv) {
         generation++;
         fprintf(stderr, "generation %u %s=%ld view=%ld\n",
                 generation, allplay ? "allplay" : "demo", (long)source.pid, (long)view);
-        if (source.pid > 0 && view > 0) report(source.pid, view, generation);
+        bool announced = false;
+        // Test and demo viewers can be idle until a fake phone is started.
+        if (!native && source.pid > 0 && view > 0) report(source.pid, view, generation);
         int status = HEALTHY;
         while (!shutdown_requested() && alive(&source.pid)) {
             if (!alive(&view)) { status = VIEW_LOST; break; }
             char pulses[64];
             ssize_t count = read(heartbeat, pulses, sizeof pulses);
-            if (count > 0) { last_frame = millis(); idle_warned = false; }
+            if (count > 0) {
+                last_frame = millis();
+                idle_warned = false;
+                if (!announced && native) {
+                    report(source.pid, view, generation);
+                    announced = true;
+                    fprintf(stderr, "generation %u first viewer frame ready\n", generation);
+                }
+            }
             else if (count == 0) { status = VIEW_LOST; break; }
             else if (errno != EAGAIN && errno != EINTR) { perror("frame heartbeat"); status = VIEW_LOST; break; }
             if (millis() - last_frame >= 20000) {
@@ -504,10 +516,12 @@ int main(int argc, char **argv) {
         }
         if (stopping) break;
         if (millis() - start >= 30000) backoff = 1;
-        fprintf(stderr, "restarting %s in %ds\n", source.pid > 0 ? "view" : "both workers", backoff);
-        const long long retry = millis() + backoff * 1000;
+        const int delay = native && !source.loopback && !retained &&
+            restart_cooldown(&failures,millis()) ? 60 : (retained ? 1 : backoff);
+        fprintf(stderr, "restarting %s in %ds\n", source.pid > 0 ? "view" : "both workers", delay);
+        const long long retry = millis() + delay * 1000;
         while (!shutdown_requested() && millis() < retry) poll(NULL, 0, 100);
-        if (backoff < 16) backoff *= 2;
+        if (!retained && backoff < 16) backoff *= 2;
     }
     stop_pair(source.pid, 0);
     release(&source.frames);

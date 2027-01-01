@@ -15,7 +15,8 @@ void (*management)(int, void*);
 void (*gateway)(int, void*);
 void (*channelEvent)(BtHdr*);
 int sessions, enables;
-enum { Normal, LostOnConnect, LostOnDial, Rejected, PhoneAbsent, LateClose, ClosedDuringOpen } scenario;
+bool incomplete = false;
+enum { Normal, WrongPhone, WrongChannel, LostOnConnect, LostOnDial, Rejected, PhoneAbsent, LateClose, ClosedDuringOpen } scenario;
 int closes;
 template<class T> int init(T*) { return 0; }
 int connect_service(MgtOpen* p) {
@@ -29,17 +30,21 @@ int enable(DgEnable* p) {
     gateway = p->cback;
     return 0;
 }
-int dial(DgOpen*) {
+int dial(DgOpen* request) {
     if (scenario == Rejected) return 105;
     if (scenario == LostOnDial) {
         management(0, nullptr);
         return 0;
     }
     DgOpenMsg msg{};
+    std::memcpy(msg.bd_addr, request->bd_addr,6);
+    msg.service=request->service;
+    if (scenario==WrongPhone) msg.bd_addr[5]^=1;
     msg.status = scenario == PhoneAbsent ? 105 : 0;
     if (scenario == LateClose) gateway(kDgCloseEvt, nullptr);
     msg.handle = scenario == LateClose ? 2 : 1;
     msg.uipc_channel = scenario == LateClose ? 12 : 11;
+    if (scenario==WrongChannel) msg.uipc_channel=0;
     gateway(kDgOpenEvt, &msg);
     if (scenario == ClosedDuringOpen) gateway(kDgCloseEvt, nullptr);
     return 0;
@@ -64,6 +69,7 @@ void unused() { std::abort(); }
 
 extern "C" void* __wrap_dlopen(const char*, int) { return &sessions; }
 extern "C" void* __wrap_dlsym(void*, const char* name) {
+    if (incomplete && !std::strcmp(name, "BSA_DmGetConfigInit")) return nullptr;
 #define SYMBOL(label, fn) if (!std::strcmp(name, #label)) return reinterpret_cast<void*>(fn)
     SYMBOL(BSA_MgtOpenInit, init<MgtOpen>);
     SYMBOL(BSA_MgtOpen, connect_service);
@@ -87,6 +93,13 @@ extern "C" void* __wrap_dlsym(void*, const char* name) {
 
 int main() {
     alarm(5);
+    {
+        incomplete = true;
+        BsaClient incompatible;
+        assert(!incompatible.connect() && !incompatible.connect());
+        assert(!incompatible.is_connected() && sessions == 0);
+        incomplete = false;
+    }
     BsaClient client;
     auto open = [&] { return client.open_rfcomm({}, {}, 18000); };
     assert(client.connect() && open());
@@ -138,6 +151,18 @@ int main() {
     assert(open());
     client.close_rfcomm();
     assert(!open() && !client.is_connected());
+    assert(client.connect() && open());
+    management(0,nullptr);
+    scenario=WrongPhone;
+    assert(client.connect() && !open() && !client.is_rfcomm_open());
+    gateway(kDgCloseEvt, nullptr);
+    scenario=WrongChannel;
+    assert(!open() && !client.is_rfcomm_open());
+    gateway(kDgCloseEvt, nullptr);
+    scenario=Normal;
+    assert(open());
+    client.serverReplaced();
+    assert(!client.is_connected() && !client.is_rfcomm_open());
     assert(client.connect() && open());
     management(0, nullptr);
 }
