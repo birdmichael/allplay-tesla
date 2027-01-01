@@ -6,22 +6,19 @@ import tarfile
 
 def check(variant, archive):
     firmware = "2026.26.200.11" if variant == "atom200" else "2026.2.11"
-    if variant == "atom200":
-        variant = "full"
     programs = {
         "bin/allplay-rootd", "bin/allplay-usb", "bin/allplay-btbridge",
         "bin/carplay-allplay", "bin/carplay-supervisor", "bin/carplay-view",
         "apps/AllPlayView/libAllPlayView.so",
+        "bin/allplay-updater", "restart_media.sh", "bsa-dg-overlay.sh",
+        "inject/ptrace_call", "inject/allplay_sched4.so",
     }
     resources = {
         "apps/AllPlayView/allplay.png", "apps/AllPlayView/app.conf",
         f"compatibility/{firmware}/qtcar.buildids", f"compatibility/{firmware}/qtcar.layout",
+        f"compatibility/{firmware}/qtcar.appbox",
         "licenses/qrcodegen.txt",
     }
-    if variant == "full":
-        programs.update({"bin/allplay-updater", "restart_media.sh", "bsa-dg-overlay.sh",
-                         "inject/ptrace_call", "inject/allplay_sched4.so"})
-        resources.add(f"compatibility/{firmware}/qtcar.appbox")
 
     # No additional files, identity or pairing directories, links or special files.
     expected = {"allplay-tesla/" + name: name in programs for name in programs | resources}
@@ -41,12 +38,12 @@ def check(variant, archive):
                 raise SystemExit(f"Empty file or missing execute permissions: {item.name!r}")
     if expected:
         raise SystemExit(f"Missing archive entries: {sorted(expected)}")
-    print(f"Verified {variant} package with {len(programs) + len(resources)} files")
+    print(f"Verified {variant} full package ({firmware}) with {len(programs) + len(resources)} files")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("variant", choices=("hosted", "full", "atom200"))
+    parser.add_argument("variant", choices=("full", "atom200"))
     parser.add_argument("archive")
     args = parser.parse_args()
     check(args.variant, args.archive)

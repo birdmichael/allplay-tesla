@@ -17,9 +17,5 @@ add_executable(allplay-rootd allplay_rootd.c rootd_receiver_id.c rootd_state.c r
     rootd_mfi.cpp rootd_mfi_channel.cpp mfi_device.cpp
     rootd_input_peers.c rootd_wifi.c rootd_firewall.c rootd_net.c rootd_sim_share.c)
 target_link_libraries(allplay-rootd PRIVATE rootd-adapter rootd-bluetooth OpenSSL::Crypto)
-if(ALLPLAY_HOSTED)
-    target_compile_definitions(allplay-rootd PRIVATE ALLPLAY_HOSTED)
-else()
-    target_sources(allplay-rootd PRIVATE rootd_restore.c rootd_front_load.c)
-    target_link_libraries(allplay-rootd PRIVATE allplay_appbox_offsets)
-endif()
+target_sources(allplay-rootd PRIVATE rootd_restore.c rootd_front_load.c)
+target_link_libraries(allplay-rootd PRIVATE allplay_appbox_offsets)

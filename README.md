@@ -65,22 +65,22 @@ Bm Carplay 直接运行在车机上，无需额外的 CarPlay 盒子。首次配
 
 ### GitHub Actions 自动编译
 
-推送到 `main` 或向 `main` 提交 PR 时，[Build Atom](https://github.com/birdmichael/allplay-tesla/actions/workflows/build.yml) 会并行编译、测试和校验三份安装包，包括 200.11 完整包、2026.2.11 完整包和 hosted 包。也可以选择 **Run workflow** 手动构建。
+推送到 `main` 或向 `main` 提交 PR 时，[Build Atom](https://github.com/birdmichael/allplay-tesla/actions/workflows/build.yml) 会并行编译、测试和校验两份完整安装包（`atom-2026.26.200.11-full` 与 `2026.2.11-full`，统一一固件一完整包）。也可以选择 **Run workflow** 手动构建。
 
 | 产物名称中的标记 | 适用环境 |
 | --- | --- |
-| `-full-` | 完整安装包，含 AppBox 启动器、启动脚本及配套兼容性文件 |
-| `-hosted-` | [已注册界面包](DEVELOPMENT.md#2026211-已注册界面)，由宿主管理 AllPlayView 的注册和启动 |
+| `2026.26.200.11-full` | 适配 `2026.26.200.11` 固件完整包（含 WebRTC APM、AppBox 启动器、启动脚本、更新器及兼容性文件） |
+| `2026.2.11-full` | 适配 `2026.2.11` 固件完整包（含 AppBox 启动器、启动脚本、更新器及兼容性文件） |
 
 **所有自动构建的包均不含 MFi 身份文件**。工作流在安装时设置 `ALLPLAY_SKIP_IDENTITY=1`，并在上传前按各自的文件清单检查压缩包。请在本地保留合法授权的身份文件，无需上传至 GitHub。工作流不会部署到车机。
 
-推送到 `main` 或在 `main` 上手动构建时，三份包都通过测试和校验后，工作流会将它们一起发布到 [GitHub Releases](https://github.com/birdmichael/allplay-tesla/releases)。每次构建的标签格式为 `atom-运行编号-提交号前10位`。重新运行同一次构建不会覆盖已发布的版本。
+推送到 `main` 或在 `main` 上手动构建时，两份完整包都通过测试和校验后，工作流会将它们一起发布到 [GitHub Releases](https://github.com/birdmichael/allplay-tesla/releases)。每次构建的标签格式为 `atom-运行编号-提交号前10位`。重新运行同一次构建不会覆盖已发布的版本。
 
 从[最新版本](https://github.com/birdmichael/allplay-tesla/releases/latest)下载所需的 `.tar.gz` 和同名 `.tar.gz.sha256`。在 Linux 中运行 `sha256sum -c *.tar.gz.sha256` 校验，再解压 `.tar.gz` 以保留执行权限。
 
 Actions 中的原始 ZIP 保留 14 天。PR 只验证构建和打包，不上传产物或发布 Release。已过时的提交不会替换新版本。
 
-以下步骤适用于 **`atom-2026.26.200.11-full` 完整包**。已由宿主管理应用注册和启动的环境，请按[已注册界面的构建说明](DEVELOPMENT.md#2026211-已注册界面)操作。仓库里的 Shell 脚本可用 `bash` 调用。
+以下步骤适用于 **`atom-2026.26.200.11-full` 完整包**。需要为 `2026.2.11` 固件构建完整包时，见 [2026.2.11 完整包说明](DEVELOPMENT.md#2026211-完整包)。仓库里的 Shell 脚本可用 `bash` 调用。
 
 ### 1. 编译
 

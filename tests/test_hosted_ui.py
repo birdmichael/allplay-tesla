@@ -1,4 +1,4 @@
-"""Check the 2026.2.11 hosted UI artifacts without loading or running them."""
+"""Check the 2026.2.11 full-package UI artifacts without loading or running them."""
 from pathlib import Path
 import re
 import subprocess
@@ -18,11 +18,9 @@ MISSING_APIS = (
     "TypedDataValue<ADDWSystemStatusDataValueDataHolder>::variant()",
 )
 OTA_CHECKS = ("checkSentinelFileName", "shouldRequestCurrentServiceFirmare")
-EXCLUDED_BACKEND_STRINGS = (b"ptrace_call", b"allplay_sched4.so", b"apparmor_parser",
-                            b"/sys/kernel/security/xpin")
 
 
-def check(plugin, backend, full=False):
+def check(plugin, backend):
     symbols = subprocess.check_output(["nm", "-D", "-C", str(plugin.resolve())], text=True)
     if not re.search(r"^[0-9a-fA-F]+[ \t]+[TW][ \t]+LoadPlugin(?:@@\S+)?$", symbols, re.M):
         raise SystemExit(f"{plugin} does not export LoadPlugin")
@@ -46,18 +44,13 @@ def check(plugin, backend, full=False):
     data = backend.read_bytes()
     if not data.startswith(b"\x7fELF"):
         raise SystemExit(f"{backend} is not an ELF executable")
-    if full:
-        # The full package includes the AppBox launcher injection backend.
-        for marker in (b"ptrace_call", b"allplay_sched4.so"):
-            if marker not in data:
-                raise SystemExit(f"{backend} lacks AppBox reference {marker.decode()}")
-    else:
-        for marker in EXCLUDED_BACKEND_STRINGS:
-            if marker in data:
-                raise SystemExit(f"{backend} contains excluded reference {marker.decode()}")
+    # The full package includes the AppBox launcher injection backend.
+    for marker in (b"ptrace_call", b"allplay_sched4.so"):
+        if marker not in data:
+            raise SystemExit(f"{backend} lacks AppBox reference {marker.decode()}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--full"):
-        raise SystemExit(f"Usage: {sys.argv[0]} libAllPlayView.so allplay-rootd [--full]")
-    check(Path(sys.argv[1]), Path(sys.argv[2]), "--full" in sys.argv[3:])
+    if len(sys.argv) != 3:
+        raise SystemExit(f"Usage: {sys.argv[0]} libAllPlayView.so allplay-rootd")
+    check(Path(sys.argv[1]), Path(sys.argv[2]))

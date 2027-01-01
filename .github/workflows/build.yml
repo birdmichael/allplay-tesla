@@ -30,10 +30,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: hosted
-            profile: '2026.2.11'
-            firmware: '2026.2.11'
-            kind: hosted
           - variant: full
             profile: '2026.2.11-full'
             firmware: '2026.2.11'
@@ -157,7 +153,7 @@ jobs:
           set -euo pipefail
           mkdir dist
           cd dist
-          for variant in 2026.2.11-full 2026.2.11-hosted 2026.26.200.11-full; do
+          for variant in 2026.2.11-full 2026.26.200.11-full; do
             name="bm-carplay-atom-$variant-$GITHUB_SHA"
             gh run download "$GITHUB_RUN_ID" --name "$name" --dir .
             test -s "$name.tar.gz"
@@ -184,7 +180,7 @@ jobs:
           set -euo pipefail
           tag="atom-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:10}"
           files=()
-          for variant in 2026.2.11-full 2026.2.11-hosted 2026.26.200.11-full; do
+          for variant in 2026.2.11-full 2026.26.200.11-full; do
             archive="dist/bm-carplay-atom-$variant-$GITHUB_SHA.tar.gz"
             files+=("$archive" "$archive.sha256")
           done
@@ -202,7 +198,7 @@ jobs:
           else
             gh release create "$tag" --target "$GITHUB_SHA" --draft \
               --title "Bm Carplay · Intel Atom · #$GITHUB_RUN_NUMBER" \
-              --notes "Intel Atom MCU2 · 2026.26.200.11 / 2026.2.11。full 为完整包，hosted 仅供已注册界面的宿主使用。所有包均不含 MFi 身份文件。请核对固件和 SHA-256，安全驻车后按 [安装说明](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md#安装) 操作。"
+              --notes "Intel Atom MCU2 · 2026.26.200.11 / 2026.2.11 完整包。所有包均不含 MFi 身份文件。请核对固件和 SHA-256，安全驻车后按 [安装说明](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md#安装) 操作。"
           fi
           gh release upload "$tag" "${files[@]}" --clobber
           gh release view "$tag" --json assets --jq '.assets[].name' | sort > uploaded

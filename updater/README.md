@@ -1,6 +1,6 @@
 # Atom 完整包更新
 
-GitHub Actions 用 Go 1.23 或更高版本在 Linux amd64 上构建独立的 `allplay-updater`。只依赖 Go 标准库。普通 CMake 开发包和 hosted 包不带该程序。
+GitHub Actions 用 Go 1.23 或更高版本在 Linux amd64 上构建独立的 `allplay-updater`。只依赖 Go 标准库。普通 CMake 本地开发构建默认不带该程序，CI 完整包均包含它。
 
 ## 发布配置
 
@@ -14,7 +14,7 @@ openssl pkey -in update-signing.pem -pubout -outform DER | tail -c 32 | xxd -p -
 
 1. 配置公钥后，首次手动安装带公钥的完整包。未配置公钥时普通构建仍可使用，更新服务会拒绝运行。配置公钥但签名密钥缺失或不匹配时，签名步骤失败。
 2. 主分支的正常发布包含体验版签名清单和完整包。客户端只访问与构建目标对应的清单及同名 .sig 签名。2026.2.11 使用 `update.json`，200.11 使用 `update-2026.26.200.11.json`。编译 200.11 时以 `-X main.firmware=2026.26.200.11` 指定固件。不向车机分发 GitHub 凭据。
-3. 在 main 上手动运行 Build Atom，勾选 stable 并填写 notes。工作流在三份包通过检查后复核 main 和已发布包的内容，分别核对两份完整包并生成各自的稳定版签名清单，更新 `allplay-stable` 预发布条目。该条目只用作固定下载地址，不作为 Latest。两附件更新期间若读到不匹配的清单与签名，客户端拒绝安装。
+3. 在 main 上手动运行 Build Atom，勾选 stable 并填写 notes。工作流在两份完整包通过检查后复核 main 和已发布包的内容，分别核对两份完整包并生成各自的稳定版签名清单，更新 `allplay-stable` 预发布条目。该条目只用作固定下载地址，不作为 Latest。两附件更新期间若读到不匹配的清单与签名，客户端拒绝安装。
 4. 版本排序使用 Build Atom 工作流的 run number。保留工作流计数和旧版密钥。更换信任公钥需要重新分发受信任的初始包。回退通过本地已验证的备份完成。
 
 ## 安装与恢复

@@ -102,13 +102,8 @@ if(TARGET AllPlayView AND ALLPLAY_TEST_QTCAR_GUI AND ALLPLAY_TEST_QTCAR_VAPI)
         "${ALLPLAY_TEST_QTCAR_GUI}" "${ALLPLAY_TEST_QTCAR_VAPI}")
 endif()
 if(ALLPLAY_QTCAR_2026_2_11 AND TARGET AllPlayView)
-    if(ALLPLAY_HOSTED)
-        add_test(NAME hosted-ui COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_hosted_ui.py"
-            "$<TARGET_FILE:AllPlayView>" "$<TARGET_FILE:allplay-rootd>")
-    else()
-        add_test(NAME hosted-ui COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_hosted_ui.py"
-            "$<TARGET_FILE:AllPlayView>" "$<TARGET_FILE:allplay-rootd>" --full)
-    endif()
+    add_test(NAME hosted-ui COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_hosted_ui.py"
+        "$<TARGET_FILE:AllPlayView>" "$<TARGET_FILE:allplay-rootd>")
 endif()
 if(TARGET AllPlayView)
     # Linux QtCore is optional. A header-only target build does not ship it.
