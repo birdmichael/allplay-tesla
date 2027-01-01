@@ -201,13 +201,23 @@ int rootd_wifi_tcu(void) {
 unsigned rootd_wifi_retry_ms(bool accepted, unsigned *attempts) {
     // ConnMan may not be available yet when the onboard radio wakes.
     // Give an accepted request or a slow TCU its full SapEnabled grace.
-    static const unsigned waits[] = {3000, 6000, 16000, 32000, 64000};
-    const unsigned last = sizeof waits / sizeof waits[0] - 1;
+    static const unsigned onboard[] = {750, 1500, 3000, 6000, 16000, 32000, 64000};
+    static const unsigned slow[] = {16000, 32000, 64000};
     unsigned i = *attempts;
-    if (i >= last) return waits[last];
-    ++*attempts;
-    if (accepted || rootd_wifi_tcu() != 0) i += 2;
-    return waits[i < last ? i : last];
+    if (i < 6) ++*attempts;
+    if (accepted || rootd_wifi_tcu() != 0) return slow[i < 2 ? i : 2];
+    return onboard[i < 6 ? i : 6];
+}
+
+unsigned rootd_wifi_poll_ms(bool waking, long long now, long long due,
+                            long long confirm_until, long long fast_until) {
+    if (!waking) return 3000;
+    if (now < confirm_until) return 250;
+    // Preserve long backoff and never spin on an unknown station state.
+    if (now >= fast_until) return 3000;
+    if (due <= now) return 500;
+    if (due - now > 3000) return 3000;
+    return (unsigned)(due - now);
 }
 
 WifiDevice rootd_wifi_probe(int enabled, long long now_ms, Hotspot *out) {

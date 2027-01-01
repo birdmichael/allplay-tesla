@@ -51,6 +51,18 @@ void verifyChallenge(const std::vector<uint8_t>& cert, const std::vector<uint8_t
     EVP_PKEY_free(key);
 }
 
+std::atomic<unsigned> actualChannel{149}, probes{0}, unavailable{0};
+bool probe(unsigned index, uint8_t* out) {
+    CHECK(index == 26);
+    ++probes;
+    if (unavailable.load()) {
+        --unavailable;
+        return false;
+    }
+    *out = uint8_t(actualChannel.load());
+    return true;
+}
+
 struct Link {
     int fd[2]{};
     Link(const char *profile, const char *device, bool accepted = true) {
@@ -79,7 +91,7 @@ struct Link {
     }
     void identify(const char *expected, const std::vector<uint8_t> &expectedMac,
                   const RootdMfiIdentity* identity, const char* expectedIp, uint8_t channel,
-                  bool lateStation = false) const {
+                  bool lateStation = false, bool noChannel = false) const {
         using namespace core::iap2;
         LinkConfig config;
         config.maxAcknowledgements = 1;
@@ -179,13 +191,36 @@ struct Link {
         // Decode the actual messages on this link, including the snapshot
         // taken before the dispatcher switched to a different hotspot.
         notify(0x5702);
+        if (noChannel) {
+            // A missing channel must never result in a stale Wi-Fi payload.
+            // ACKs may still arrive while the bounded probes run.
+            const auto until = Clock::now() + 3s;
+            while (Clock::now() < until) {
+                pollfd p{fd[1], POLLIN, 0};
+                if (poll(&p, 1, 100) <= 0) continue;
+                uint8_t bytes[4096];
+                const auto n = recv(fd[1], bytes, sizeof bytes, 0);
+                if (n == 0) return;
+                CHECK(n > 0);
+                phone.feed(bytes, size_t(n), 0);
+                std::vector<uint8_t> ctrl;
+                CHECK(!phone.nextControl(&ctrl));
+            }
+            CHECK(false);
+        }
         const auto wifi = next(id);
         CHECK(id == 0x5703);
         const auto* wifiChannel = findParam(wifi, 4);
         CHECK(wifiChannel && wifiChannel->payload == std::vector<uint8_t>{channel});
         const auto* security = findParam(wifi, 3);
         CHECK(security && security->payload == std::vector<uint8_t>{2});
+        if (lateStation) actualChannel = 6; // STA retuned between 5703 and 4301.
         notify(0x4300);
+        if (lateStation) {
+            const auto updated = next(id);
+            const auto *newChannel = findParam(updated, 4);
+            CHECK(id == 0x5703 && newChannel && paramU8(*newChannel) == 6);
+        }
         const auto start = next(id);
         CHECK(id == 0x4301);
         const auto* port = findParam(start, 2);
@@ -194,7 +229,7 @@ struct Link {
         std::vector<Param> fields;
         CHECK(wireless && parseParams(wireless->payload.data(), wireless->payload.size(), &fields));
         const auto* startChannel = findParam(fields, 2);
-        CHECK(startChannel && startChannel->payload == wifiChannel->payload);
+        CHECK(startChannel && paramU8(*startChannel) == (lateStation ? 6 : channel));
         const auto* ip = findParam(fields, 3);
         CHECK(ip && paramString(*ip) == expectedIp);
         const auto* startSecurity = findParam(fields, 4);
@@ -202,16 +237,26 @@ struct Link {
         if (lateStation) {
             for (int attempt = 0; attempt < 2; ++attempt) {
                 rootd_iap2_receiver(RX_IDLE);
-                next(id);
-                CHECK(id == 0x5703);
-                next(id);
-                CHECK(id == 0x4301);
+                actualChannel = 11;
+                const auto repeated = next(id);
+                const auto *live = findParam(repeated, 4);
+                CHECK(id == 0x5703 && live && paramU8(*live) == 11);
+                const auto repeatedStart = next(id);
+                const auto *w = findParam(repeatedStart, 1);
+                CHECK(id == 0x4301 && w && parseParams(w->payload.data(), w->payload.size(), &fields));
+                CHECK(findParam(fields, 2) && paramU8(*findParam(fields, 2)) == 11);
             }
             rootd_iap2_receiver(RX_IDLE);
+            actualChannel = 6;
             CHECK(!rootd_iap2_endpoint_retry("retry", true));
+            const auto lastWifi = next(id);
+            CHECK(id == 0x5703 && findParam(lastWifi, 4) && paramU8(*findParam(lastWifi, 4)) == 6);
             const auto retry = next(id);
             const auto* retryPort = findParam(retry, 2);
             CHECK(id == 0x4301 && retryPort && paramU32(*retryPort) == 7000);
+            const auto* w = findParam(retry, 1);
+            CHECK(w && parseParams(w->payload.data(), w->payload.size(), &fields));
+            CHECK(findParam(fields, 2) && paramU8(*findParam(fields, 2)) == 6);
             const auto stamp = rootd_iap2_endpoint_retry("retry", true);
             CHECK(stamp && !rootd_iap2_endpoint_retry("unrelated", true));
             std::this_thread::sleep_for(1200ms);
@@ -258,11 +303,14 @@ int main() {
     Link a(iap, "A");
     const std::string publicKey(64, '1');
     RootdIap2Config onboard{"06:AB:CD:EF:00:12", "192.168.247.1", "lab", "test-only",
-                            "new", publicKey.c_str(), 7000, fixture.identity.get(), 149};
+                            "new", publicKey.c_str(), 7000, fixture.identity.get(), 149, 26, probe};
     CHECK(rootd_iap2_configure(&onboard));
     Link b(carplay, "A");
     a.identify("old", {0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, fixture.identity.get(), "127.0.0.1", 0);
-    b.identify("new", {0x06, 0xab, 0xcd, 0xef, 0x00, 0x12}, fixture.identity.get(), "192.168.247.1", 149);
+    actualChannel = 6; // old config still says 149
+    unavailable = 1; // an in-progress channel change must not send 149
+    b.identify("new", {0x06, 0xab, 0xcd, 0xef, 0x00, 0x12}, fixture.identity.get(), "192.168.247.1", 6);
+    CHECK(probes >= 3 && !unavailable);
     Link c(iap, "B");
     Link d(carplay, "B");
     c.detect();
@@ -281,12 +329,23 @@ int main() {
     CHECK(shutdown(d.fd[1], SHUT_RDWR) == 0);
     d.awaitReap();
 
+    actualChannel = 149;
     Link late(iap, "retry");
     rootd_iap2_receiver(RX_IDLE);
     late.identify("new", {0x06,0xab,0xcd,0xef,0,0x12}, fixture.identity.get(), "192.168.247.1", 149, true);
     rootd_iap2_disconnect(nullptr, "retry");
     late.closed();
     CHECK(!rootd_iap2_endpoint_retry("retry", true));
+
+    {
+        const auto before = probes.load();
+        unavailable = 4;
+        Link missing(iap, "no-channel");
+        missing.identify("new", {0x06,0xab,0xcd,0xef,0,0x12}, fixture.identity.get(),
+                         "192.168.247.1", 149, false, true);
+        missing.awaitReap();
+        CHECK(probes == before + 4 && !unavailable);
+    }
 
     // Concurrent hotspot refresh and repeated enable/stop must leave neither
     // blocked workers nor stale descriptor owners.

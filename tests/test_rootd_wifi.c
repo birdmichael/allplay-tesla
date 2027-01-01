@@ -146,7 +146,13 @@ int main(void) {
     attempts = 0;
     assert(rootd_wifi_retry_ms(true, &attempts) == 16000);
     attempts = 0;
-    const unsigned delays[] = {3000, 6000, 16000, 32000, 64000, 64000};
+    assert(rootd_wifi_poll_ms(false, 0, 100, 2000, 12000) == 3000);
+    assert(rootd_wifi_poll_ms(true, 0, 350, 0, 12000) == 350);
+    assert(rootd_wifi_poll_ms(true, 500, 500, 0, 12000) == 500);
+    assert(rootd_wifi_poll_ms(true, 500, 16500, 2900, 12000) == 250);
+    assert(rootd_wifi_poll_ms(true, 3000, 16500, 2900, 12000) == 3000);
+    assert(rootd_wifi_poll_ms(true, 12000, 12100, 0, 12000) == 3000);
+    const unsigned delays[] = {750, 1500, 3000, 6000, 16000, 32000, 64000, 64000};
     for (unsigned i = 0; i < sizeof delays / sizeof delays[0]; ++i)
         assert(rootd_wifi_retry_ms(false, &attempts) == delays[i]);
     count = 0;

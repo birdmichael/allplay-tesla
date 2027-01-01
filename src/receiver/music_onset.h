@@ -16,6 +16,9 @@ public:
         return Action::play;
     }
     void mute() { waiting = false; }
+    // Only an explicit repair or a new SETUP may re-arm a held stream
+    // without an intervening empty AAC packet.
+    void repair() { waiting = true; }
 private:
     bool waiting = true;
 };

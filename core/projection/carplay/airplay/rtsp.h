@@ -91,6 +91,7 @@ public:
     /// After pair-verify completes, the composition root installs control channel encryption (null = plaintext).
     void setCipher(std::shared_ptr<ControlCipher> c) { cipher_ = std::move(c); }
     /// Called once after each response is written (the composition root uses it for "enable encryption only after M4 is written").
+    void setMusicProbe(std::function<bool()> probe) { recentMusic_ = std::move(probe); }
     void setAfterResponse(std::function<void()> f) { afterResponse_ = std::move(f); }
     /// Called when the control connection drops (the composition root uses it to reset session state so the UI returns to the splash screen).
     void setOnDisconnect(std::function<void()> f) { onDisconnect_ = std::move(f); }
@@ -110,6 +111,7 @@ private:
     // Single-phone scenario: one keep-alive control connection. cipher_ is installed by that connection thread after pair-verify,
     // and the same thread then reads and writes — so no cross-thread synchronization is needed.
     std::shared_ptr<ControlCipher> cipher_;
+    std::function<bool()>          recentMusic_;
     std::function<void()>          afterResponse_;
     std::function<void()>          onDisconnect_;
     std::function<bool()>          gate_;          ///< dual-channel exclusion: false = reject this connection

@@ -57,23 +57,37 @@ struct Channel {
 
 // Pump reverse requests only between complete messages. This keeps both
 // directions serialized on the existing control thread, even during a
-// fragmented header or body. Keep the normal five-second idle deadline.
-bool readLine(Channel& ch, std::string* line, ReverseEvents* events = nullptr)
+// fragmented header or body. Only an idle, established music connection
+// can receive a single extra feedback interval; never extend a partial line.
+bool readLine(Channel& ch, std::string* line, ReverseEvents* events = nullptr,
+              const std::function<bool()>& recentMusic = {})
 {
     line->clear();
     char c;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kConnTimeoutMs);
+    using Clock = std::chrono::steady_clock;
+    auto until = Clock::now() + std::chrono::milliseconds(kConnTimeoutMs);
+    bool extended = false;
+    const auto grantGrace = [&] {
+        if (extended || !line->empty() || !ch.cipher || !*ch.cipher ||
+            !recentMusic || !recentMusic()) return false;
+        extended = true;
+        until = Clock::now() + std::chrono::seconds(2);
+        LOG_INFO("RTSP feedback delayed, recent AAC: granting one 2s grace interval");
+        return true;
+    };
     while (line->size() < 8192) {
         const bool idle = events && line->empty();
         if (idle) {
-            if (std::chrono::steady_clock::now() >= until || !ch.cipher || !*ch.cipher) return false;
+            if (!ch.cipher || !*ch.cipher) return false;
+            if (Clock::now() >= until && !grantGrace()) return false;
             if (auto event = events->take()) {
                 auto framed = (*ch.cipher)->encrypt(reinterpret_cast<const uint8_t*>(event->data()), event->size());
                 if (framed.empty() || !ch.stream->writeAll(framed.data(), framed.size())) return false;
             }
         }
-        int n = ch.read(reinterpret_cast<uint8_t*>(&c), 1, idle ? 40 : kConnTimeoutMs);
-        if (idle && n == 0) continue;
+        const int timeout = extended && line->empty() ? 2000 : kConnTimeoutMs;
+        int n = ch.read(reinterpret_cast<uint8_t*>(&c), 1, idle ? 40 : timeout);
+        if (n == 0 && (idle || grantGrace())) continue;
         if (n <= 0) return false;
         if (c == '\n') {
             if (!line->empty() && line->back() == '\r') line->pop_back();
@@ -222,7 +236,7 @@ void RtspServer::handleConnection(std::shared_ptr<core::ITcpStream> stream)
     while (keep && !stop_.load()) {
         // ---- request line ----
         std::string line;
-        if (!readLine(ch, &line, upgraded ? reverse.get() : nullptr) || line.empty()) break;
+        if (!readLine(ch, &line, upgraded ? reverse.get() : nullptr, recentMusic_) || line.empty()) break;
 
         RtspRequest req;
         {

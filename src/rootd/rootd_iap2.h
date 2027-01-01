@@ -19,6 +19,9 @@ typedef struct {
     uint16_t port;
     const RootdMfiIdentity *identity; // daemon-owned, survives all workers
     uint8_t channel; // active AP primary channel, 0 when managed by the TCU
+    // Only the onboard radio can be retuned by STA association.
+    unsigned ap_index;
+    bool (*read_channel)(unsigned index, uint8_t *out);
 } RootdIap2Config;
 
 bool rootd_iap2_configure(const RootdIap2Config *config);

@@ -23,7 +23,12 @@ public:
         : path(socketPath), readPlayback(read), nativeMixerOnly(mixerOnly), pauseNative(pause),
           idlePlaying(idle) {}
     ~MediaRoute();
-    bool acquire(const char** device = nullptr, const MusicStart& start = {});
+    // retryStart is only for a pending first audible block. Once a native
+    // pause was attempted, the same play action cannot send it again.
+    bool acquire(const char** device = nullptr, const MusicStart& start = {},
+                 bool* retryStart = nullptr);
+    bool waitingForPlayer() const { return waiting.load(); }
+    bool playerUnavailable() const { return unavailable.load() && !fault.load(); }
     // Stream identity is independent of the phone connection. One phone
     // can stop and restart AAC without reconnecting the control channel.
     uint64_t beginMusic();
@@ -34,12 +39,16 @@ public:
     // never waits for a route query on the audio worker.
     bool nativeWheel(uint64_t generation);
     bool blocked() const { return held.load(); }
+    // A hint to shorten one retry, never permission to write PCM.
+    bool transientLoss() { return transient.exchange(false) && !fault.load(); }
     bool failed() const { return fault.load(); }
     bool valid() const { return !revoked.load() && !fault.load(); }
+    // An unconfirmed player read freezes PCM writes, not the decoder.
+    bool waitWritable(const std::atomic<bool>& stop);
     // A hard PCM failure affects all users of the cabin route. Only a
     // deliberate repair can rearm it, never a new audio packet or SETUP.
     void fail() { revoked.store(true); fault.store(true); }
-    void repair() { fault.store(false); }
+    void repair();
     void release();
     void recover();
 private:
@@ -53,6 +62,7 @@ private:
         bool playerUnknown = false;
         bool bluetoothPlaying = false;
         bool priorityBusy = false;
+        bool priorityKnown = false;
     };
     using Clock = std::chrono::steady_clock;
     const std::string path;
@@ -65,7 +75,9 @@ private:
     Snapshot active;
     Clock::time_point retryAfter{};
     std::atomic<bool> fault{false}, revoked{true};
-    std::atomic<bool> held{false};
+    std::atomic<bool> held{false}, transient{false}, waiting{false}, unavailable{false};
+    unsigned pendingReads = 0;
+    Clock::time_point nextHoldLog{};
     // Never take the route lock or perform I/O under this lock.
     std::mutex musicMutex;
     uint64_t sequence = 0, currentStream = 0, musicGeneration = 0, pauseGeneration = 0;
@@ -74,10 +86,15 @@ private:
     bool wheelCar = false;
     std::thread monitor;
     std::condition_variable changed;
+    std::atomic<bool> checking{false};
+    std::mutex checkMutex;
+    std::condition_variable checked;
     bool stopping = false;
 
     bool request(const char* command, std::string& reply) const;
     Snapshot status() const;
+    void finishCheck();
+    void confirmUnknown(std::unique_lock<std::mutex>& lock);
     void revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool recheck);
     bool startMonitor();
     void watch();

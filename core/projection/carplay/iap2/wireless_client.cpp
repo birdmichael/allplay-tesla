@@ -304,6 +304,44 @@ void WirelessTrigger::pumpMediaKeys()
     }
 }
 
+// Re-read on each handoff, including an endpoint-only retry. The interface
+// and IPv4 address can survive a channel switch when the car joins Wi-Fi.
+void WirelessTrigger::handoff(bool wifi, bool start)
+{
+    pendingWifi_ |= wifi;
+    pendingStart_ |= start;
+    if (cfg_.liveChannel) {
+        if (nowMs() < probeAfter_) return;
+        const auto connected = [&] { return cfg_.phoneConnected && cfg_.phoneConnected(); };
+        const int channel = connected() ? 0 : cfg_.liveChannel();
+        if (connected() || (cfg_.cancel && cfg_.cancel->load())) {
+            pendingWifi_ = pendingStart_ = false;
+            probeAfter_ = probeFailures_ = 0;
+            return;
+        }
+        if (channel <= 0 || channel > 255) {
+            if (++probeFailures_ >= 4) {
+                error_ = "Onboard AP channel unavailable";
+                LOG_ERROR("iAP2: AP channel unavailable, cancelling pending handoff");
+            }
+            probeAfter_ = nowMs() + 250;
+            return;
+        }
+        if (cfg_.channel != channel) {
+            std::fprintf(stderr, "iAP2 AP channel changed %d -> %d\n", cfg_.channel, channel);
+            cfg_.channel = channel;
+            pendingWifi_ = true;
+        }
+    }
+    probeAfter_ = probeFailures_ = 0;
+    if (pendingWifi_) {
+        sendWifiConfiguration();
+        if (!transportSeen_) setStage(TriggerStage::WifiConfigSent);
+    }
+    if (pendingStart_) sendStartSession();
+    pendingWifi_ = pendingStart_ = false;
+}
+
 void WirelessTrigger::sendWifiConfiguration()
 {
     Params cfg;
@@ -504,16 +542,15 @@ void WirelessTrigger::handleMessage(uint16_t msgId, const std::vector<uint8_t>& 
         const int limit = transportSeen_ ? 2 : 5;
         const int used  = transportSeen_ ? postTransportSends_ : wifiConfigSends_;
         if (used >= limit) { log("  (0x5703 send limit reached, ignoring)"); break; }
-        sendWifiConfiguration();
+        handoff(true, false);
         ++wifiConfigSends_;
         if (transportSeen_) ++postTransportSends_;
-        if (!transportSeen_) setStage(TriggerStage::WifiConfigSent);
         break;
     }
 
     case kCarPlayAvailability: {
         log("iAP2 rx=0x4300 CarPlayAvailability (" + std::to_string(body.size()) + " bytes)");
-        sendStartSession();
+        handoff(false, true);
         break;
     }
 
@@ -529,7 +566,7 @@ void WirelessTrigger::handleMessage(uint16_t msgId, const std::vector<uint8_t>& 
         log("iAP2 rx=0x4e0e transport notification (resending 0x5703 once)");
         transportSeen_ = true;
         if (postTransportSends_ < 2) {
-            sendWifiConfiguration();
+            handoff(true, false);
             ++postTransportSends_;
             ++wifiConfigSends_;
         }
@@ -563,6 +600,8 @@ bool WirelessTrigger::run()
     wifiConfigSends_ = 0;
     postTransportSends_ = 0;
     transportSeen_ = false;
+    pendingWifi_ = pendingStart_ = false;
+    probeAfter_ = probeFailures_ = 0;
     startSessionSent_ = false;
     phoneSeen_ = false;
     phoneRetries_ = 0;
@@ -615,7 +654,9 @@ bool WirelessTrigger::run()
 
         // Nudge if the phone does not dial for a while after 0x4301: iOS does not retry after declaring this route dead,
         // so the user sees "black screen forever", and it only connects after toggling Wi-Fi.
-        if (startSessionSent_ && cfg_.phoneConnected && !phoneSeen_) {
+        if (pendingWifi_ || pendingStart_) {
+            handoff(false, false);
+        } else if (startSessionSent_ && cfg_.phoneConnected && !phoneSeen_) {
             if (cfg_.phoneConnected()) {
                 phoneSeen_ = true;
                 log("Phone connected to AirPlay (" +
@@ -625,19 +666,20 @@ bool WirelessTrigger::run()
                 ++phoneRetries_;
                 // Send Wi-Fi configuration again before resending the session: the phone likely did not get to the 0x5703
                 // join action last round, so resending only 0x4301 leaves it unmoved.
-                sendWifiConfiguration();
                 log("Phone did not connect to AirPlay within 3 seconds; resending 0x5703 + 0x4301 (attempt " +
                     std::to_string(phoneRetries_) + ")");
-                sendStartSession();
+                handoff(true, true);
             } else if (phoneRetries_ == kAirPlayRetryMax && !retriedEndpoint &&
                        cfg_.takeEndpointRetry && nowMs() - startSessionAtMs_ >= 1000 &&
                        cfg_.takeEndpointRetry()) {
                 // Wi-Fi may have come up after both original nudges. Do not
                 // reconfigure it while the phone is already on the hotspot.
                 retriedEndpoint = true;
-                sendStartSession();
+                handoff(false, true);
             }
         }
+
+        if (!error_.empty()) return startSessionSent_;
 
         // After 0x4301 this iAP2 link is the "heartbeat line" of wireless CarPlay: iOS keeps
         // sending messages on it, and the accessory must keep reading and ACKing. **Stop reading for ~30 seconds and iOS decides the accessory is offline

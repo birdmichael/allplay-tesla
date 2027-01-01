@@ -1,4 +1,5 @@
 #include "airplay/audio_stream.h"
+#include "audio_reorder.h"
 
 #include "common/log.h"
 #include "crypto/chacha20poly1305.h"
@@ -23,7 +24,8 @@ AudioStream::AudioStream(core::IAudioOutput::Role role,
                          const std::string& streamConnectionIdDecimal,
                          AudioCodec codec, int sampleRate, int channels,
                          core::IAudioOutput* output)
-    : codec_(codec), sampleRate_(sampleRate), channels_(channels), output_(output)
+    : mainMusic_(role == core::IAudioOutput::Role::Main && codec == AudioCodec::AAC_LC),
+      codec_(codec), sampleRate_(sampleRate), channels_(channels), output_(output)
 {
     const auto key = crypto::hkdfSha512(sharedSecret,
                                         "DataStream-Salt" + streamConnectionIdDecimal,
@@ -68,9 +70,16 @@ void AudioStream::stop()
 void AudioStream::run()
 {
     uint8_t buf[kMaxDatagram];
-    // Receive gap watchdog: an AAC frame is ~21ms, so >80ms between two frames means the phone cannot keep up
-    // (or our thread got preempted). This is the most direct evidence of "stuttering" — log the gap and sequence delta
-    // to distinguish "network arrived late" from "decoding/sound card cannot keep up".
+    AudioReorder reorder(mainMusic_);
+    auto emit = [&](const uint8_t* data, size_t size, uint32_t stamp) {
+        if (output_) output_->feed(data, size, stamp);
+        std::lock_guard<std::mutex> lock(timingMutex_);
+        timing_ = {stamp, std::chrono::system_clock::now()};
+        if (mainMusic_ && size > 6) lastMusic_ = std::chrono::steady_clock::now();
+    };
+    // A batch gap alone does not imply loss. Keep reporting abnormal gaps
+    // after the first 40 batches, without logging every packet on a bad link.
+    auto nextIncident = std::chrono::steady_clock::time_point{};
     auto lastRx = std::chrono::steady_clock::now();
     uint16_t lastSeq = 0;
     bool haveLast = false;
@@ -78,8 +87,13 @@ void AudioStream::run()
     uint64_t audioPkts = 0;
 
     while (!stop_.load()) {
-        const int n = dataSock_->recv(buf, sizeof buf, kTimeoutMs);
-        if (n <= 0) continue;   // timeout/closed
+        const int timeout = reorder.receiveTimeout(std::chrono::steady_clock::now(), kTimeoutMs);
+        const int n = timeout ? dataSock_->recv(buf, sizeof buf, timeout) : 0;
+        if (n <= 0) {
+            if (n == 0 && mainMusic_ && !stop_.load())
+                reorder.drain(std::chrono::steady_clock::now(), emit);
+            continue;
+        }
 
         const auto now = std::chrono::steady_clock::now();
         const auto gapMs =
@@ -103,6 +117,12 @@ void AudioStream::run()
         const uint32_t sample = (uint32_t(buf[4]) << 24) | (uint32_t(buf[5]) << 16) |
                                 (uint32_t(buf[6]) << 8) | uint32_t(buf[7]);
         const uint16_t seq = uint16_t((buf[2] << 8) | buf[3]);   // RTP sequence number (for reordering)
+        if (mainMusic_ && haveLast && (gapMs > 500 || uint16_t(seq - lastSeq) != 1) && now >= nextIncident) {
+            LOG_WARN("AAC arrival mono_ms=%lld gap_ms=%lld seq_delta=%d",
+                     (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
+                     (long long)gapMs, int(int16_t(uint16_t(seq - lastSeq))));
+            nextIncident = now + std::chrono::seconds(1);
+        }
         if (gapMs > 80 && gapLogs < 40) {
             ++gapLogs;
             LOG_WARN("Audio receive gap %lldms (seq %u->%u, dropped %d)", (long long)gapMs,
@@ -120,45 +140,7 @@ void AudioStream::run()
                          pt.size(), sample);
             }
         }
-        deliver(pt.data(), pt.size(), sample, seq);
-    }
-}
-
-void AudioStream::deliver(const uint8_t* payload, size_t len, uint32_t sample, uint16_t seq)
-{
-    // 16-bit RTP sequence number -> 64-bit extended sequence number (signed delta handles both wraparound and reordering)
-    if (!haveSeq_) {
-        haveSeq_ = true;
-        nextSeq_ = seq;
-        lastRaw_ = seq;
-        lastExt_ = seq;
-    } else {
-        lastExt_ += int16_t(uint16_t(seq - lastRaw_));
-        lastRaw_ = seq;
-    }
-    if (lastExt_ < nextSeq_) return;   // arrived too late (already played), drop
-
-    // In-order audio goes straight to the decoder. Only a gap requires a
-    // retained payload and a map node. Drain buffered successors as before.
-    auto emit = [&](const uint8_t* data, size_t size, uint32_t stamp) {
-        if (output_) output_->feed(data, size, stamp);
-        std::lock_guard<std::mutex> lock(timingMutex_);
-        timing_ = {stamp, std::chrono::system_clock::now()};
-    };
-    if (lastExt_ == nextSeq_) {
-        emit(payload, len, sample);
-        ++nextSeq_;
-    } else {
-        pending_[lastExt_] = Pkt{std::vector<uint8_t>(payload, payload + len), sample};
-    }
-
-    // Skip a gap only when the jitter buffer fills, then drain consecutive packets.
-    constexpr size_t kMaxJitter = 8;   // ~170ms (21.3ms per packet for 48kHz AAC)
-    while (!pending_.empty() && (pending_.begin()->first == nextSeq_ || pending_.size() > kMaxJitter)) {
-        auto it = pending_.begin();
-        emit(it->second.payload.data(), it->second.payload.size(), it->second.sample);
-        nextSeq_ = it->first + 1;
-        pending_.erase(it);
+        reorder.push(pt.data(), pt.size(), sample, seq, now, emit);
     }
 }
 

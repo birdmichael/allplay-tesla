@@ -136,6 +136,7 @@ static struct {
     bool ap_off_requested, ap_cycled, ap_restart, ap_link_repair;
     unsigned ap_attempts;
     long long freeze_until, watch_until, bt_due, ap_due, ap_bad_since;
+    long long onboard_wake, idle_since, confirm_until;
 } radio;
 
 static void on_signal(int sig) {
@@ -222,6 +223,7 @@ static void radio_request(unsigned bit, bool on) {
     if (on) radio.wanted |= bit;
     else radio.wanted &= ~bit;
     if (bit == WAKE_AP) {
+        radio.onboard_wake = radio.idle_since = radio.confirm_until = 0;
         radio.ap_off_requested = !on;
         radio.ap_restart = radio.ap_cycled = radio.ap_link_repair = false;
         radio.ap_bad_since = radio.ap_due = 0;
@@ -258,7 +260,11 @@ static void observe_suspend(void) {
     radio.watch = radio.repair = radio.wanted;
     radio.watch_until = t + 30000;
     radio.bt_due = t + 2000;
-    radio.ap_due = t + 5000;
+    // A restored TCU retains its firmware grace period. Onboard adapters
+    // can start as soon as the station and supplicant agree on the link.
+    radio.onboard_wake = (radio.repair & WAKE_AP) && rootd_wifi_tcu() == 0 ? t : 0;
+    radio.idle_since = radio.confirm_until = 0;
+    radio.ap_due = t + (radio.onboard_wake && !rootd_ap_owned() ? 350 : 5000);
     radio.ap_bad_since = 0;
     radio.ap_cycled = radio.ap_restart = radio.ap_link_repair = false;
     radio.ap_attempts = 0;
@@ -1322,7 +1328,14 @@ static void sync_switches(void) {
                           !rootd_discovery_active());
     // An incoming toggle may have paused attempts while we published.
     if (rootd_control_pending()) rootd_reconnect_ready(false);
-    next_switch_check = now_ms() + 3000;
+    const long long now = now_ms();
+    next_switch_check = now + rootd_wifi_poll_ms(
+        (radio.repair & WAKE_AP) && radio.onboard_wake, now, radio.ap_due, radio.confirm_until,
+        radio.onboard_wake + 12000);
+    // A quickly restored AP should not leave the Bluetooth gate waiting
+    // another full poll after the controller's own startup grace.
+    if ((radio.repair & WAKE_BT) && radio.bt_due > now && radio.bt_due < next_switch_check)
+        next_switch_check = radio.bt_due;
 }
 
 static bool connman_get_string(const char *property, char *out, size_t cap, int timeout_ms) {
@@ -1396,6 +1409,8 @@ static void refresh_iap2_config(void) {
         .bt_mac = adapter.address, .ip = hotspot.ip, .port = ALLPLAY_AIRPLAY_PORT,
         .ssid = info.ssid, .passphrase = info.password, .identity = rootd_mfi_identity(),
         .channel = channel,
+        .ap_index = channel ? hotspot.index : 0,
+        .read_channel = channel ? rootd_ap_channel_reader() : NULL,
         .device_id = dev, .public_key_hex = pk,
     };
     ok = rootd_iap2_configure(&config);
@@ -1987,7 +2002,9 @@ static void resume_hotspot(long long t) {
         radio.ap_attempts = 0;
         if (radio.repair & WAKE_AP) {
             radio.repair &= ~WAKE_AP;
-            logmsg("resume: Wi-Fi hotspot and interface ready");
+            logmsg("resume: Wi-Fi hotspot and interface ready wake_ms=%lld",
+                   radio.onboard_wake ? t - radio.onboard_wake : -1LL);
+            radio.onboard_wake = radio.idle_since = radio.confirm_until = 0;
         }
         return;
     }
@@ -1997,7 +2014,20 @@ static void resume_hotspot(long long t) {
     if (t < radio.ap_due || !running || (rootd_control_pending() & WAKE_AP)) return;
     if (actual_hotspot == 0 || radio.ap_restart) {
         if (sap_enabled() != actual_hotspot || (rootd_control_pending() & WAKE_AP)) return;
-        logmsg("resume: request Wi-Fi hotspot on");
+        // Early probes are read-only and do not consume an AP creation
+        // attempt. After the bounded window retain normal verified startup
+        // for systems which don't expose the station over D-Bus.
+        if (radio.onboard_wake && !rootd_ap_owned() && t < radio.onboard_wake + 6000) {
+            const int mhz = rootd_ap_wake_frequency(ensure_bus() ? bus : NULL, t, &radio.idle_since);
+            if (mhz < 0) {
+                radio.ap_due = now_ms() + 400;
+                return;
+            }
+            if (!running || (rootd_control_pending() & WAKE_AP) || sap_enabled() != 0) return;
+            logmsg("resume: station %s frequency=%d wake_ms=%lld",
+                   mhz ? "connected" : "independent", mhz, now_ms() - radio.onboard_wake);
+        }
+        logmsg("resume: request Wi-Fi hotspot on attempt=%u mono_ms=%lld", radio.ap_attempts + 1, now_ms());
         bool ok = sap_toggle(true);
         radio.ap_restart = false;
         // Outside a system resume, never keep forcing a native switch on.
@@ -2007,7 +2037,11 @@ static void resume_hotspot(long long t) {
             logmsg("TCU hotspot: one-time restart request %s", ok ? "accepted" : "failed");
             return;
         }
-        radio.ap_due = now_ms() + rootd_wifi_retry_ms(ok, &radio.ap_attempts);
+        const long long finished = now_ms();
+        radio.ap_due = finished + rootd_wifi_retry_ms(ok, &radio.ap_attempts);
+        radio.confirm_until = ok && radio.onboard_wake ? finished + 2400 : 0;
+        logmsg("resume: AP accepted=%d elapsed_ms=%lld confirm=%d retry_ms=%lld",
+               ok, finished - t, !!radio.confirm_until, radio.ap_due - finished);
         radio.ap_bad_since = 0;
     } else if (!radio.ap_cycled && t - radio.ap_bad_since >= 15000 &&
                rootd_iap2_receiver_state() < RX_CONNECTING) {
@@ -2736,7 +2770,12 @@ static int serve(void) {
     while (running) {
         bool refresh = false;
         struct pollfd p[] = {{wake, POLLIN, 0}, {info_listener, POLLIN, 0}};
-        int pr = poll(p, 2, rootd_discovery_active() ? 500 : 1000);
+        int wait = rootd_discovery_active() ? 500 : 1000;
+        if (radio.repair) {
+            const long long ms = next_switch_check - now_ms();
+            if (ms < wait) wait = ms > 0 ? (int)ms : 0;
+        }
+        int pr = poll(p, 2, wait);
         carplay_limit_log(CARPLAY_LOG_LIMIT);
         observe_suspend();
         if (pr > 0 && (p[0].revents & POLLIN)) {

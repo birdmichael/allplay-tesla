@@ -142,7 +142,7 @@ bool Receiver::start(const ReceiverConfig& cfg, const core::PlatformServices& se
         return false;
     }
     rtsp_.reset(new RtspServer);
-    rtsp_->start(std::move(listener), [this](const RtspRequest& r) { return session_->handle(r); });
+    rtsp_->setMusicProbe([this] { return session_->recentMusic(); });
     rtsp_->setAfterResponse([this] {
         // pair-verify M4 has been written in plaintext; enable control channel encryption now
         if (session_->controlKeysReady()) {
@@ -155,6 +155,9 @@ bool Receiver::start(const ReceiverConfig& cfg, const core::PlatformServices& se
         if (session_) session_->markDisconnected();
         LOG_INFO("Control connection dropped; session state reset");
     });
+
+    // Install all callbacks before the accept thread can receive a request.
+    rtsp_->start(std::move(listener), [this](const RtspRequest& r) { return session_->handle(r); });
 
     // ---- 7) Bonjour advertisement (failure is non-fatal) ----
     if (cfg_.enableAvahi) {

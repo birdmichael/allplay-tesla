@@ -17,6 +17,7 @@ namespace {
 constexpr auto service = "fi.w1.wpa_supplicant1";
 constexpr auto root = "/fi/w1/wpa_supplicant1";
 constexpr auto iface = "/fi/w1/wpa_supplicant1/Interfaces/3";
+constexpr auto station = "/fi/w1/wpa_supplicant1/Interfaces/2";
 constexpr auto network = "/fi/w1/wpa_supplicant1/Interfaces/3/Networks/7";
 constexpr auto foreign = "/fi/w1/wpa_supplicant1/Interfaces/3/Networks/8";
 constexpr auto dev = ROOTD_AP_NAME;
@@ -66,13 +67,14 @@ void verify_settings(DBusMessage *m, bool profile) {
     CHECK(expected.empty());
 }
 
-enum Case { Normal, Registered, Race, Busy, Denied, SelectFailure, OtherNetwork, OtherDevice, OtherOwner,
+enum Case { Normal, Registered, Race, LostReply, Busy, Denied, SelectFailure, OtherNetwork, OtherDevice, OtherOwner,
             RetryRemoval };
 
 struct Mock {
     DBusConnection *bus = connect();
     const Case scenario;
     bool exists, added = false, selected = false, removalFailed = false;
+    std::atomic<const char*> sta{"disconnected"};
     int creations = 0, adds = 0, removals = 0, deletes = 0;
     std::atomic<bool> done{false}, complete{false};
     std::thread worker;
@@ -99,7 +101,7 @@ struct Mock {
         CHECK(creations == int(scenario != Registered && scenario != Busy && scenario != Denied &&
                                 scenario != OtherDevice));
         CHECK(removals == int(start && scenario != OtherOwner));
-        CHECK(deletes == int(start && scenario != Registered && scenario != Race && scenario != OtherOwner));
+        CHECK(deletes == int(start && scenario != Registered && scenario != Race && scenario != LostReply && scenario != OtherOwner));
     }
 
     void property(DBusMessage *m, DBusMessage *reply) {
@@ -108,7 +110,12 @@ struct Mock {
         CHECK(!std::strcmp(name, "fi.w1.wpa_supplicant1.Interface"));
         DBusMessageIter args, value, array;
         dbus_message_iter_init_append(reply, &args);
-        if (!std::strcmp(key, "Networks")) {
+        if (dbus_message_has_path(m, station)) {
+            CHECK(!std::strcmp(key, "State"));
+            const auto state = sta.load();
+            CHECK(dbus_message_iter_open_container(&args, DBUS_TYPE_VARIANT, "s", &value));
+            CHECK(dbus_message_iter_append_basic(&value, DBUS_TYPE_STRING, &state));
+        } else if (!std::strcmp(key, "Networks")) {
             CHECK(dbus_message_iter_open_container(&args, DBUS_TYPE_VARIANT, "ao", &value));
             CHECK(dbus_message_iter_open_container(&value, DBUS_TYPE_ARRAY, "o", &array));
             if (added || scenario == Busy) {
@@ -136,7 +143,8 @@ struct Mock {
         CHECK(!dbus_message_get_auto_start(m));
         const std::string method = dbus_message_get_member(m);
         bool global = method == "GetInterface" || method == "CreateInterface" || method == "RemoveInterface";
-        CHECK(dbus_message_has_path(m, global ? root : iface));
+        CHECK(dbus_message_has_path(m, global ? root : iface) ||
+              (method == "Get" && dbus_message_has_path(m, station)));
         auto *reply = dbus_message_new_method_return(m);
         auto error = [&](const char *code) {
             dbus_message_unref(reply);
@@ -144,12 +152,15 @@ struct Mock {
         };
         if (method == "GetInterface") {
             const char *s;
-            CHECK(dbus_message_get_args(m, nullptr, DBUS_TYPE_STRING, &s, DBUS_TYPE_INVALID) && !std::strcmp(s, dev));
-            if (scenario == Denied) error(DBUS_ERROR_ACCESS_DENIED);
+            CHECK(dbus_message_get_args(m, nullptr, DBUS_TYPE_STRING, &s, DBUS_TYPE_INVALID));
+            CHECK(!std::strcmp(s, dev) || !std::strcmp(s, "wlan0"));
+            if (!std::strcmp(s, "wlan0"))
+                CHECK(dbus_message_append_args(reply, DBUS_TYPE_OBJECT_PATH, &station, DBUS_TYPE_INVALID));
+            else if (scenario == Denied) error(DBUS_ERROR_ACCESS_DENIED);
             else if (!exists) error("fi.w1.wpa_supplicant1.InterfaceUnknown");
             else CHECK(dbus_message_append_args(reply, DBUS_TYPE_OBJECT_PATH, &iface, DBUS_TYPE_INVALID));
         } else if (method == "Get") {
-            CHECK(exists);
+            CHECK(exists || dbus_message_has_path(m, station));
             property(m, reply);
         } else if (method == "CreateInterface") {
             CHECK(!exists);
@@ -157,6 +168,7 @@ struct Mock {
             exists = true;
             ++creations;
             if (scenario == Race) error("fi.w1.wpa_supplicant1.InterfaceExists");
+            else if (scenario == LostReply) error(DBUS_ERROR_NO_REPLY);
             else CHECK(dbus_message_append_args(reply, DBUS_TYPE_OBJECT_PATH, &iface, DBUS_TYPE_INVALID));
         } else if (method == "AddNetwork") {
             CHECK(exists && !added);
@@ -208,9 +220,21 @@ int main(int argc, char **argv) {
     CHECK(!rootd_ap_supplicant_start(client, ssid, "short", 5745));
     CHECK(!rootd_ap_supplicant_start(client, ssid, secret, 0));
     // OtherOwner transfers the well-known name to the client until it closes.
-    for (auto c : {Normal, Registered, Race, Busy, Denied, SelectFailure, OtherNetwork, OtherDevice,
+    for (auto c : {Normal, Registered, Race, LostReply, Busy, Denied, SelectFailure, OtherNetwork, OtherDevice,
                    RetryRemoval, OtherOwner}) {
         Mock mock(c);
+        if (c == Normal) {
+            CHECK(rootd_station_state(client, dev) == STA_UNKNOWN);
+            CHECK(rootd_station_state(client, "wlan0") == STA_IDLE);
+            for (auto state : {"authenticating", "associating", "associated", "4way_handshake", "group_handshake"}) {
+                mock.sta = state;
+                CHECK(rootd_station_state(client, "wlan0") == STA_JOINING);
+            }
+            mock.sta = "completed";
+            CHECK(rootd_station_state(client, "wlan0") == STA_CONNECTED);
+            mock.sta = "unknown-state";
+            CHECK(rootd_station_state(client, "wlan0") == STA_UNKNOWN);
+        }
         bool ok = c != Busy && c != Denied && c != SelectFailure && c != OtherDevice;
         CHECK(rootd_ap_supplicant_start(client, ssid, secret, 5745) == ok);
         if (ok) {

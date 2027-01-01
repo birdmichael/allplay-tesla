@@ -123,6 +123,12 @@ foreach(name IN ITEMS video_pacing screen_timing)
     allplay_test(${name} test_${name}.cpp)
 endforeach()
 
+allplay_test(music-buffer test_music_buffer.cpp)
+target_include_directories(test-music-buffer PRIVATE "${PROJECT_SOURCE_DIR}/core/projection/carplay")
+# Real-time diagnostic, not a wall-clock assertion in the unit suite.
+add_executable(music-replay EXCLUDE_FROM_ALL music_replay.cpp)
+target_link_options(music-replay PRIVATE -Wl,--wrap=snd_pcm_writei)
+target_link_libraries(music-replay PRIVATE allplay_audio PkgConfig::PLAYBACK)
 allplay_test(audio-route test_audio_route.cpp)
 target_link_options(test-audio-route PRIVATE -Wl,--wrap=connect -Wl,--wrap=snd_pcm_writei)
 target_link_libraries(test-audio-route PRIVATE allplay_audio)

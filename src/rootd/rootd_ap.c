@@ -146,6 +146,25 @@ static bool link_frequency(const char *station, unsigned *out) {
     return ok;
 }
 
+int rootd_ap_wake_frequency(DBusConnection *bus, long long now, long long *idle_since) {
+    RootdApPlan radio = {0};
+    char listing[8192];
+    unsigned mhz;
+    if (!bus || wifi_exec((const char *[]){"dev", NULL}, listing, sizeof listing) ||
+        !select_radio(listing, &radio) || !link_frequency(radio.station, &mhz)) {
+        *idle_since = 0;
+        return -1;
+    }
+    const RootdStationState state = rootd_station_state(bus, radio.station);
+    // Allow autojoin to settle. Never assume a failed query means disconnected.
+    if (state == STA_IDLE && !mhz) {
+        if (!*idle_since) *idle_since = now;
+        return now - *idle_since >= 1500 ? 0 : -1;
+    }
+    *idle_since = 0;
+    return state == STA_CONNECTED && mhz ? (int)mhz : -1;
+}
+
 static bool station_unchanged(const RootdApPlan *radio) {
     unsigned mhz;
     return link_frequency(radio->station, &mhz) && mhz == radio->station_frequency;
@@ -438,17 +457,34 @@ static bool iw_ap_channel(unsigned expected_index, unsigned *out) {
 }
 
 bool rootd_ap_channel(const Hotspot *link, uint8_t *out) {
+    return rootd_ap_matches(link) && rootd_ap_channel_reader()(link->index, out);
+}
+
+// Called on the iAP2 thread too. Never read the main thread's mutable ap.
+static bool live_channel(unsigned index, bool managed, uint8_t *out) {
     unsigned channel;
-    if (!out || !rootd_ap_matches(link) || !iw_ap_channel(link->index, &channel)) return false;
+    if (!out || !index || !iw_ap_channel(index, &channel)) return false;
     if (!channel) {
         // Supplicant can return the link to managed mode while wl is running
         // without changing its alias or ifindex. Reconfirm the AP before handoff.
         unsigned confirmed;
-        if (!ap.managed || !bcm_primary_channel(&channel) ||
-            !iw_ap_channel(link->index, &confirmed) || (confirmed && confirmed != channel)) return false;
+        if (!managed || !bcm_primary_channel(&channel) ||
+            !iw_ap_channel(index, &confirmed) || (confirmed && confirmed != channel)) return false;
     }
     *out = (uint8_t)channel;
     return true;
+}
+
+static bool managed_channel(unsigned index, uint8_t *out) {
+    return live_channel(index, true, out);
+}
+
+static bool native_channel(unsigned index, uint8_t *out) {
+    return live_channel(index, false, out);
+}
+
+RootdChannelReader rootd_ap_channel_reader(void) {
+    return ap.managed ? managed_channel : native_channel;
 }
 
 bool rootd_ap_info(HotspotInfo *out) {
@@ -501,6 +537,8 @@ static bool start(DBusConnection *bus, const HotspotInfo *info, bool only_24ghz)
     // Let the supplicant perform the transition on the dedicated link instead.
     // bcmdhd also refuses a second interface created through the wiphy when a
     // P2P device is present; creating it on the station device works.
+    fprintf(stderr, AP_LOG "plan mode=%s frequency=%u MHz\n",
+            radio.station_frequency ? "shared" : "independent", radio.frequency);
     bool managed = bcm4359();
     bool added = managed &&
                  !wifi_exec((const char *[]){"dev", radio.station, "interface", "add", ROOTD_AP_NAME,

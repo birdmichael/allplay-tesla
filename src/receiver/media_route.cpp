@@ -137,6 +137,7 @@ MediaRoute::Snapshot MediaRoute::status() const {
             // A paired phone or an idle registered input alone is not an
             // active source. Older dumps may only have the stream list.
             result.priorityBusy = priority;
+            result.priorityKnown = callFlags == 15 && bluetoothActive >= 0;
             result.bluetoothPlaying = !priority && callFlags == 15 && bluetooth && bluetoothActive == 1 &&
                                       musicActive == 1 && result.state == State::absent;
             result.takeover = !priority && (bluetoothActive == 1 ||
@@ -196,7 +197,8 @@ MediaRoute::Snapshot MediaRoute::status() const {
     return {};
 }
 
-bool MediaRoute::acquire(const char** device, const MusicStart& start) {
+bool MediaRoute::acquire(const char** device, const MusicStart& start, bool* retryStart) {
+    if (retryStart) *retryStart = false;
     std::lock_guard<std::mutex> lock(mutex);
     if (fault.load()) return false;
     if (users) {
@@ -210,7 +212,10 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start) {
     }
     // Back off passive retries only. A new play action may arrive immediately.
     const bool intent = nativeMixerOnly && device && pauseNative && start && start();
-    if (!intent && Clock::now() < retryAfter) return false;
+    if (!intent && Clock::now() < retryAfter) {
+        if (retryStart && start && waiting) *retryStart = true;
+        return false;
+    }
     auto route = status();
     // A player switching between loading and playing may briefly disagree
     // with the UI. Repeat reads only, never the actual pause command.
@@ -232,7 +237,9 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start) {
         }
         if (route.priorityBusy) deferredGeneration = 0;
     }
+    bool attempted = false;
     if (intent && route.canPause && start() && !fault.load()) {
+        attempted = true;
         const auto begin = Clock::now();
         const bool accepted = pauseNative();
         const auto deadline = begin + std::chrono::milliseconds(500);
@@ -257,8 +264,34 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start) {
     if ((nativeMixerOnly && route.state != State::web) ||
         route.native || route.state == State::busy || route.state == State::error ||
         (route.state == State::web && !device)) {
+        const bool notReady = nativeMixerOnly && !route.priorityBusy && !route.takeover &&
+            (route.playerUnknown || route.state == State::error || route.state == State::absent);
+        const bool early = nativeMixerOnly && start && !attempted && (!intent && route.canPause);
+        if (retryStart && start && !attempted && (notReady || early)) *retryStart = true;
+        const auto now = Clock::now();
+        if (!held || now >= nextHoldLog || waiting != notReady) {
+            const char* reason = attempted ? "pause-unconfirmed" :
+                route.priorityBusy ? "call-or-headset" : route.playerUnknown ? "player-unknown" :
+                route.state == State::error ? "route-unavailable" : early ? "controls-pending" :
+                route.takeover ? "native-active" : notReady ? "mixer-missing" : "busy";
+            std::fprintf(stderr, "media output held reason=%s start=%d eligible=%d\n",
+                         reason, int(bool(start)), int(intent));
+            nextHoldLog = now + std::chrono::seconds(10);
+        }
+        unavailable = nativeMixerOnly && route.playerUnknown && !route.priorityBusy && !route.takeover;
+        waiting = notReady;
         held = true;
-        retryAfter = Clock::now() + std::chrono::seconds(1);
+        // Keep actual takeovers on the old backoff. A transient read error
+        // must not turn into a full second of discarded music.
+        if ((notReady || early) && pendingReads < 3) {
+            ++pendingReads;
+            transient = true;
+            retryAfter = now + std::chrono::milliseconds(120);
+        } else {
+            // A prolonged QtCar restart must not discard another full
+            // second of new audio once fresh state becomes available.
+            retryAfter = now + (unavailable ? std::chrono::milliseconds(350) : std::chrono::seconds(1));
+        }
         return false;
     }
     if (!startMonitor()) {
@@ -282,6 +315,11 @@ bool MediaRoute::acquire(const char** device, const MusicStart& start) {
     active = route;
     if (route.state == State::web) *device = "chromium_app";
     held = false;
+    unavailable = false;
+    waiting = false;
+    transient = false;
+    retryAfter = {};
+    pendingReads = 0;
     {
         std::lock_guard<std::mutex> guard(musicMutex);
         musicGeneration = pauseGeneration = deferredGeneration = 0;
@@ -330,10 +368,56 @@ bool MediaRoute::takePause(uint64_t generation) {
     return send;
 }
 
+namespace {
+constexpr auto recheckBudget = std::chrono::milliseconds(65);
+}
+
+bool MediaRoute::waitWritable(const std::atomic<bool>& stop) {
+    if (checking.load()) {
+        // Do not take the route mutex: the monitor may be in a blocking IPC
+        // call. On timeout leave the normal close/reacquire path in charge.
+        std::unique_lock<std::mutex> guard(checkMutex);
+        if (!checked.wait_for(guard, recheckBudget, [&] {
+                return !checking.load() || !valid() || stop.load();
+            })) return false;
+    }
+    return valid() && !stop.load();
+}
+
+void MediaRoute::finishCheck() {
+    {
+        std::lock_guard<std::mutex> guard(checkMutex);
+        checking = false;
+    }
+    checked.notify_all();
+}
+
+void MediaRoute::confirmUnknown(std::unique_lock<std::mutex>& lock) {
+    // Called only for an unreadable player on the already borrowed mixer.
+    // Never debounce a confirmed source change, headset, or call. Require a
+    // fresh, complete paused snapshot before releasing the writer.
+    const auto begin = Clock::now();
+    checking = true;
+    const auto live = status();
+    const auto elapsed = Clock::now() - begin;
+    const bool resume = elapsed < recheckBudget && valid() && live.priorityKnown &&
+                        !live.priorityBusy && !live.native && live.state == State::web &&
+                        live.owner == active.owner;
+    if (resume) finishCheck();
+    std::fprintf(stderr, "native media verify resumed=%d elapsed_ms=%lld priority=%d takeover=%d\n",
+                 int(resume), (long long)std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),
+                 int(live.priorityBusy), int(live.takeover));
+    if (!resume) revoke(lock, live.takeover, !live.takeover && !live.priorityBusy);
+}
+
 void MediaRoute::revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool recheck) {
     uint64_t stream, generation;
     {
         std::lock_guard<std::mutex> guard(musicMutex);
+        unavailable = recheck && !takeover;
+        waiting = recheck && !takeover;
+        transient = waiting && musicGeneration;
+        held = true;
         revoked = true;
         stream = currentStream;
         generation = musicGeneration;
@@ -342,7 +426,7 @@ void MediaRoute::revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool 
         if (takeover && (!generation || generation == wheelSession)) wheelCar = true;
         if (takeover && generation && !fault.load()) pauseGeneration = generation;
     }
-    held = true;
+    if (checking.load()) finishCheck();
     std::fprintf(stderr, "audiod yielding PCM takeover=%d unknown=%d active_music=%d\n",
                  int(takeover), int(recheck), int(generation != 0));
     if (!generation || takeover || !recheck) return;
@@ -362,6 +446,9 @@ void MediaRoute::revoke(std::unique_lock<std::mutex>& lock, bool takeover, bool 
     }
     std::lock_guard<std::mutex> guard(musicMutex);
     if (stream == currentStream && deferredGeneration == generation && (takeover || priority)) {
+        waiting = false;
+        unavailable = false;
+        transient = false;
         deferredGeneration = 0;
         if (takeover && !fault.load() && !valid()) {
             if (generation == wheelSession) wheelCar = true;
@@ -416,14 +503,17 @@ void MediaRoute::watch() {
             !users || !valid()) continue;
         if (sharedWeb && Clock::now() < nextDump) {
             const auto playback = readPlayback();
-            if (playback != Playback::paused)
-                revoke(lock, playback != Playback::unknown, playback == Playback::unknown);
+            if (playback == Playback::unknown) confirmUnknown(lock);
+            else if (playback != Playback::paused) revoke(lock, true, false);
             continue;
         }
         auto live = status();
         nextDump = Clock::now() + std::chrono::seconds(1);
         if (!live.native && live.state == active.state && live.owner == active.owner) continue;
-        revoke(lock, live.takeover, sharedWeb && live.playerUnknown);
+        if (sharedWeb && live.playerUnknown && !live.priorityBusy && !live.takeover)
+            confirmUnknown(lock);
+        else
+            revoke(lock, live.takeover, false);
     }
 }
 
@@ -458,6 +548,14 @@ void MediaRoute::release() {
         if (active.state == State::owned) disableIfOwned();
         active = {};
     }
+}
+
+void MediaRoute::repair() {
+    std::lock_guard<std::mutex> guard(mutex);
+    retryAfter = {};
+    pendingReads = 0;
+    transient = false;
+    fault = false;
 }
 
 void MediaRoute::recover() {

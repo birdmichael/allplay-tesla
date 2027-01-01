@@ -228,6 +228,8 @@ void webPlayback(Daemon& daemon) {
         player = state;
         for (int i=0; i<100 && route.valid(); ++i) std::this_thread::sleep_for(10ms);
         CHECK(!route.valid() && route.blocked());
+        CHECK(route.transientLoss() == (state == Playback::unknown));
+        CHECK(!route.transientLoss()); // only one expedited retry
         CHECK(route.takePause(7) == (state != Playback::unknown));
         CHECK(!route.takePause(7));
         route.release();
@@ -251,6 +253,17 @@ void webPlayback(Daemon& daemon) {
             paused = route.takePause(12);
         }
         CHECK(paused == (next == Playback::playing) && !route.takePause(12));
+        // The retry hint by itself must never grant playback or issue a
+        // pause. Re-read the mixer state even if the player recovered.
+        CHECK(!route.valid());
+        CHECK(route.transientLoss() == (next != Playback::playing)); // confirmed takeover cancels retry
+        CHECK(route.acquire(&pcm) == (next == Playback::paused));
+        if (next == Playback::paused) {
+            CHECK(route.valid() && !route.blocked());
+            route.release();
+        } else {
+            CHECK(!route.valid());
+        }
     }
     for (bool stale : {false,true}) {
         player = Playback::paused;
@@ -307,6 +320,62 @@ void webPlayback(Daemon& daemon) {
     const char *pcm = "mediaserver";
     constexpr auto safe = "music_active: 1\na2dp_active:0\ncall_active:0\necall_active:0\n"
                           "soc_call_active:0\nbt_headset_active:0\n";
+    // A single missing snapshot may keep the existing PCM only after a
+    // second complete check on the same mixer. No pause or re-open needed.
+    daemon.flags = safe;
+    static std::atomic<int> reads{0};
+    static std::atomic<bool> verifying{false};
+    static std::atomic<Playback> second{Playback::paused};
+    static std::atomic<bool> slow{false};
+    const auto intermittent = [] {
+        int n = ++reads;
+        if (n == 2) return Playback::unknown;
+        if (n == 3) {
+            verifying = true;
+            std::this_thread::sleep_for(slow ? 110ms : 20ms);
+            return second.load();
+        }
+        return Playback::paused;
+    };
+    for (int mode : {0, 1, 2, 3, 4}) {
+        reads = 0;
+        verifying = false;
+        slow = mode == 3;
+        second = mode == 1 ? Playback::playing : Playback::paused;
+        daemon.flags = safe;
+        MediaRoute route(endpoint.sun_path, intermittent, true);
+        CHECK(route.acquire(&pcm));
+        route.musicWritten(route.beginMusic(), 444);
+        if (mode == 2) daemon.flags = "music_active:1\na2dp_active:0\ncall_active:1\n";
+        if (mode == 4) daemon.flags = "music_active:1\na2dp_active:0\n";
+        std::atomic<bool> stop{false};
+        for (int n=0; n<1200 && !verifying && route.valid(); ++n) std::this_thread::sleep_for(1ms);
+        CHECK(verifying || !route.valid());
+        CHECK(route.waitWritable(stop) == (mode == 0));
+        for (int n=0; n<150 && mode && route.valid(); ++n) std::this_thread::sleep_for(1ms);
+        CHECK(route.valid() == (mode == 0));
+        CHECK(route.takePause(444) == (mode == 1));
+        CHECK(!route.takePause(444));
+        route.release();
+    }
+    daemon.flags = safe;
+    // Reproduce a missing QtCar status provider across several attempts.
+    // A fresh paused snapshot can resume audio without sending a pause.
+    {
+        MediaRoute route(endpoint.sun_path, sample, true, pause);
+        const int before = pauses;
+        player = Playback::unknown;
+        for (int i=0; i<4; ++i) {
+            CHECK(!route.acquire(&pcm));
+            CHECK(route.playerUnavailable() && !route.valid());
+            if (i<3) std::this_thread::sleep_for(140ms);
+        }
+        player = Playback::paused;
+        std::this_thread::sleep_for(400ms);
+        CHECK(route.acquire(&pcm));
+        CHECK(!route.playerUnavailable() && route.valid() && pauses == before);
+        route.release();
+    }
     // On Atom the web player detached ~1.5 seconds before A2DP was
     // active, well after all immediate player rechecks had finished.
     const auto web = daemon.extra.load();
@@ -353,6 +422,37 @@ void webPlayback(Daemon& daemon) {
         CHECK(!MediaRoute(endpoint.sun_path, sample, true, pause).acquire(&pcm, start));
     }
     CHECK(!pauses);
+    // SETUP can precede a usable control channel. Retain only the original
+    // play intent while waiting for controls or a consistent player reading.
+    for (bool lateControls : {false, true}) {
+        const int before = pauses;
+        MediaRoute route(endpoint.sun_path, sample, true, pause);
+        player = lateControls ? Playback::playing : Playback::unknown;
+        bool retry = false;
+        CHECK(!route.acquire(&pcm, [=]{return !lateControls;}, &retry));
+        CHECK(retry && route.blocked() && !route.valid() && pauses == before);
+        CHECK(route.waitingForPlayer() != lateControls);
+        CHECK(route.transientLoss() && !route.transientLoss());
+        player = Playback::playing;
+        afterPause = Playback::paused;
+        CHECK(route.acquire(&pcm, start, &retry));
+        CHECK(!retry && pauses == before+1 && !route.waitingForPlayer());
+        route.release();
+    }
+    {
+        bool retry = true;
+        MediaRoute route(endpoint.sun_path, sample, true, pause);
+        player = Playback::playing;
+        afterPause = Playback::unknown;
+        const int before = pauses;
+        CHECK(!route.acquire(&pcm, start, &retry));
+        CHECK(!retry && pauses == before+1);
+        CHECK(!route.acquire(&pcm) && pauses == before+1);
+        daemon.flags = "music_active:1\na2dp_active:0\ncall_active:1\necall_active:0\nsoc_call_active:0\nbt_headset_active:0\n";
+        CHECK(!route.acquire(&pcm, start, &retry));
+        CHECK(!retry && pauses == before+1);
+        daemon.flags = safe;
+    }
     for (auto next : {Playback::playing, Playback::unknown, Playback::otherSource, Playback::paused}) {
         player = Playback::playing;
         afterPause = next;

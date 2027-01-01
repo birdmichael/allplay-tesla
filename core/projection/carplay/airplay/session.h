@@ -77,6 +77,13 @@ public:
     ControlKeys takeControlKeys() { controlKeysReady_ = false; return controlKeys_; }
 
     bool sessionActive() const { return sessionActive_; }
+    // Control thread only, between requests. Ignore prompts and paused streams.
+    bool recentMusic() const {
+        if (!sessionActive_ || !recording_) return false;
+        for (const auto& stream : audioStreams_)
+            if (stream.receiver->recentMusic()) return true;
+        return false;
+    }
     core::UdpPeer pairedPhone() const {
         std::lock_guard<std::mutex> guard(peerMutex_);
         return sessionActive() ? pairedPhone_ : core::UdpPeer{};

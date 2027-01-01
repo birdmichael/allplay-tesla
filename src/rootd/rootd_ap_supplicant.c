@@ -115,9 +115,8 @@ static bool setting(DBusMessageIter *dict, const char *key, const char *s, int32
 
 // Only a definite InterfaceUnknown permits CreateInterface. ConnMan can
 // register the new netdev first, in which case we do not own that object.
-static int lookup(DBusConnection *bus, char *path) {
-    const char *name = ROOTD_AP_NAME;
-    DBusMessage *m = dbus_message_new_method_call(ap.owner, ROOT, WPA, "GetInterface");
+static int lookup_name(DBusConnection *bus, const char *owner, const char *name, char *path) {
+    DBusMessage *m = dbus_message_new_method_call(owner, ROOT, WPA, "GetInterface");
     if (!m) return -1;
     if (!dbus_message_append_args(m, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID)) {
         dbus_message_unref(m);
@@ -128,6 +127,10 @@ static int lookup(DBusConnection *bus, char *path) {
     bool missing = dbus_error_has_name(&error, WPA ".InterfaceUnknown");
     dbus_error_free(&error);
     return read_name(reply, DBUS_TYPE_OBJECT_PATH, path, sizeof ap.iface) ? 1 : missing ? 0 : -1;
+}
+
+static int lookup(DBusConnection *bus, char *path) {
+    return lookup_name(bus, ap.owner, ROOTD_AP_NAME, path);
 }
 
 static bool create(DBusConnection *bus, const char *ssid, const char *password, int32_t frequency) {
@@ -149,10 +152,15 @@ static bool create(DBusConnection *bus, const char *ssid, const char *password, 
     if (!dbus_message_iter_close_container(&args, &dict)) goto failure;
     DBusError error = DBUS_ERROR_INIT;
     DBusMessage *reply = send_call(bus, m, "o", &error, ssid ? "AddNetwork" : "CreateInterface");
-    bool exists = dbus_error_has_name(&error, WPA ".InterfaceExists");
+    const bool exists = dbus_error_has_name(&error, WPA ".InterfaceExists");
+    const bool uncertain = !reply && (!dbus_error_is_set(&error) ||
+        dbus_error_has_name(&error, DBUS_ERROR_NO_REPLY) || dbus_error_has_name(&error, DBUS_ERROR_TIMEOUT));
     dbus_error_free(&error);
     if (!ssid) {
-        if (exists) return lookup(bus, ap.iface) == 1;
+        // The interface may exist even if the reply was lost at wake.
+        // Treat it as externally registered: never remove it on shutdown.
+        // The caller still verifies the unique owner, name and empty profile list.
+        if (exists || uncertain) return lookup(bus, ap.iface) == 1;
         ap.created = read_name(reply, DBUS_TYPE_OBJECT_PATH, ap.iface, sizeof ap.iface);
         return ap.created;
     }
@@ -166,9 +174,10 @@ failure:
     return false;
 }
 
-static DBusMessage *property(DBusConnection *bus, const char *key, DBusMessageIter *value) {
+static DBusMessage *get_property(DBusConnection *bus, const char *owner, const char *path,
+                                 const char *key, DBusMessageIter *value) {
     const char *iface = IFACE;
-    DBusMessage *m = dbus_message_new_method_call(ap.owner, ap.iface, DBUS_INTERFACE_PROPERTIES, "Get");
+    DBusMessage *m = dbus_message_new_method_call(owner, path, DBUS_INTERFACE_PROPERTIES, "Get");
     if (!m) return NULL;
     if (!dbus_message_append_args(m, DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &key, DBUS_TYPE_INVALID)) {
         dbus_message_unref(m);
@@ -181,6 +190,32 @@ static DBusMessage *property(DBusConnection *bus, const char *key, DBusMessageIt
         dbus_message_iter_recurse(&args, value);
     }
     return reply;
+}
+
+static DBusMessage *property(DBusConnection *bus, const char *key, DBusMessageIter *value) {
+    return get_property(bus, ap.owner, ap.iface, key, value);
+}
+
+RootdStationState rootd_station_state(DBusConnection *bus, const char *name) {
+    char owner[sizeof ap.owner], path[sizeof ap.iface];
+    if (!bus || !name || !*name || !strcmp(name, ROOTD_AP_NAME) || !service_owner(bus, owner) ||
+        lookup_name(bus, owner, name, path) != 1) return STA_UNKNOWN;
+    DBusMessageIter value;
+    DBusMessage *reply = get_property(bus, owner, path, "State", &value);
+    if (!reply) return STA_UNKNOWN;
+    RootdStationState result = STA_UNKNOWN;
+    if (dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_STRING) {
+        const char *state;
+        dbus_message_iter_get_basic(&value, &state);
+        if (!strcmp(state, "completed")) result = STA_CONNECTED;
+        else if (!strcmp(state, "inactive") || !strcmp(state, "disconnected") ||
+                 !strcmp(state, "scanning")) result = STA_IDLE;
+        else if (!strcmp(state, "authenticating") || !strcmp(state, "associating") ||
+                 !strcmp(state, "associated") || !strcmp(state, "4way_handshake") ||
+                 !strcmp(state, "group_handshake")) result = STA_JOINING;
+    }
+    dbus_message_unref(reply);
+    return result;
 }
 
 static int matches(DBusConnection *bus, const char *key, int type, const char *expected) {

@@ -7,6 +7,10 @@
 extern "C" {
 #endif
 
+// Read-only observation of the system Wi-Fi client, not the CarPlay AP.
+typedef enum { STA_UNKNOWN, STA_JOINING, STA_IDLE, STA_CONNECTED } RootdStationState;
+RootdStationState rootd_station_state(DBusConnection *bus, const char *name);
+
 // The caller creates and verifies the dedicated AP netdev before setup.
 bool rootd_ap_supplicant_start(DBusConnection *bus, const char *ssid, const char *password,
                                unsigned frequency);

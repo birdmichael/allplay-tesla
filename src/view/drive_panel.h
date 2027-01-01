@@ -245,6 +245,8 @@ static void playback(Panel *p,int y) {
     const DriveCards *d=&s->live.cards;
     const char *status = !playing ? "未连接" :
         s->live.music==DRIVE_MUSIC_PLAYING ? "CarPlay 正在播放" :
+        s->live.music==DRIVE_MUSIC_UNAVAILABLE ? "等待原车状态恢复" :
+        s->live.music==DRIVE_MUSIC_WAITING ? "请打开并暂停原车音乐" :
         s->live.music==DRIVE_MUSIC_HELD ? "原车音源优先" :
         s->live.music==DRIVE_MUSIC_MUTED ? "投屏已静音" :
         s->live.music==DRIVE_MUSIC_ERROR ? "音频输出已暂停" : "暂无音乐输出";

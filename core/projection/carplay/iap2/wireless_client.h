@@ -83,6 +83,8 @@ struct WirelessTriggerConfig {
     std::function<bool()> phoneConnected;
     // Optional one-shot retry requested by the Wi-Fi handoff owner.
     std::function<bool()> takeEndpointRetry;
+    // Optional onboard AP probe. Zero means no reliable channel right now.
+    std::function<int()> liveChannel;
 
     int timeoutMs = 60000;
 
@@ -119,6 +121,7 @@ public:
     /// Block until 0x4301 is sent (success) or failure/timeout. May be called repeatedly (restarts the link state machine each time).
     bool run();
 
+    int channel() const { return cfg_.channel; }
     TriggerStage stage() const { return stage_; }
     const std::string& error() const { return error_; }
 
@@ -131,6 +134,7 @@ private:
     void tryRouteGuidance();
     /// Drain the steering-wheel queue (call on run()'s thread; the link is single-threaded, do not send from other threads)
     void pumpMediaKeys();
+    void handoff(bool wifi, bool start);
     void sendWifiConfiguration();
     void sendStartSession();
     void handleMessage(uint16_t msgId, const std::vector<uint8_t>& body);
@@ -161,6 +165,9 @@ private:
     int wifiConfigSends_ = 0;
     int postTransportSends_ = 0;
     bool transportSeen_ = false;
+    bool pendingWifi_ = false, pendingStart_ = false;
+    uint64_t probeAfter_ = 0;
+    unsigned probeFailures_ = 0;
     bool startSessionSent_ = false;   ///< 0x4301 sent (after that the control loop keeps running until disconnect/timeout)
     bool phoneSeen_ = false;          ///< the phone has connected AirPlay (only the first time counts; no further nudges)
     uint64_t startSessionAtMs_ = 0;   ///< time of the last 0x4301 (to compute "how long since it connected")

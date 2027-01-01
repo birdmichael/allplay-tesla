@@ -155,6 +155,10 @@ int main(void) {
     render(&s,"navigation");
     s.live.music=DRIVE_MUSIC_HELD;
     render(&s,"native-media");
+    s.live.music=DRIVE_MUSIC_WAITING;
+    render(&s,"waiting-for-player");
+    s.live.music=DRIVE_MUSIC_UNAVAILABLE;
+    render(&s,"player-unavailable");
     s.live.music=DRIVE_MUSIC_IDLE;
     s.live.cards=(DriveCards){0};
     s.devices_available = true;

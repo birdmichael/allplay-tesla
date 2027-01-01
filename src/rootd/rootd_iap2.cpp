@@ -103,7 +103,6 @@ public:
         config.cancel = &cancelled_;
         worker_ = std::thread([this, cfg = std::move(config)]() mutable {
             try {
-                const auto channel = cfg.channel;
                 const auto port = cfg.airPlayPort;
                 const auto ip = cfg.ipAddresses.front();
                 const auto security = cfg.securityType;
@@ -114,7 +113,8 @@ public:
                     return resending;
                 };
                 core::iap2::WirelessTrigger trigger(this, std::move(cfg));
-                trigger.setStageCb([this, &resending, channel, port, ip, security](core::iap2::TriggerStage stage) {
+                trigger.setStageCb([this, &resending, &trigger, port, ip, security](core::iap2::TriggerStage stage) {
+                    const int channel = trigger.channel();
                     std::fprintf(stderr, "allplay-rootd: iAP2 stage=%d%s\n", int(stage),
                         stage == core::iap2::TriggerStage::Authenticated ? " MFi accepted by phone" : "");
                     if (stage == core::iap2::TriggerStage::WifiConfigSent)
@@ -169,6 +169,16 @@ bool rootd_iap2_configure(const RootdIap2Config *cfg) {
         next->ipAddresses = {cfg->ip};
         next->airPlayPort = cfg->port;
         next->channel = cfg->channel;
+        if (cfg->read_channel) {
+            if (!cfg->ap_index || !cfg->channel) return false;
+            next->liveChannel = [read = cfg->read_channel, index = cfg->ap_index,
+                                 generation = next->generation]() -> int {
+                uint8_t channel = 0;
+                if (generation != hotspot.load() || !read(index, &channel) ||
+                    generation != hotspot.load()) return 0;
+                return channel;
+            };
+        }
         next->ssid = cfg->ssid;
         next->passphrase = cfg->passphrase;
         next->securityType = 2;

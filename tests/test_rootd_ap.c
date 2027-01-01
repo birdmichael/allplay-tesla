@@ -174,6 +174,11 @@ int route_exec(const char *const a[], char *out, size_t cap) {
 bool rootd_ap_filter_start(void) { assert(marked(marker)); return filter = fail != FILTER; }
 bool rootd_ap_filter_stop(void) { assert(!index_ap); filter = false; return true; }
 bool rootd_ap_filter_recover(void) { assert(marker && !index_ap); ++recovered; filter = false; return true; }
+static RootdStationState station_state;
+RootdStationState rootd_station_state(DBusConnection *b, const char *name) {
+    assert(b == bus && !strcmp(name, "wlan0"));
+    return station_state;
+}
 bool rootd_ap_supplicant_start(DBusConnection *b, const char *ssid, const char *pw, unsigned mhz) {
     assert(b == bus && filter && marked(marker) && !profile && !strcmp(ssid, credentials.ssid) &&
            !strcmp(pw, credentials.password));
@@ -252,6 +257,36 @@ static void check_plan(void) {
     caps = CHANNELS BOTH;
 }
 
+static void check_wake(void) {
+    const unsigned original = adds;
+    long long since = 0;
+    listing = DEV;
+    station_link = "Not connected.\n";
+    station_state = STA_IDLE;
+    assert(rootd_ap_wake_frequency(bus, 100, &since) < 0);
+    assert(rootd_ap_wake_frequency(bus, 1599, &since) < 0);
+    assert(rootd_ap_wake_frequency(bus, 1600, &since) == 0);
+    station_state = STA_JOINING;
+    assert(rootd_ap_wake_frequency(bus, 1650, &since) < 0 && !since);
+    station_link = LINK_6;
+    assert(rootd_ap_wake_frequency(bus, 1700, &since) < 0);
+    station_state = STA_CONNECTED;
+    assert(rootd_ap_wake_frequency(bus, 1800, &since) == 2437);
+    station_link = LINK_149;
+    assert(rootd_ap_wake_frequency(bus, 1850, &since) == 5745);
+    station_state = STA_UNKNOWN;
+    assert(rootd_ap_wake_frequency(bus, 1900, &since) < 0);
+    station_state = STA_IDLE;
+    assert(rootd_ap_wake_frequency(bus, 1950, &since) < 0);
+    station_link = "Not connected.\n";
+    assert(rootd_ap_wake_frequency(bus, 2000, &since) < 0);
+    station_link = NULL;
+    assert(rootd_ap_wake_frequency(bus, 2500, &since) < 0 && !since);
+    assert(adds == original);
+    station_link = LINK_149;
+    listing = ACTIVE;
+}
+
 static void check_associated(void) {
     listing = DEV; // Intel iw dev has no channel even with an active station.
     caps = CHANNELS "* 2437 MHz [6] (20.0 dBm)\n" INTEL_COMBO;
@@ -326,8 +361,11 @@ static void check_bcm_channel(void) {
     alias = true;
     assert(!wl_queries);
     assert(rootd_ap_channel(&link, &channel) && channel == 149 && wl_queries == 1);
+    RootdChannelReader refresh = rootd_ap_channel_reader();
     wl_channel = WL_CHANNEL("6");
-    assert(rootd_ap_channel(&link, &channel) && channel == 6 && wl_queries == 2);
+    assert(refresh(link.index, &channel) && channel == 6 && wl_queries == 2);
+    assert(!refresh(link.index + 1, &channel));
+    assert(rootd_ap_channel(&link, &channel) && channel == 6);
     const char *bad_wl[] = {
         NULL, "", "No scan in progress.\n", "current mac channel\t149\n", "target channel\t149\n",
         "current mac channel\t149\ntarget channel\t153\n",
@@ -450,6 +488,7 @@ int main(void) {
     assert(!rootd_ap_start(bus, &credentials) && !queries && !deletes);
     index_ap = 0;
     check_plan();
+    check_wake();
     listing = "phy#78\n\tInterface p2p0\n\t\ttype P2P-device\n";
     assert(!rootd_ap_start(bus, &credentials));
     listing = ACTIVE "Interface hotspot0\ntype AP\n";

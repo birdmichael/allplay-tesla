@@ -1,5 +1,6 @@
 #include "media_route.h"
 #include <dbus/dbus.h>
+#include <cstdio>
 #include <strings.h>
 #include <unistd.h>
 
@@ -63,10 +64,23 @@ bool nativePlayerRunning() {
 MediaRoute::Playback nativePlayback() {
     using Playback = MediaRoute::Playback;
     std::string source, music, gui;
-    if (!reader.get("AUDIO_audioSource", source)) return Playback::unknown;
+    const auto begin = std::chrono::steady_clock::now();
+    auto unknown = [&](const char *field) {
+        static thread_local std::chrono::steady_clock::time_point nextLog{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextLog) {
+            std::fprintf(stderr, "native media unavailable field=%s elapsed_ms=%lld mono_ms=%lld\n",
+                field, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now-begin).count(),
+                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+            nextLog = now + std::chrono::seconds(3);
+        }
+        return Playback::unknown;
+    };
+    if (!reader.get("AUDIO_audioSource", source)) return unknown("source-read");
     if (source == "1") return Playback::otherSource;
-    if (source != "0" || !reader.get("MUSIC_playbackState", music) ||
-        !reader.get("GUI_mediaPlaybackStatus", gui)) return Playback::unknown;
+    if (source != "0") return unknown("source-state");
+    if (!reader.get("MUSIC_playbackState", music)) return unknown("music-read");
+    if (!reader.get("GUI_mediaPlaybackStatus", gui)) return unknown("gui-read");
     const bool mediaPlaying = !strcasecmp(music.c_str(), "playing");
     const bool guiPlaying = !strcasecmp(gui.c_str(), "playing");
     if (mediaPlaying && guiPlaying) return Playback::playing;
@@ -74,7 +88,8 @@ MediaRoute::Playback nativePlayback() {
     auto idle = [](const std::string& s) {
         return !strcasecmp(s.c_str(), "paused") || !strcasecmp(s.c_str(), "stopped");
     };
-    return idle(music) && idle(gui) ? Playback::paused : Playback::unknown;
+    if (!idle(music)) return unknown("music-state");
+    return idle(gui) ? Playback::paused : unknown("gui-state");
 }
 
 // Only called after a matching player snapshot on this worker. Use the

@@ -23,7 +23,6 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -55,6 +54,11 @@ public:
         std::lock_guard<std::mutex> lock(timingMutex_);
         return timing_;
     }
+    bool recentMusic() const {
+        std::lock_guard<std::mutex> lock(timingMutex_);
+        return mainMusic_ && lastMusic_ != std::chrono::steady_clock::time_point{} &&
+               std::chrono::steady_clock::now() - lastMusic_ <= std::chrono::milliseconds(1500);
+    }
     void stop();
     void prepareInput(core::MakeAudioInput make, const core::UdpPeer& peer,
                       const bplist::NodePtr& setup, const std::vector<uint8_t>& secret) {
@@ -67,9 +71,7 @@ public:
 private:
     void run();
 
-    /// RTP reordering: buffer a few packets by sequence number and emit them in order (AAC/Opus decoding is sensitive to reordering).
-    void deliver(const uint8_t* payload, size_t len, uint32_t sample, uint16_t seq);
-
+    bool mainMusic_ = false;
     std::unique_ptr<core::IUdpSocket> dataSock_, controlSock_;
     std::unique_ptr<AudioUplink> input_;
     std::array<uint8_t, 32> key_{};
@@ -77,19 +79,12 @@ private:
     int sampleRate_ = 48000, channels_ = 1;
     mutable std::mutex timingMutex_;
     Timing timing_;
+    std::chrono::steady_clock::time_point lastMusic_{};
     std::unique_ptr<core::IAudioOutput> ownedOutput_;
     core::IAudioOutput* output_ = nullptr;
     uint16_t dataPort_ = 0, controlPort_ = 0;
     std::atomic<bool> stop_{false};
     std::thread thread_;
-
-    // Reorder state (accessed only by the run thread)
-    struct Pkt { std::vector<uint8_t> payload; uint32_t sample = 0; };
-    std::map<uint64_t, Pkt> pending_;   // extended sequence number -> packet
-    uint64_t nextSeq_ = 0;              // next extended sequence number to emit
-    uint16_t lastRaw_ = 0;              // previous raw sequence number (for wraparound/reorder delta)
-    uint64_t lastExt_ = 0;
-    bool     haveSeq_ = false;
 };
 
 }  // namespace core::airplay

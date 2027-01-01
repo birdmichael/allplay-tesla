@@ -502,6 +502,7 @@ struct Options {
     int         videoDelayMs = 0;  // --video-delay: how long to idle after RECORD, before pushing the first frame
                                    //   used to reproduce the gap where "the video surface is active but no new picture yet" (checking for stale frames)
     bool        testPrompt = false;
+    bool        testFeedbackDelay = false;
     bool        noTouch = false;
     bool        teardownAudio = false;
     bool        testMic = false;
@@ -525,6 +526,7 @@ void printUsage(const char* argv0)
         "  --loop          replay from the start when finished\n"
         "  --frames N      stop after N frames (default 0 = go through the whole file once)\n"
         "  --seconds N     stream for at most N seconds\n"
+        "  --test-feedback-delay  loopback only: delay first control heartbeat to 6s\n"
         "  --video-delay MS  idle for MS milliseconds after RECORD before pushing the first frame (reproduces the gap after switching to the video surface)\n"
         "  --pin S         PIN for pair-setup (default 3939)\n"
         "  --aac PATH      48kHz stereo raw ADTS stream; if given, create an audio stream and push it (verifies the audio path)\n"
@@ -565,6 +567,7 @@ bool parseArgs(int argc, char** argv, Options* o)
         else if (!std::strcmp(a, "--seconds"))    o->seconds = std::atoi(need(a));
         else if (!std::strcmp(a, "--video-delay")) o->videoDelayMs = std::atoi(need(a));
         else if (!std::strcmp(a, "--pin"))        o->pin = need(a);
+        else if (!std::strcmp(a, "--test-feedback-delay")) o->testFeedbackDelay = true;
         else if (!std::strcmp(a, "--test-prompt")) o->testPrompt = true;
         else if (!std::strcmp(a, "--no-touch"))   o->noTouch = true;
         else if (!std::strcmp(a, "--teardown-audio")) o->teardownAudio = true;
@@ -591,6 +594,7 @@ bool parseArgs(int argc, char** argv, Options* o)
         }
     }
     if (o->help) return true;
+    if (o->testFeedbackDelay && o->host != "127.0.0.1") return false;
     if (o->testPrompt && (!o->teardownAudio || o->host != "127.0.0.1")) {
         std::fprintf(stderr, "--test-prompt requires loopback and --teardown-audio\n");
         return false;
@@ -1263,7 +1267,7 @@ int main(int argc, char** argv)
     // The receiver times out RTSP after 5 seconds even when video is flowing.
     // Keep all encrypted requests on the same thread, including during idle periods.
     using Clock = std::chrono::steady_clock;
-    auto nextPing = Clock::now() + std::chrono::seconds(2);
+    auto nextPing = Clock::now() + std::chrono::seconds(opt.testFeedbackDelay ? 6 : 2);
     auto waitUntil = [&](Clock::time_point deadline) {
         while (nextPing <= deadline) {
             std::this_thread::sleep_until(nextPing);
