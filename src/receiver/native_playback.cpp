@@ -1,4 +1,5 @@
 #include "media_route.h"
+#include "assist_display.h"
 #include <dbus/dbus.h>
 #include <cstdio>
 #include <strings.h>
@@ -51,6 +52,13 @@ struct Reader {
     }
 };
 thread_local Reader reader;
+}
+
+int allplay::readAssistLabel() {
+    std::string steering,cruise;
+    if (!reader.get("DAS_autopilotState",steering) ||
+        !reader.get("VAPI_cruiseState",cruise)) return 0;
+    return assistLabel(steering,cruise);
 }
 
 // While the phone has no PCM open, the factory player may start on its

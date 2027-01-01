@@ -17,6 +17,7 @@
 #include "adapter_address.h"
 #include "app_icon.h"
 #include "receiver_status.h"
+#include "assist_display.h"
 #include "mfi_channel.h"
 #include "../rootd/rootd_iap2.h"
 #include "vehicle_inputs.h"
@@ -593,7 +594,10 @@ struct Pump {
     Clock::time_point refresh{}, decoded{};
     bool measure = false;
 
+    static_assert(sizeof(DriveStatus) <= DRIVE_SPEED_OFFSET);
     int dashboard = drive_fd();
+    Clock::time_point nextSpeed{};
+    allplay::AssistDisplay assist{};
     unsigned artRevision = 0;
     allplay::DisplayPolicy display{};
     allplay::AudioMix mix{};
@@ -764,6 +768,8 @@ struct Pump {
         } else if (action == "vblank") {
             if (pacing && a >= 0 && b >= 0 && b < 1000000)
                 pacer.vblank(int64_t(a) * 1000000 + b, micros(Clock::now()));
+        } else if (action == "surface2" && a>0 && b>0 && pipeFlagEnabled("ALLPLAY_VA_DOUBLE")) {
+            output.attachSecondary(a,b);
         } else if (action == "surface" && a > 0 && b > 0) {
             pacer.detach();
             touch.reset(rx);
@@ -830,6 +836,14 @@ struct Pump {
             const auto controls = rx.controlsGeneration();
             const bool native = nativeMusicKeys(controls);
             inputs.poll(rx, wheelMode == DRIVE_WHEEL_CAR || (wheelMode == DRIVE_WHEEL_AUTO && native));
+            if (inputs.showSpeed && dashboard>=0 && Clock::now()>=nextSpeed) {
+                auto sample = inputs.speedSample();
+                if (!rx.sessionActive() || display.hidden || info.paused) sample={};
+                sample.assist=assist.sample(sample.stamp && drive_speed_value(sample,micros(Clock::now())/1000)>=0);
+                if (pwrite(dashboard,&sample,sizeof sample,DRIVE_SPEED_OFFSET)!=sizeof sample)
+                    inputs.showSpeed=false;
+                nextSpeed=Clock::now()+150ms;
+            }
             const bool musicControls = inputs.canPauseMusic() && rx.sessionActive() && !info.paused;
 #ifdef ALLPLAY_WIRED
             if (panel) {
@@ -1177,6 +1191,7 @@ int receive([[maybe_unused]] const char* state) {
     cfg.parkVideo = player;
 #endif
     inputs.configure(cfg);
+    inputs.showSpeed=pipeFlagEnabled("ALLPLAY_SPEED");
 #ifdef ALLPLAY_WIRED
     std::atomic<int> pendingKey{-1};
     std::unique_ptr<allplay::media_panel::MediaPanelBridge> panel;
@@ -1241,6 +1256,7 @@ int receive([[maybe_unused]] const char* state) {
         if (wired->start()) pump.wired = wired.get();
     }
 #endif
+    if (inputs.showSpeed && pipeFlagEnabled("ALLPLAY_ASSIST_LABEL")) pump.assist.start();
     return pump.run();
 }
 } // namespace

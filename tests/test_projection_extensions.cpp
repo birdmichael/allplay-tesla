@@ -1,5 +1,7 @@
 #include "session_cards.h"
 #include "playback_guard.h"
+#include "../src/supervisor/restart_window.h"
+#include "assist_display.h"
 #include "media_card.h"
 #include "wired/lwip_ports.h"
 #include "airplay/rtsp.h"
@@ -135,11 +137,22 @@ int main() {
         if (action==PlaybackGuard::Recover) ++recovered;
     }
     assert(requested==1 && recovered==1);
+    RestartWindow failures{};
+    assert(!restart_cooldown(&failures,50));
+    assert(!restart_cooldown(&failures,120000));
+    assert(restart_cooldown(&failures,250000));
+    assert(!restart_cooldown(&failures,550000));
     core::airplay::RtspServer listener;
     assert(listener.reserveWired(true) && !listener.reserveWired(true));
     listener.pauseConnections(true);
     assert(listener.reserveWired(false) && !listener.reserveWired(true));
     listener.pauseConnections(false);
     assert(listener.reserveWired(true) && listener.reserveWired(false));
-    std::cout<<"OK: metadata, artwork, media handoff, NCM, USB stream, lwIP restart\n";
+    assert(assistLabel("Active","Enabled")==1);
+    assert(assistLabel("Available","Hold")==2);
+    assert(!assistLabel("Fault","Enabled") && !assistLabel("ActiveFault","Enabled"));
+    DriveSpeed speed{1000,80,0};
+    assert(drive_speed_value(speed,999)==-1 && drive_speed_value(speed,1500)==80);
+    assert(drive_speed_value(speed,1751)==-1);
+    std::cout<<"OK: metadata, artwork, media handoff, NCM, USB stream, lwIP restart and speed expiry\n";
 }

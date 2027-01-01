@@ -2,6 +2,7 @@
 
 #include "airplay/server.h"
 #include "audio_output.h"
+#include "drive_status.h"
 #include "vehicle_link.h"
 #include "park_video.h"
 #include <atomic>
@@ -33,6 +34,7 @@ class VehicleInputs {
     unsigned gpsSnapshots = 0, fixSnapshots = 0;
     VehicleStatus status;
     uint64_t generation = 0;
+    DriveSpeed speed{};
     int night = -1, observedNight = -1;
     bool mediaDown = false, voiceDown = false;
     std::shared_ptr<ParkVideo> player;
@@ -43,6 +45,8 @@ class VehicleInputs {
 
     void clear();
 public:
+    bool showSpeed = false;
+    DriveSpeed speedSample() const { return speed; }
     bool canPauseMusic() const {
         return phone.load() == PhoneState::None && !mediaDown && !voiceDown && !phoneDown && !parkKeyDown;
     }

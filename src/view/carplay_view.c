@@ -58,8 +58,14 @@ typedef struct {
 typedef struct {
     Display *d;
     Window win;
-    Pixmap frame;
-    Picture source, target, back;
+    Pixmap frame, secondary;
+    Picture source, source2, target, back;
+    XTransform source_transform;
+    bool has_transform;
+    bool secondary_active, dual_va, show_speed;
+    Picture speed_picture;
+    int speed_value, assist_value;
+    int64_t speed_due;
     XImage *image;
     GC gc;
     Pixmap frame565;
@@ -279,7 +285,10 @@ static void layout(View *v, Size size, bool resize) {
         fit_native_axis(&t, 0, content.w, r.w);
         fit_native_axis(&t, 1, content.h, r.h);
     }
+    v->source_transform = t;
+    v->has_transform = true;
     XRenderSetPictureTransform(v->d, v->source, &t);
+    if (v->source2) XRenderSetPictureTransform(v->d,v->source2,&t);
     if (v->source565) XRenderSetPictureTransform(v->d, v->source565, &t);
     update_overlay(v);
     // Keep the old window intact while preparing the overlay and transform.
@@ -314,7 +323,56 @@ static void fill_background(const View *v, int x, int y, int w, int h) {
     XRenderFillRectangle(v->d, PictOpSrc, v->back, &color, x, y, w, h);
 }
 
+static bool refresh_speed(View *v, int64_t now) {
+    if (!v->show_speed || v->settings.drive<0 || now<v->speed_due) return false;
+    v->speed_due=now+150;
+    DriveSpeed sample={0};
+    int kmh=-1;
+    if (pread(v->settings.drive,&sample,sizeof sample,DRIVE_SPEED_OFFSET)==sizeof sample)
+        kmh=drive_speed_value(sample,now);
+    int assist=kmh>=0 && (sample.assist==1 || sample.assist==2) ? sample.assist : 0;
+    if (kmh==v->speed_value && assist==v->assist_value) return false;
+    v->assist_value=assist;
+    v->speed_value=kmh;
+    if (v->speed_picture) XRenderFreePicture(v->d,v->speed_picture);
+    v->speed_picture=None;
+    if (kmh>=0) {
+        Display *d=v->d;
+        XRenderPictFormat *fmt=XRenderFindStandardFormat(d,PictStandardARGB32);
+        if (!fmt) return false;
+        Pixmap pix=XCreatePixmap(d,v->win,96,90,fmt->depth);
+        cairo_surface_t *surface=cairo_xlib_surface_create_with_xrender_format(
+            d,pix,DefaultScreenOfDisplay(d),fmt,96,90);
+        cairo_t *c=cairo_create(surface);
+        cairo_set_operator(c,CAIRO_OPERATOR_CLEAR);
+        cairo_paint(c);
+        cairo_set_operator(c,CAIRO_OPERATOR_OVER);
+        cairo_set_source_rgba(c,.07,.09,.12,.91);
+        carplay_rounded(c,48,45,92,86,19);
+        cairo_fill(c);
+        char text[8];
+        snprintf(text,sizeof text,"%d",kmh);
+        cairo_set_source_rgb(c,1,1,1);
+        carplay_label(c,text,48,34,39,true);
+        cairo_set_source_rgb(c,.79,.82,.87);
+        carplay_label(c,assist==1?"km/h · AP":assist==2?"km/h · TACC":"km/h",48,68,assist?13:17,false);
+        cairo_destroy(c);
+        cairo_surface_destroy(surface);
+        v->speed_picture=XRenderCreatePicture(d,pix,fmt,0,NULL);
+        XFreePixmap(d,pix);
+    }
+    return (v->settings.layout_flags & ALLPLAY_WIDE) && !v->settings.open && !v->park.mode;
+}
+
+static void compose_speed(const View *v, Picture target) {
+    if (!v->speed_picture || !(v->settings.layout_flags & ALLPLAY_WIDE) ||
+        v->settings.status_page || v->settings.open || v->park.mode || v->compact) return;
+    XRenderComposite(v->d,PictOpOver,v->speed_picture,None,target,0,0,0,0,
+                     v->fit.x+6,v->fit.y+v->fit.h-106,96,90);
+}
+
 static void compose_toolbar(const View *v) {
+    compose_speed(v,v->back);
     const SettingsBar bar = v->settings.bar;
     XRenderComposite(v->d, PictOpOver, v->overlay, None, v->back,
                      0, 0, 0, 0, bar.x, bar.y, bar.w, bar.h);
@@ -328,6 +386,7 @@ static void fill_background_to(const View *v, Picture target, int x, int y, int 
 }
 
 static void compose_toolbar_to(const View *v, Picture target) {
+    compose_speed(v,target);
     const SettingsBar bar = v->settings.bar;
     XRenderComposite(v->d, PictOpOver, v->overlay, None, target,
                      0, 0, 0, 0, bar.x, bar.y, bar.w, bar.h);
@@ -341,9 +400,9 @@ static void present_video_to_target(View *v) {
     if (v->qtcar_native && !v->frame565_active && r.w == src.w && r.h == src.h) {
         // Both drawables are depth-24 TrueColor. Preserve single-pixel
         // edges and skip the filtered composite at exact native size.
-        XCopyArea(v->d, v->frame, v->win, v->gc, src.x, src.y, src.w, src.h, r.x, r.y);
+        XCopyArea(v->d, v->secondary_active ? v->secondary : v->frame, v->win, v->gc, src.x, src.y, src.w, src.h, r.x, r.y);
     } else {
-        Picture source = v->frame565_active ? v->source565 : v->source;
+        Picture source = v->frame565_active ? v->source565 : v->secondary_active ? v->source2 : v->source;
         XRenderComposite(v->d, PictOpSrc, source, None, v->target,
                          0, 0, 0, 0, r.x, r.y, r.w, r.h);
     }
@@ -546,7 +605,7 @@ static void present(View *v) {
         present_hud(v, true);
     } else {
         Rect r = v->fit;
-        Picture source = v->frame565_active ? v->source565 : v->source;
+        Picture source = v->frame565_active ? v->source565 : v->secondary_active ? v->source2 : v->source;
         XRenderComposite(v->d, PictOpSrc, source, None, v->allplay ? v->back : v->target,
                          0, 0, 0, 0, r.x, r.y, r.w, r.h);
         if (v->allplay) {
@@ -1094,6 +1153,19 @@ static void handle_pointer(View *v, int phase, Bool synthetic, int x, int y, int
 
 // Rebind the CPU image and server pixmap as a unit, only after a full frame.
 // The backing store is sized for the larger of the two layouts at startup.
+static void secondary_surface(View *v) {
+    if (v->source2) XRenderFreePicture(v->d,v->source2);
+    if (v->secondary) XFreePixmap(v->d,v->secondary);
+    v->secondary_active=false;
+    v->source2=v->secondary=None;
+    if (!v->dual_va || !v->qtcar_native || v->video.w!=WIDE) return;
+    v->secondary=XCreatePixmap(v->d,v->win,v->video.w,v->video.h,24);
+    Visual *visual=DefaultVisual(v->d,DefaultScreen(v->d));
+    v->source2=XRenderCreatePicture(v->d,v->secondary,XRenderFindVisualFormat(v->d,visual),0,NULL);
+    XRenderSetPictureFilter(v->d,v->source2,FilterBilinear,NULL,0);
+    if (v->has_transform) XRenderSetPictureTransform(v->d,v->source2,&v->source_transform);
+}
+
 static bool apply_layout(View *v, int w) {
     Display *d = v->d;
     bool changed = w != v->video.w;
@@ -1116,6 +1188,8 @@ static bool apply_layout(View *v, int w) {
         v->frame = XCreatePixmap(d, v->win, w, source_h, 24);
         v->source = XRenderCreatePicture(d, v->frame, XRenderFindVisualFormat(d, visual), 0, NULL);
         XRenderSetPictureFilter(d, v->source, FilterBilinear, NULL, 0);
+        if (v->has_transform) XRenderSetPictureTransform(d, v->source, &v->source_transform);
+        secondary_surface(v);
     }
     if (!v->qtcar_native && (changed || v->host.w != v->window.w || v->host.h != v->window.h)) {
         layout(v, (Size){v->host.w, v->host.h}, true);
@@ -1308,11 +1382,12 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                         touch(v, !!(m[0] & ALLPLAY_SECOND), phase, m[1], m[2], m[3], m[4]);
                 }
                 if (direct && v->ready && ev.xclient.message_type == direct &&
-                    (uint32_t)m[0] == v->frame) {
+                    ((uint32_t)m[0] == v->frame || (v->secondary && (uint32_t)m[0]==v->secondary))) {
                     if (m[2] != 0 && !(m[2] == 1 && v->video.w == WIDE)) break;
                     bool compact = m[2] == 1;
                     bool area_changed = compact != v->compact;
                     status_page(v, false, area_changed);
+                    v->secondary_active = (uint32_t)m[0]==v->secondary;
                     v->frame565_active = false;
                     v->direct_video = true;
                     v->decoder = CARPLAY_DECODE_HARDWARE; // Direct pixmaps require a VAAPI frame.
@@ -1356,6 +1431,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
             request(v,v->settings.restore_width == 1 ? ALLPLAY_PROFILE_RIGHT : ALLPLAY_PROFILE_FULL);
             v->settings.restore_width = 0;
         }
+        if (refresh_speed(v,monotonic_ms()) && !statusChanged && !refreshed) present(v);
         if (refreshed || (v->mapped && statusChanged) || (v->settings.open && v->settings_scrolled)) {
             // A refreshed list may place a different phone under the finger.
             if (refreshed && v->settings_action >= SETTINGS_PRIMARY) v->settings_action = SETTINGS_NONE;
@@ -1364,6 +1440,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
         }
         v->settings_scrolled = false;
         int timeout = v->settings.open ? 250 : v->settings.drive>=0 ? 500 : -1;
+        if (v->show_speed && (timeout<0 || timeout>150)) timeout=150;
         if (v->restore_row_at) {
             const int64_t remaining = v->restore_row_at - monotonic_ms();
             if (remaining <= 0) {
@@ -1506,6 +1583,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 return 1;
             }
         }
+        v->secondary_active=false;
         v->frame565_active = v->pixels_565 && !incoming_status && !color_frame;
         if (v->frame565_active) {
             int fw = incoming_compact && v->compact_pipe ? NARROW : incoming_width;
@@ -1577,6 +1655,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
             // Older receivers ignore this line and continue sending raw frames.
             XSync(d, False);
             printf("surface %lu %lu\n", v->win, v->frame);
+            if (v->secondary) printf("surface2 %lu %lu\n", v->win, v->secondary);
             if (first && raw_timing) puts("timing 1 0");
         }
     }
@@ -1736,6 +1815,12 @@ int main(int argc, char **argv) {
     XRenderPictFormat *fmt = XRenderFindVisualFormat(d, visual);
     if (!fmt) { fprintf(stderr, "No XRender format for this visual\n"); return 1; }
     v.source = XRenderCreatePicture(d, v.frame, fmt, 0, NULL);
+    const char *dual=getenv("ALLPLAY_VA_DOUBLE");
+    const char *speed=getenv("ALLPLAY_SPEED");
+    v.show_speed=v.qtcar_native && speed && !strcmp(speed,"1");
+    v.speed_value=-1;
+    v.dual_va=dual && !strcmp(dual,"1");
+    secondary_surface(&v);
     v.target = XRenderCreatePicture(d, v.win, fmt, 0, NULL);
     XRenderSetPictureFilter(d, v.source, FilterBilinear, NULL, 0);
     if (v.pixels_565) {
@@ -1827,6 +1912,9 @@ int main(int argc, char **argv) {
     XRenderFreePicture(d, v.source);
     // Pictures associated with a window are freed when that window is destroyed.
     if (v.win) XRenderFreePicture(d, v.target);
+    if (v.speed_picture) XRenderFreePicture(d,v.speed_picture);
+    v.dual_va=false;
+    secondary_surface(&v);
     XFreePixmap(d, v.frame);
     XFreeGC(d, v.gc);
     if (v.win) XDestroyWindow(d, v.win);

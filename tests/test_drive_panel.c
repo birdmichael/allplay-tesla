@@ -165,6 +165,9 @@ int main(void) {
     strcpy(s.live.cards.title,"音乐标题示例");
     strcpy(s.live.cards.artist,"演出者示例");
     s.live.music=DRIVE_MUSIC_PLAYING;
+    s.live.cards.duration_ms=210000;
+    s.live.cards.elapsed_ms=75000;
+    s.live.cards.playback=1;
     render(&s,"navigation");
     s.live.music=DRIVE_MUSIC_HELD;
     render(&s,"native-media");

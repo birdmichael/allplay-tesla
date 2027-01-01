@@ -117,6 +117,7 @@ void VehicleInputs::clear() {
     status = {};
     fields = 0;
     requested = sampled = statusRequested = {};
+    speed = {};
     night = -1;
     mediaDown = voiceDown = false;
 }
@@ -158,11 +159,19 @@ void VehicleInputs::poll(core::airplay::Receiver &rx, bool nativeKeys) {
     if (nativeKeys && parkRequested && permit && player->allowed() && player->state().active)
         nativeKeys = false;
     link.request(current, wantFix, rx.sessionActive(), requestedFields, prompt.active(),
-                 wantMotion || parkRequested, phone.load(), nativeKeys);
+                 wantMotion || parkRequested || showSpeed, phone.load(), nativeKeys);
     VehicleMessage message;
     for (int i = 0; i < 32 && link.receive(message); ++i) {
         if (message.kind == VehicleMessage::State) {
             const auto &state = message.state;
+            if (showSpeed) {
+                const auto &m = state.motion;
+                speed = {};
+                if (current && link.ready() && m.sampleMs && m.gear && m.gear!='R' &&
+                    std::isfinite(m.speedMps) && m.speedMps>=0 && m.speedMps<=111.12 &&
+                    (m.gear!='P' || m.speedMps==0))
+                    speed = {int64_t(m.sampleMs), int(std::lround(m.speedMps * 3.6)), 0};
+            }
             if (parkRequested && link.ready()) observePark(state.motion);
             if (state.rightHandDrive == 0 || state.rightHandDrive == 1)
                 rhd = state.rightHandDrive != 0;

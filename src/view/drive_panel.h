@@ -267,7 +267,20 @@ static void playback(Panel *p,int y) {
             }
             panel_text(c,d->title,x,y-15,p->right-x-327,24,INK);
             char caption[180];
-            snprintf(caption,sizeof caption,"%s%s%s",status,d->artist[0]?" · ":"",d->artist);
+            if (d->duration_ms && (s->live.music==DRIVE_MUSIC_PLAYING || s->live.music==DRIVE_MUSIC_IDLE)) {
+                unsigned pos=d->elapsed_ms/1000, total=d->duration_ms/1000;
+                snprintf(caption,sizeof caption,"%s%u:%02u / %u:%02u%s%s",
+                         d->playback==2?"已暂停 · ":"",pos/60,pos%60,total/60,total%60,
+                         d->artist[0]?" · ":"",d->artist);
+                double width = p->right-x-327;
+                if (width>0) {
+                    color(c,SECONDARY);
+                    cairo_rectangle(c,x,y+39,width,2); cairo_fill(c);
+                    color(c,INK);
+                    cairo_rectangle(c,x,y+39,width*(d->elapsed_ms>=d->duration_ms ? 1. : (double)d->elapsed_ms/d->duration_ms),2);
+                    cairo_fill(c);
+                }
+            } else snprintf(caption,sizeof caption,"%s%s%s",status,d->artist[0]?" · ":"",d->artist);
             panel_text(c,caption,x,y+18,p->right-x-327,19,SECONDARY);
         } else {
             panel_icon(c,x+25,y,PANEL_SOUND,playing?INK:MUTED);

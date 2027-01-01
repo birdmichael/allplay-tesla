@@ -106,7 +106,8 @@ struct NativeVideo::State {
     VADisplay va = nullptr;
     Atom notify = None;
     Window window = None;
-    Pixmap pixmap = None;
+    Pixmap pixmap = None, secondary = None;
+    bool alternate = false;
     // A replacement X client can get the exact XID of the previous viewer.
     // Only the first binding may target the viewer drawable directly.
     bool firstBinding = true;
@@ -273,7 +274,8 @@ void NativeVideo::detach() {
     state->raw = false;
     state->capable = state->tryDri = false;
     state->window = None;
-    state->pixmap = None;
+    state->pixmap = state->secondary = None;
+    state->alternate = false;
     state->reported = false;
     state->releaseBacking();
 }
@@ -313,6 +315,19 @@ bool NativeVideo::attach(unsigned long window, unsigned long pixmap) {
     s.firstBinding = false;
     s.window = window;
     s.pixmap = pixmap;
+    return true;
+}
+
+bool NativeVideo::attachSecondary(unsigned long window, unsigned long pixmap) {
+    auto &s = *state;
+    Window root;
+    int x,y;
+    unsigned w,h,border,depth;
+    if (!s.pixmap || !window || window!=s.window || !pixmap || pixmap==s.pixmap ||
+        !XGetGeometry(s.x,pixmap,&root,&x,&y,&w,&h,&border,&depth) ||
+        root!=s.root || w!=unsigned(s.width) || h!=unsigned(s.height) || depth!=24) return false;
+    s.secondary=pixmap;
+    s.alternate=false;
     return true;
 }
 
@@ -470,7 +485,14 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
             s.reported = false;
         }
     }
+    Pixmap destination = s.pixmap;
     if (synced && !drew) {
+        // Keep DRI3 untouched. Alternate only after VA has a private target.
+        if (s.secondary && s.ensureBacking(s.root)) {
+            s.viewerTarget = false;
+            if (s.alternate) destination = s.secondary;
+            s.alternate = !s.alternate;
+        }
         s.releaseDri();
         auto put = [&]() -> VAStatus {
             if (!s.viewerTarget && !s.ensureBacking(s.root)) return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -488,7 +510,7 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
             status = put();
         }
         if (status == VA_STATUS_SUCCESS && !s.viewerTarget)
-            XCopyArea(s.x, s.backing, s.pixmap, s.copy, 0, 0, width, height, 0, 0);
+            XCopyArea(s.x, s.backing, destination, s.copy, 0, 0, width, height, 0, 0);
     }
     if (timings) timings->vaPutUs = elapsedUs();
     // Finish the pixmap update before the other client's XRenderComposite.
@@ -500,7 +522,7 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
     msg.window = s.window;
     msg.message_type = s.notify;
     msg.format = 32;
-    msg.data.l[0] = long(s.pixmap);
+    msg.data.l[0] = long(destination);
     msg.data.l[1] = fresh;
     msg.data.l[2] = split;
     msg.data.l[3] = CARPLAY_DIRECT_CLOCK | codec;
