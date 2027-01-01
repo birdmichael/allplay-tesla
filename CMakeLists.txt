@@ -35,7 +35,7 @@ pkg_check_modules(XCB REQUIRED IMPORTED_TARGET xcb)
 pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
 
 set(ALLPLAY_QTCAR_PROFILE "default" CACHE STRING "QtCar host profile")
-set_property(CACHE ALLPLAY_QTCAR_PROFILE PROPERTY STRINGS default 2026.2.11 2026.2.11-full)
+set_property(CACHE ALLPLAY_QTCAR_PROFILE PROPERTY STRINGS default 2026.2.11 2026.2.11-full atom-2026.26.200.11-full)
 set(ALLPLAY_UI_PROFILE_DIR "${CMAKE_CURRENT_LIST_DIR}/cmake")
 set(ALLPLAY_HOSTED OFF)
 set(ALLPLAY_QTCAR_2026_2_11 OFF)
@@ -59,7 +59,14 @@ elseif(ALLPLAY_QTCAR_PROFILE STREQUAL "2026.2.11-full")
     install(FILES "${ALLPLAY_UI_PROFILE_DIR}/qtcar.buildids"
                   "${ALLPLAY_UI_PROFILE_DIR}/qtcar.layout"
                   "${ALLPLAY_UI_PROFILE_DIR}/qtcar.appbox" DESTINATION compatibility/2026.2.11)
-elseif(ALLPLAY_QTCAR_PROFILE STREQUAL "default")
+elseif(ALLPLAY_QTCAR_PROFILE STREQUAL "default" OR ALLPLAY_QTCAR_PROFILE STREQUAL "atom-2026.26.200.11-full")
+    if(ALLPLAY_QTCAR_PROFILE STREQUAL "atom-2026.26.200.11-full")
+        # Same QtCar ABI as default, but a distinct, versioned install contract.
+        install(FILES "${ALLPLAY_UI_PROFILE_DIR}/qtcar.buildids"
+                      "${ALLPLAY_UI_PROFILE_DIR}/qtcar.layout"
+                      "${ALLPLAY_UI_PROFILE_DIR}/qtcar.appbox"
+                DESTINATION compatibility/2026.26.200.11)
+    endif()
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/AppBoxOffsets.cmake")
     install(PROGRAMS "${CMAKE_CURRENT_LIST_DIR}/special/legacy/restart_media.sh"
                      "${CMAKE_CURRENT_LIST_DIR}/special/legacy/bsa-dg-overlay.sh" DESTINATION .)

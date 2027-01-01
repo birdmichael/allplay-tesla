@@ -1,4 +1,9 @@
 #include "microphone.h"
+#ifdef ALLPLAY_ATOM_VOICE
+#include "atom_voice.h"
+#include <cstdlib>
+#include <cstring>
+#endif
 
 #include <alsa/asoundlib.h>
 #include <atomic>
@@ -13,7 +18,13 @@ using Clock = std::chrono::steady_clock;
 class Microphone final : public core::IAudioInput {
     snd_pcm_t* pcm = nullptr;
 
+#ifdef ALLPLAY_ATOM_VOICE
+    std::unique_ptr<allplay::AtomVoice> voice;
+#endif
     void close() {
+#ifdef ALLPLAY_ATOM_VOICE
+        voice.reset();
+#endif
         if (!pcm) return;
         snd_pcm_drop(pcm);
         snd_pcm_close(pcm);
@@ -59,6 +70,13 @@ public:
         if (rc < 0) return fail("query rate", rc);
         if (actual != static_cast<unsigned>(rate) || direction != 0) return fail("rate", -EINVAL);
         // Short, nonblocking reads may be below the default start threshold.
+#ifdef ALLPLAY_ATOM_VOICE
+        const char *mode=std::getenv("ALLPLAY_ATOM_AEC");
+        if (rate==48000 && mode && !std::strcmp(mode,"1")) {
+            try { voice=std::make_unique<allplay::AtomVoice>(); }
+            catch (...) { voice.reset(); }
+        }
+#endif
         rc = snd_pcm_start(pcm);
         if (rc < 0) return fail("start", rc);
         std::fprintf(stderr, "Microphone source=%s\n", device);
@@ -71,7 +89,15 @@ public:
         size_t offset = 0;
         const auto deadline = Clock::now() + 500ms;
         while (!stop.load()) {
-            if (offset == count) return true;
+            if (offset == count) {
+#ifdef ALLPLAY_ATOM_VOICE
+                if (voice && !voice->clean(samples,count)) {
+                    std::fputs("Atom AEC bypassed for this capture\n",stderr);
+                    voice.reset();
+                }
+#endif
+                return true;
+            }
             if (Clock::now() >= deadline) return fail("read", -ETIMEDOUT);
             auto rc = snd_pcm_readi(pcm, samples + offset, count - offset);
             if (rc > 0) {

@@ -32,6 +32,7 @@ private:
     uint32_t timestamp_ = 0, packets_ = 0;
     MakeAudioInput make_ = nullptr;
     std::vector<uint8_t> key_;
+    bool retryVoice_ = false;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> running_{false};
     std::thread worker_;

@@ -1,4 +1,7 @@
 #include "audio_output.h"
+#ifdef ALLPLAY_ATOM_VOICE
+#include "atom_voice.h"
+#endif
 #include "park_audio.h"
 #include "media_route.h"
 #include "music_onset.h"
@@ -170,6 +173,10 @@ public:
             }
             auto rc = snd_pcm_writei(handle, block.data() + offset, (block.size() - offset) / channels);
             if (rc > 0) {
+#ifdef ALLPLAY_ATOM_VOICE
+                if (channels==2 && active->route)
+                    allplay::AtomVoice::played(block.data()+offset,size_t(rc));
+#endif
                 offset += size_t(rc) * channels;
                 prepared = false;
                 continue;
@@ -204,7 +211,7 @@ class Player {
     std::condition_variable ready;
     std::atomic<bool> stopping{false};
     std::thread worker;
-    uint64_t dropped = 0;
+    uint64_t dropped = 0, overflow = 0, policyDrop = 0, routeDrop = 0, unknownDrop = 0;
     bool music = false;
     MusicOnset onset;
     MusicBuffer buffer; // protected by mutex
@@ -273,6 +280,7 @@ class Player {
                     buffer.reset();
                     if (mainMusic()) sink->route->endMusic(stream.exchange(0));
                     dropped += queued / queueChannels;
+                    policyDrop += queued / queueChannels;
                     queue.clear();
                     queued = 0;
                     prebuffer = true;
@@ -375,6 +383,8 @@ class Player {
                 // disarmed across new streams until explicit audio repair.
                 std::unique_lock<std::mutex> lock(mutex);
                 dropped += frames;
+                auto &discard = unavailable ? unknownDrop : routeDrop;
+                discard += frames;
                 buffer.reset();
                 const auto canRetryStart = [&] {
                     return retryStart && !pendingStart && blockStream && blockStream == stream.load() &&
@@ -384,6 +394,7 @@ class Player {
                 if ((transient || unavailable || canRetryStart()) && !pendingStart) {
                     // PCM is already closed. Discard stale data now, keep new
                     // arrivals and retry once through the full acquire checks.
+                    discard += queued / queueChannels;
                     dropped += queued / queueChannels;
                     queue.clear();
                     queued = 0;
@@ -395,6 +406,7 @@ class Player {
                 }
                 ready.wait_for(lock, 1s, [&]{ return stopping.load() || pendingStart; });
                 if (!pendingStart) {
+                    discard += queued / queueChannels;
                     dropped += queued / queueChannels;
                     queue.clear();
                     queued = 0;
@@ -445,6 +457,10 @@ class Player {
         }
         pcm.close();
         std::lock_guard<std::mutex> lock(mutex);
+        if (buffered)
+            std::fprintf(stderr, "Music discard frames overflow=%llu settings_or_resume=%llu route=%llu player_unknown=%llu mono_ms=%lld\n",
+                        (unsigned long long)overflow,(unsigned long long)policyDrop,
+                        (unsigned long long)routeDrop,(unsigned long long)unknownDrop,(long long)audioNowMs());
         std::fprintf(stderr, "playback stopped device=%s frames_written=%llu dropped=%llu underruns=%u\n",
                      sink->name.c_str(), (unsigned long long)written, (unsigned long long)dropped, pcm.underruns);
     }
@@ -485,6 +501,7 @@ public:
                 }
                 if (action == MusicOnset::Action::play) {
                     // Discard any buffered tail from before the phone resumed.
+                    policyDrop += queued / queueChannels;
                     dropped += queued / queueChannels;
                     queue.clear();
                     queued = 0;
@@ -503,6 +520,7 @@ public:
             extended += change.extended;
         }
         while (!queue.empty() && queued + block.size() > limit) {
+            overflow += queue.front().size() / queueChannels;
             dropped += queue.front().size() / queueChannels;
             queued -= queue.front().size();
             queue.pop_front();
@@ -522,6 +540,7 @@ public:
         worker.join();
         queue.clear();
         queued = dropped = missing = extended = 0;
+        overflow = policyDrop = routeDrop = unknownDrop = 0;
         buffer.reset();
     }
 };

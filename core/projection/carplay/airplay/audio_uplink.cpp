@@ -72,6 +72,8 @@ std::unique_ptr<AudioUplink> AudioUplink::prepare(
     result->rate_ = rate;
     result->samples_ = static_cast<int>(samples);
     result->opus_ = opus;
+    const char *retry = std::getenv("ALLPLAY_VOICE_RECOVERY");
+    result->retryVoice_ = retry && !std::strcmp(retry,"1") && role!="telephony";
     result->make_ = make;
     result->key_ = crypto::hkdfSha512(secret, "DataStream-Salt" + std::to_string(id),
                                       "DataStream-Input-Encryption-Key", 32);
@@ -137,13 +139,31 @@ void AudioUplink::run() {
     const auto initialPackets = packets_;
     int peak = 0;
     unsigned sendFailures = 0;
+    // A short overlap with the factory input route can make the first
+    // open fail. Only retry an explicitly requested non-call capture.
     auto source = make_();
-    if (stopping_ || !source || !source->open(captureRate)) return;
+    unsigned retries = retryVoice_ ? 2 : 0;
+    auto reopen = [&] {
+        while (retries && !stopping_) {
+            --retries;
+            source.reset();
+            for (int i=0; i<6 && !stopping_; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (!stopping_ && (source=make_()) && source->open(captureRate)) return true;
+        }
+        return false;
+    };
+    if (stopping_ || ((!source || !source->open(captureRate)) && !reopen())) return;
     LOG_INFO("Microphone opened codec=%s rate=%d spf=%d capture=%d",
              opus_ ? "Opus" : "LPCM", rate_, samples_, captureRate);
     auto next = Clock::now();
     while (!stopping_) {
-        if (!source->read(pcm.data(), pcm.size(), stopping_) || stopping_) break;
+        if (!source->read(pcm.data(), pcm.size(), stopping_)) {
+            if (!reopen()) break;
+            next = Clock::now();
+            continue;
+        }
+        if (stopping_) break;
         int bytes = frameSize * 2;
         if (encoder) {
             bytes = opus_encode(encoder.get(), pcm.data(), frameSize, payload.data(), 1275);

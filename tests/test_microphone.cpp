@@ -57,7 +57,13 @@ int exercise(const std::string& dir, char* phone, char* video) {
     cfg.enableAvahi = false;
     cfg.video = &output;
     cfg.audio = &output;
-    cfg.makeInput = makeMicrophone;
+    // Simulate the previous speech owner releasing the microphone late.
+    static std::atomic<unsigned> attempts{0};
+    static const bool retry = std::getenv("TEST_MIC_RETRY") != nullptr;
+    cfg.makeInput = []() -> std::unique_ptr<core::IAudioInput> {
+        if (retry && attempts.fetch_add(1)==0) return {};
+        return makeMicrophone();
+    };
     core::airplay::Receiver receiver;
     std::string error;
     if (!receiver.start(cfg, allplay::posix::makePlatformServices(), &error)) {
@@ -73,6 +79,7 @@ int exercise(const std::string& dir, char* phone, char* video) {
     if (posix_spawn(&pid, phone, nullptr, nullptr, command.data(), environ)) return 1;
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return 1;
+    if (retry && attempts.load()<2) return 1;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
 }
 } // namespace
