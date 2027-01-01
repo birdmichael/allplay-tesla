@@ -265,6 +265,25 @@ void transport(const VehicleState &state) {
 } // namespace
 
 int main() {
+    Model m;
+    auto motion = [&] {
+        auto v = sampleVehicle(m, false, utc, 0, nullptr, true).motion;
+        v.sampleMs = 100;
+        return v;
+    };
+    m.values["VAPI_parkBrakeApplied"] = 1;
+    m.values["VAPI_isCharging"] = 1;
+    CHECK(!motion().freshPark(100));
+    m.values["VAPI_vehicleSpeed"] = 0.5;
+    CHECK(!motion().freshPark(100));
+    m.values["VAPI_shiftState"] = 1;
+    CHECK(!motion().freshPark(100));
+    m.values["VAPI_vehicleSpeed"] = 0;
+    CHECK(motion().freshPark(350) && !motion().freshPark(351) && !motion().freshPark(99));
+    for (int gear : {0, 2, 3, 4, 5}) {
+        m.values["VAPI_shiftState"] = gear;
+        CHECK(!motion().freshPark(100));
+    }
     diagnostics();
     connectionErrors();
     transport(sampling());

@@ -1479,6 +1479,42 @@ int main() {
         s.warnings = 0;
         s.gear = Gear::Drive;
         CHECK(p.update(s, ALLPLAY_ON_CONNECT, 4) == Action::Idle);
+        // The assumed gear cannot bypass any other foreground gate.
+        for (int mode = 0; mode < 8; ++mode) {
+            auto t = parked();
+            t.connected = true;
+            t.active = false;
+            t.screen = ScreenState::Ready;
+            t.gear = mode == 5 ? Gear::Drive : mode == 6 ? Gear::Reverse : Gear::Unknown;
+            t.gearRead.path = mode == 7 ? GearPath::UnmappedCode : GearPath::ValidityRejected;
+            std::optional<double> speed;
+            if (mode == 0) speed = 0;
+            if (mode == 2) speed = 0.5;
+            t.observeLayoutStop(mode != 3, speed, mode != 4);
+            const bool stopped = mode < 2;
+            LayoutPolicy lp;
+            CHECK(lp.update(t, ALLPLAY_ON_CONNECT, 0) == (stopped ? Action::Select : Action::Idle));
+            t.warnings = driver_alerts::ForwardCollision;
+            CHECK(lp.update(t, ALLPLAY_ON_CONNECT, 1) == Action::Idle);
+            t.active = true;
+            lp.update(t, ALLPLAY_PROFILE_FULL, 2);
+            CHECK(lp.pendingProfileLayout() == Layout::Full);
+            t.warnings = 0;
+            lp.update(t, 0, 3);
+            CHECK(lp.pendingProfileLayout() == (stopped ? Layout::Off : Layout::Full));
+            CHECK((lp.savedLayout() == Layout::Full) == stopped);
+            if (stopped) {
+                LayoutPolicy reversing;
+                auto r = t;
+                r.gear = Gear::Reverse;
+                r.assumedPark = r.stationaryLayout = false;
+                reversing.update(r, 0, 0);
+                reversing.update(t, 0, 1);
+                CHECK(!(reversing.flags(t) & ALLPLAY_CAN_EXPAND));
+                t.active = false;
+                CHECK(reversing.update(t, ALLPLAY_ON_CONNECT, 2) == Action::Idle);
+            }
+        }
         // Bug #3: Profile width received while in Drive is retained until Park + settled + active.
         LayoutPolicy dp;
         auto ds = parked();

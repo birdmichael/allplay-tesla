@@ -71,7 +71,8 @@ func value(key string) string {
 var zeroSpeedPattern = regexp.MustCompile(`^"0(\.0+)?"$`)
 
 func invalidValue(v string) bool {
-	return v == "" || v == "<invalid>" || v == `"<invalid>"`
+	// Empty output also represents a failed or timed-out command.
+	return v == "<invalid>" || v == `"<invalid>"`
 }
 
 func isParked(speed, gear, parkBrake string) bool {

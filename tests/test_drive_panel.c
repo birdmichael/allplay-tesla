@@ -328,6 +328,12 @@ int main(void) {
     settings_activate(&width_panel,SETTINGS_WIDTH+2);
     assert(width_panel.restore_width==2 && width_panel.pending_width_request==0 && width_panel.notice!=NULL);
     width_panel.restore_width_sent=2;
+    settings_activate(&width_panel,SETTINGS_WIDTH+1); // already split, cancel deferred full
+    assert(!width_panel.restore_width && !width_panel.restore_width_sent);
+    assert(width_panel.pending_width_request==ALLPLAY_PROFILE_CANCEL);
+    width_panel.pending_width_request=0;
+    settings_activate(&width_panel,SETTINGS_WIDTH+2);
+    width_panel.restore_width_sent=2;
     settings_activate(&width_panel,SETTINGS_WIDTH);
     assert(!width_panel.restore_width && !width_panel.restore_width_sent);
     assert(width_panel.pending_width_request==ALLPLAY_PROFILE_CANCEL);

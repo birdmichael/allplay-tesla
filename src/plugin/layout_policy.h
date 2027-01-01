@@ -31,7 +31,7 @@ struct GearReadInfo {
 
 struct WindowState {
     Gear gear = Gear::Unknown;
-    bool assumedPark = false; // Missing gear data may allow layout, never a shift.
+    bool assumedPark = false; // A layout inference never confirms a shift.
     ScreenState screen = ScreenState::Unknown;
     bool connected = false;
     bool active = false, otherApp = false, covered = false;
@@ -40,6 +40,20 @@ struct WindowState {
     bool settled = true;    // QtCar has finished opening/resizing the active app
     driver_alerts::Mask warnings = 0;
     GearReadInfo gearRead;
+
+    // UI only. Never feed this inference to vehicle motion, video or maintenance.
+    bool stationaryLayout = false;
+    void observeLayoutStop(bool brake, std::optional<double> speed, bool charging) {
+        if (gear != Gear::Unknown || !brake ||
+            (gearRead.path != GearPath::ValidityRejected && gearRead.path != GearPath::InvalidVariant))
+            return;
+        if (speed ? *speed != 0 : !charging) return;
+        gear = Gear::Park;
+        assumedPark = stationaryLayout = true;
+    }
+    bool parkedForLayout() const {
+        return gear == Gear::Park && (!assumedPark || stationaryLayout);
+    }
 
     bool parkAssist() const { return warnings & driver_alerts::ParkAssist; }
     bool driverAlert() const { return warnings & ~driver_alerts::ParkAssist; }
@@ -351,7 +365,7 @@ public:
         // may never dismiss a warning or displace another app.
         if (request == ALLPLAY_ON_CONNECT) {
             if (!s.connected || s.screen != ScreenState::Ready || !s.allowed || s.otherApp ||
-                s.covered || s.needsCluster() || s.gear != Gear::Park || s.assumedPark ||
+                s.covered || s.needsCluster() || !s.parkedForLayout() ||
                 camera || reversing || !canShowRight(s)) return Action::Idle;
             return !s.active && !wake.pending ? Action::Select : Action::Idle;
         }
@@ -365,7 +379,7 @@ public:
                 pendingProfile = Layout::Off;
             } else if (s.connected && s.screen == ScreenState::Ready && s.allowed &&
                        !s.otherApp && !s.covered && !s.needsCluster() &&
-                       s.gear == Gear::Park && !s.assumedPark && !camera && !reversing &&
+                       s.parkedForLayout() && !camera && !reversing &&
                        canShowRight(s) && s.active && s.settled) {
                 const Layout target = pendingProfile;
                 pendingProfile = Layout::Off;
@@ -399,7 +413,7 @@ public:
         if (!reversing && mustHide) {
             if (!camera) interrupted(s, now);
             reversing = true;
-        } else if (reversing && !mustHide && s.gear != Gear::Unknown) {
+        } else if (reversing && !mustHide && !s.assumedPark && s.gear != Gear::Unknown) {
             reversing = false;
             if (!camera) resetTimers(now);
         }

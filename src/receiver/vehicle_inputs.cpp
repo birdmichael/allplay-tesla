@@ -88,18 +88,22 @@ void VehicleInputs::revokePark() {
 
 void VehicleInputs::observePark(const VehicleMotion& m) {
     const auto now = clockMs();
-    if (!m.sampleMs || m.gear != 'P' || m.speedMps != 0 ||
-        m.sampleMs > now || now - m.sampleMs > 250) {
+    if (!m.freshPark(now)) {
         revokePark();
         return;
     }
     // Require distinct fresh samples to enter. One bad reading revokes
     // immediately. Deadlines use the sender's timestamp, never dequeue time.
+    constexpr uint64_t validityMs = 425;
+    if (permit && m.sampleMs < permit - validityMs) {
+        revokePark();
+        return;
+    }
     if ((permit && now >= permit) || m.sampleMs < parkedSince) revokePark();
-    if (!parkedSince || (!permit && m.sampleMs - parkedSince > 425)) parkedSince = m.sampleMs;
+    if (!parkedSince || (!permit && m.sampleMs - parkedSince > validityMs)) parkedSince = m.sampleMs;
     if (m.sampleMs - parkedSince < 75) return;
     if (!permit) std::fputs("[ParkVideo] vehicle_allowed=1 park=1 speed_zero=1\n", stderr);
-    permit = m.sampleMs + 425;
+    permit = m.sampleMs + validityMs;
     player->permitUntil(permit);
 }
 

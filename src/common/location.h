@@ -28,6 +28,11 @@ struct VehicleMotion {
     double speedMps = LocationFix::missing;
     uint64_t sampleMs = 0; // monotonic clock on the shared Linux host
     char gear = 0;
+
+    bool freshPark(uint64_t now) const {
+        return sampleMs && sampleMs <= now && now - sampleMs <= 250 &&
+               gear == 'P' && speedMps == 0;
+    }
 };
 using MotionBatch = std::vector<VehicleMotion>;
 using MotionSource = std::function<bool(MotionBatch&)>;

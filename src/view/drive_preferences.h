@@ -431,6 +431,8 @@ static void drive_action(AllPlaySettings *s, SettingsAction action) {
                 s->notice = "窗口记忆已保存并切换为分屏";
                 s->notice_until = now_ms() + 3500;
             } else if ((p->width == 2) == wide) {
+                // A previous width may still be waiting for Park in QtCar.
+                s->pending_width_request = ALLPLAY_PROFILE_CANCEL;
                 s->notice = "窗口记忆已保存";
                 s->notice_until = now_ms() + 3500;
             } else {

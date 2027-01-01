@@ -1463,7 +1463,13 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
         }
         const bool refreshed = v->mapped && v->settings.open && settings_refresh(&v->settings);
         const bool foreground = v->mapped && !(v->settings.layout_flags & ALLPLAY_BACKGROUND);
+        const int previousProfile = v->settings.profile;
         bool statusChanged = drive_tick(&v->settings, !foreground || v->settings.open || v->park.mode);
+        // The host can remain connected across a phone switch. Cancel the
+        // outgoing profile even if the incoming phone follows global sizing.
+        if (previousProfile && previousProfile != v->settings.profile &&
+            v->qtcar_native && v->request_atom)
+            request(v, ALLPLAY_PROFILE_CANCEL);
         if (v->settings.launch) {
             if (v->qtcar_native && !foreground && v->settings.live.stage==2)
                 request(v, ALLPLAY_ON_CONNECT);

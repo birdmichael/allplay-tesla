@@ -19,7 +19,9 @@ struct Model {
     double number(const char *name, const char **issue = nullptr) const {
         bool ok = false;
         const auto value = readQtCarValue(name, issue);
-        const double n = value.toDouble(&ok);
+        // A null numeric or a boolean must not turn into zero speed or P.
+        const double n = value.isNull() || value.type() == QVariant::Bool
+                         ? LocationFix::missing : value.toDouble(&ok);
         if (!ok && issue && !*issue) *issue = value.isValid() ? "not_numeric" : "invalid";
         return ok ? n : LocationFix::missing;
     }

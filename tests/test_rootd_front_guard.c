@@ -9,7 +9,7 @@
 // the car. Neither helper may run on the test host.
 static const char *mode = "\"false\"\n", *power = "BT power=off\n";
 static const char *btd = "down\n", *attach = "down\n", *client = "down\n";
-static const char *gear = "\"P\"\n", *speed = "\"0.00\"\n";
+static const char *gear = "\"P\"\n", *speed = "\"0.00\"\n", *brake = "\"false\"\n";
 static int power_status;
 
 int __wrap_open(const char *path, int flags, ...) {
@@ -39,7 +39,7 @@ int __wrap_execl(const char *path, const char *arg0, ...) {
     bool lv = !strcmp(program, "/usr/local/bin/lv");
     if (lv) {
         assert(!strcmp(arg, "GUI_serviceMode") || !strcmp(arg, "VAPI_vehicleSpeed") ||
-               !strcmp(arg, "VAPI_shiftState"));
+               !strcmp(arg, "VAPI_shiftState") || !strcmp(arg, "VAPI_parkBrakeApplied"));
         assert(!strcmp(va_arg(args, const char *), "1"));
     } else {
         assert(!strcmp(program, "/usr/bin/bt-power") && !strcmp(arg, "state"));
@@ -47,7 +47,8 @@ int __wrap_execl(const char *path, const char *arg0, ...) {
     assert(va_arg(args, const char *) == NULL);
     va_end(args);
     const char *result = !lv ? power : !strcmp(arg, "VAPI_vehicleSpeed") ? speed :
-                         !strcmp(arg, "VAPI_shiftState") ? gear : mode;
+                         !strcmp(arg, "VAPI_shiftState") ? gear :
+                         !strcmp(arg, "VAPI_parkBrakeApplied") ? brake : mode;
     assert(write(STDOUT_FILENO, result, strlen(result)) == (ssize_t)strlen(result));
     _exit(lv ? 0 : power_status);
 }
@@ -63,6 +64,18 @@ static void check_park_reasons(void) {
     assert(!strcmp(rootd_front_park_blocker(), "speed-read-failed"));
     speed = "\"0.001\"\n";
     assert(!strcmp(rootd_front_park_blocker(), "zero-speed-not-confirmed"));
+    // An applied brake cannot replace an explicit P and exact zero.
+    gear = "\"<invalid>\"\n";
+    brake = "\"true\"\n";
+    speed = "\"0.5\"\n";
+    assert(!rootd_front_parked());
+    speed = "\"0.00\"\n";
+    assert(!rootd_front_parked());
+    speed = "\"<invalid>\"\n";
+    assert(!rootd_front_parked());
+    brake = "\"false\"\n";
+    speed = "\"0.00\"\n";
+    gear = "\"P\"\n";
 }
 
 static void check_power_loss(void) {

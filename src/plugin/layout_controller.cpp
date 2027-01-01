@@ -140,7 +140,7 @@ Gear currentGear(GearReadInfo &info) {
     const QVariant shift = reinterpret_cast<const ShiftView *>(&VAPI_shiftState)->variant();
     info = {GearPath::Mapped, shift.userType(), shift.isNull()};
     bool ok = false;
-    const int value = shift.toInt(&ok);
+    const int value = shift.isNull() || shift.userType() == qMetaTypeId<bool>() ? 0 : shift.toInt(&ok);
     if (!ok) {
         info.path = shift.isValid() ? GearPath::ConversionFailed : GearPath::InvalidVariant;
         return Gear::Unknown;
@@ -715,18 +715,19 @@ class LayoutController final : public QObject {
         s.wide = contentSize().width() > 1180;
         s.presented = presented;
         s.gear = currentGear(s.gearRead);
-        // A remote-debug host can have no valid gear report. Treat unknown as
-        // Park only for the active, allowed app, and only when no earlier
-        // blocker (reversing, camera, overlay or permission) has fired.
-        // Parking assist and driver alerts are still checked afterwards.
-        if (s.gear == Gear::Unknown && s.active && s.allowed) {
-            ExpandBlock firstBlock;
-            policy.flags(s, &firstBlock);
-            if (firstBlock == ExpandBlock::GearUnknown) {
-                s.gear = Gear::Park;
-                s.assumedPark = true;
-            }
+#ifndef ALLPLAY_QTCAR_2026_2_11
+        // On Atom 200.11 both fields may be invalid while charging. Only
+        // accept an unavailable speed from a known provider, never a bad type.
+        if (s.gear == Gear::Unknown && s.allowed && updateFlag("VAPI_parkBrakeApplied") == 1) {
+            const char *issue = nullptr;
+            const auto speed = readQtCarValue("VAPI_vehicleSpeed", &issue);
+            if (!issue && !speed.isValid())
+                s.observeLayoutStop(true, std::nullopt, updateFlag("VAPI_isCharging") == 1);
+            else if (!speed.isNull() && (speed.type() == QVariant::Double ||
+                     speed.type() == QVariant::Int || speed.type() == QVariant::UInt))
+                s.observeLayoutStop(true, speed.toDouble(), false);
         }
+#endif
         return s;
     }
 
@@ -1037,7 +1038,7 @@ class LayoutController final : public QObject {
     // Never write a gear request, change visibility or synthesize a release.
     void checkGearStrip(const WindowState &s) {
         if (!s.presented || !s.active || !s.settled || !s.allowed || s.covered ||
-            s.needsCluster() || watchingCamera || !theTouchDevice ||
+            s.assumedPark || s.needsCluster() || watchingCamera || !theTouchDevice ||
             (s.gear != Gear::Park && s.gear != Gear::Drive)) {
             gearStrip = {};
             return;
