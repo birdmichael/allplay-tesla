@@ -237,7 +237,7 @@ func (a *app) auto(now time.Time) byte {
 func healthy() bool {
 	var last [2]int32
 	count := 0
-	for i := 0; i < 90; i++ {
+	for i := 0; i < 150; i++ {
 		time.Sleep(time.Second)
 		ids := [2]int32{receiver.alive(), viewer.alive()}
 		if ids[0] != 0 && ids[1] != 0 && last == ids && strings.Contains(maps(), "/AllPlayView/libAllPlayView.so") {

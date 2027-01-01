@@ -75,8 +75,8 @@ fi
 # A USB-triggered run comes from udev without sshd's inherited XPin exception.
 # Allow the Bm Carplay binaries before launching them.
 if [ -x /usr/bin/xpin ] && [ -e /sys/kernel/security/xpin/control ]; then
-    for xpin_bin in allplay-usb allplay-rootd allplay-btbridge carplay-supervisor carplay-allplay carplay-view; do
-        /usr/bin/xpin exceptions add -i "$base/bin/$xpin_bin" || :
+    for xpin_bin in allplay-usb allplay-updater allplay-rootd allplay-btbridge carplay-supervisor carplay-allplay carplay-view; do
+        [ -e "$base/bin/$xpin_bin" ] && /usr/bin/xpin exceptions add -i "$base/bin/$xpin_bin" || :
     done
 fi
 exe_matches() {
@@ -96,7 +96,7 @@ echo "Starting Bm Carplay USB diagnostics"
 # every deployment. Optional arguments are extra process names as shown by ps comm.
 patch_runmode_helper() (
     LC_ALL=C
-    filter='($2 !~ /^(allplay-rootd|allplay-btbridg|carplay-supervi|carplay-view|carplay-allplay)$/)'
+    filter='($2 !~ /^(allplay-rootd|allplay-btbridg|allplay-updater|carplay-supervi|carplay-view|carplay-allplay)$/)'
     for name in "$@"; do
         case "$name" in
             ''|*[!A-Za-z0-9_.+-]*)
@@ -199,7 +199,7 @@ if [ -x ./allplay-updater ]; then
         fi
     done
     if [ "$updater_running" = false ]; then
-        nohup ./allplay-updater </dev/null >/dev/null 2>&1 &
+        nohup ./allplay-updater >>"$base/updater.log" 2>&1 </dev/null &
     fi
 fi
 
@@ -368,7 +368,9 @@ set -- /sbin/chpst -u "$user" /usr/bin/env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin
     ALLPLAY_COLOR="${ALLPLAY_COLOR-auto}" ALLPLAY_XSHM="${ALLPLAY_XSHM-1}" ALLPLAY_DRI3="${ALLPLAY_DRI3-auto}" \
     ALLPLAY_DRI3_OVERLAP="${ALLPLAY_DRI3_OVERLAP-auto}" ALLPLAY_CHROMA="${ALLPLAY_CHROMA-auto}" \
     ALLPLAY_WIRED="${ALLPLAY_WIRED-0}" ALLPLAY_MEDIA_CARD="${ALLPLAY_MEDIA_CARD-0}" \
-    ALLPLAY_AUDIO_RESEND="${ALLPLAY_AUDIO_RESEND-1}" \
+    ALLPLAY_ASSIST_LABEL="${ALLPLAY_ASSIST_LABEL-0}" ALLPLAY_SPEED="${ALLPLAY_SPEED-0}" ALLPLAY_VA_DOUBLE="${ALLPLAY_VA_DOUBLE-0}" \
+    ALLPLAY_AUDIO_RESEND="${ALLPLAY_AUDIO_RESEND-1}" ALLPLAY_ATOM_AEC="${ALLPLAY_ATOM_AEC-0}" \
+    ALLPLAY_VOICE_RECOVERY="${ALLPLAY_VOICE_RECOVERY-0}" \
     ALLPLAY_SHARED_FRAMES="${ALLPLAY_SHARED_FRAMES-1}" ALLPLAY_PACING="${ALLPLAY_PACING-on}"
 if [ -n "$LIBVA_DRIVER_NAME" ]; then
     set -- "$@" "LIBVA_DRIVER_NAME=$LIBVA_DRIVER_NAME"

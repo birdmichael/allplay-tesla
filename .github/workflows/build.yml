@@ -6,6 +6,14 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      stable:
+        description: "Promote this main build to stable after all packages pass"
+        type: boolean
+        default: false
+      notes:
+        description: "Release notes for the car display"
+        type: string
 
 permissions:
   contents: read
@@ -17,21 +25,30 @@ concurrency:
 
 jobs:
   build:
-    name: Atom 2026.2.11 (${{ matrix.variant }})
+    name: Atom (${{ matrix.variant }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - variant: hosted
             profile: '2026.2.11'
+            firmware: '2026.2.11'
+            kind: hosted
           - variant: full
             profile: '2026.2.11-full'
+            firmware: '2026.2.11'
+            kind: full
+          - variant: atom200
+            profile: 'atom-2026.26.200.11-full'
+            firmware: '2026.26.200.11'
+            kind: full
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       ALLPLAY_BUILD_IMAGE: local/allplay-tesla:ci
       PROFILE: ${{ matrix.profile }}
-      PACKAGE: bm-carplay-atom-2026.2.11-${{ matrix.variant }}-${{ github.sha }}
+      FIRMWARE: ${{ matrix.firmware }}
+      PACKAGE: bm-carplay-atom-${{ matrix.firmware }}-${{ matrix.kind }}-${{ github.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -51,11 +68,41 @@ jobs:
           path: third_party/ffmpeg/libavformat.a
           key: libavformat-linux-amd64-${{ hashFiles('Dockerfile', 'scripts/build-ffmpeg.sh') }}
 
+      - name: Cache pinned WebRTC APM for Atom 200.11
+        if: matrix.variant == 'atom200'
+        id: webrtc-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: build-deps/webrtc-apm
+          key: webrtc-apm-linux-amd64-${{ hashFiles('Dockerfile', 'scripts/build-webrtc-apm.sh') }}
+
+      - name: Build pinned WebRTC APM for Atom 200.11
+        if: matrix.variant == 'atom200' && steps.webrtc-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build
+          bash scripts/build-webrtc-apm.sh
+
       - name: Build FFmpeg and run the release build with tests
         run: |
           bash scripts/build-ffmpeg.sh --docker
+          opts=()
+          if [[ "$FIRMWARE" == 2026.26.200.11 ]]; then
+            opts+=(-DALLPLAY_WEBRTC_DIR=/src/build-deps/webrtc-apm)
+          fi
           bash scripts/build.sh --docker --test --build-dir "ci-$PROFILE" \
-            -DALLPLAY_QTCAR_PROFILE="$PROFILE"
+            -DALLPLAY_QTCAR_PROFILE="$PROFILE" -DALLPLAY_BUILD_NUMBER="$GITHUB_RUN_NUMBER" "${opts[@]}"
+
+      - name: Test and build the standalone updater
+        if: matrix.kind == 'full'
+        working-directory: updater
+        env:
+          VERIFY_KEY: ${{ vars.ALLPLAY_UPDATE_PUBLIC_KEY }}
+          CGO_ENABLED: '0'
+        run: |
+          go test -ldflags="-X allplay/updater.firmware=$FIRMWARE" ./...
+          [[ -z "$VERIFY_KEY" || "$VERIFY_KEY" =~ ^[0-9a-f]{64}$ ]]
+          go build -trimpath -ldflags="-s -w -X main.firmware=$FIRMWARE -X main.publicKey=$VERIFY_KEY -X main.build=$GITHUB_RUN_NUMBER" -o ../build/allplay-updater .
 
       - name: Package and verify the archive without MFi identity
         run: |
@@ -64,6 +111,9 @@ jobs:
             --user "$(id -u):$(id -g)" -e ALLPLAY_SKIP_IDENTITY=1 \
             -v "$PWD:/src:ro" -v "$PWD/build/ci-$PROFILE:/build" -v "$PWD/dist:/dist" \
             "$ALLPLAY_BUILD_IMAGE" cmake --install /build --prefix /dist/allplay-tesla
+          if [[ "$PROFILE" == *-full ]]; then
+            install -m755 build/allplay-updater dist/allplay-tesla/bin/
+          fi
           cd dist
           test ! -e allplay-tesla/identity
           tar -czf "$PACKAGE.tar.gz" allplay-tesla
@@ -98,30 +148,50 @@ jobs:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Download and verify both packages from this run
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Download and verify all packages from this run
         shell: bash
         run: |
           set -euo pipefail
           mkdir dist
           cd dist
-          for variant in full hosted; do
-            name="bm-carplay-atom-2026.2.11-$variant-$GITHUB_SHA"
+          for variant in 2026.2.11-full 2026.2.11-hosted 2026.26.200.11-full; do
+            name="bm-carplay-atom-$variant-$GITHUB_SHA"
             gh run download "$GITHUB_RUN_ID" --name "$name" --dir .
             test -s "$name.tar.gz"
             sha256sum "$name.tar.gz" | cmp - "$name.tar.gz.sha256"
           done
 
-      - name: Publish both packages for this main build
+      - name: Sign the preview manifest
+        if: vars.ALLPLAY_UPDATE_PUBLIC_KEY != ''
+        working-directory: dist
+        env:
+          VERIFY_KEY: ${{ vars.ALLPLAY_UPDATE_PUBLIC_KEY }}
+          SIGNING_KEY: ${{ secrets.ALLPLAY_UPDATE_SIGNING_KEY }}
+          NOTES: ${{ inputs.notes || github.event.head_commit.message }}
+          RELEASE_BUILD: ${{ github.run_number }}
+          RELEASE_SHA: ${{ github.sha }}
+          CHANNEL: preview
+        run: |
+          python3 ../scripts/sign_update.py
+          RELEASE_FIRMWARE=2026.26.200.11 python3 ../scripts/sign_update.py
+
+      - name: Publish all packages for this main build
         shell: bash
         run: |
           set -euo pipefail
           tag="atom-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:10}"
           files=()
-          for variant in full hosted; do
-            archive="dist/bm-carplay-atom-2026.2.11-$variant-$GITHUB_SHA.tar.gz"
+          for variant in 2026.2.11-full 2026.2.11-hosted 2026.26.200.11-full; do
+            archive="dist/bm-carplay-atom-$variant-$GITHUB_SHA.tar.gz"
             files+=("$archive" "$archive.sha256")
           done
 
+          if [[ -f dist/update.json.sig ]]; then
+            files+=(dist/update.json dist/update.json.sig dist/update-2026.26.200.11.json dist/update-2026.26.200.11.json.sig)
+          fi
           # Resume only this run's draft. Never replace published assets.
           if existing=$(gh release view "$tag" --json isDraft,targetCommitish,url 2>/dev/null); then
             if [[ $(jq -r .isDraft <<< "$existing") == false ]]; then
@@ -131,8 +201,8 @@ jobs:
             test "$(jq -r .targetCommitish <<< "$existing")" = "$GITHUB_SHA"
           else
             gh release create "$tag" --target "$GITHUB_SHA" --draft \
-              --title "Bm Carplay · Atom 2026.2.11 · #$GITHUB_RUN_NUMBER" \
-              --notes "Intel Atom MCU2 · 2026.2.11。full 为完整包，hosted 仅供已注册界面的宿主使用。两个包均不含 MFi 身份文件。请核对固件和 SHA-256，安全驻车后按 [安装说明](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md#安装) 操作。"
+              --title "Bm Carplay · Intel Atom · #$GITHUB_RUN_NUMBER" \
+              --notes "Intel Atom MCU2 · 2026.26.200.11 / 2026.2.11。full 为完整包，hosted 仅供已注册界面的宿主使用。所有包均不含 MFi 身份文件。请核对固件和 SHA-256，安全驻车后按 [安装说明](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md#安装) 操作。"
           fi
           gh release upload "$tag" "${files[@]}" --clobber
           gh release view "$tag" --json assets --jq '.assets[].name' | sort > uploaded
@@ -143,3 +213,29 @@ jobs:
           latest=false
           if [[ "$head" == "$GITHUB_SHA" ]]; then latest=true; fi
           gh release edit "$tag" --draft=false --latest="$latest"
+
+      - name: Publish stable pointer for manually approved main build
+        if: inputs.stable && vars.ALLPLAY_UPDATE_PUBLIC_KEY != ''
+        working-directory: dist
+        env:
+          VERIFY_KEY: ${{ vars.ALLPLAY_UPDATE_PUBLIC_KEY }}
+          SIGNING_KEY: ${{ secrets.ALLPLAY_UPDATE_SIGNING_KEY }}
+          NOTES: ${{ inputs.notes }}
+          RELEASE_BUILD: ${{ github.run_number }}
+          RELEASE_SHA: ${{ github.sha }}
+          CHANNEL: stable
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          tag="atom-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:10}"
+          for fw in 2026.2.11 2026.26.200.11; do
+            name="bm-carplay-atom-$fw-full-$GITHUB_SHA.tar.gz"
+            gh release download "$tag" --pattern "$name" --dir published
+            cmp "$name" "published/$name"
+            RELEASE_FIRMWARE="$fw" python3 ../scripts/sign_update.py
+          done
+          if ! gh release view allplay-stable >/dev/null 2>&1; then
+            gh release create allplay-stable --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "AllPlay stable channel" --notes "Signed pointer to the approved Atom full package."
+          fi
+          gh release upload allplay-stable update.json update.json.sig update-2026.26.200.11.json update-2026.26.200.11.json.sig --clobber

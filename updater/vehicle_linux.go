@@ -68,8 +68,34 @@ func value(key string) string {
 	}
 	return strings.TrimSuffix(string(b), "\n")
 }
+var zeroSpeedPattern = regexp.MustCompile(`^"0(\.0+)?"$`)
+
+func invalidValue(v string) bool {
+	return v == "" || v == "<invalid>" || v == `"<invalid>"`
+}
+
+func isParked(speed, gear, parkBrake string) bool {
+	zero := zeroSpeedPattern.MatchString(speed)
+	if zero && gear == `"P"` {
+		return true
+	}
+	// On Atom 2026.26.200.11 while parked/charging, VAPI_shiftState and
+	// VAPI_vehicleSpeed can return <invalid> while VAPI_parkBrakeApplied is true.
+	// Never override a valid non-P gear or non-zero vehicle speed.
+	if (gear == `"P"` || invalidValue(gear)) && (zero || invalidValue(speed)) &&
+		(parkBrake == `"true"` || parkBrake == "true") {
+		return true
+	}
+	return false
+}
+
 func parked() bool {
-	return regexp.MustCompile(`^"0(\.0+)?"$`).MatchString(value("VAPI_vehicleSpeed")) && value("VAPI_shiftState") == `"P"`
+	speed := value("VAPI_vehicleSpeed")
+	gear := value("VAPI_shiftState")
+	if zeroSpeedPattern.MatchString(speed) && gear == `"P"` {
+		return true
+	}
+	return isParked(speed, gear, value("VAPI_parkBrakeApplied"))
 }
 
 type pulse struct {

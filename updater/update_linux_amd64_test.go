@@ -245,3 +245,34 @@ func TestPolicy(t *testing.T) {
 		t.Fatal("new worker")
 	}
 }
+
+func TestParked(t *testing.T) {
+	cases := []struct {
+		name      string
+		speed     string
+		gear      string
+		parkBrake string
+		want      bool
+	}{
+		{"strict-p-zero", `"0"`, `"P"`, "", true},
+		{"strict-p-zero-decimal", `"0.00"`, `"P"`, `"false"`, true},
+		{"atom-invalid-with-park-brake-quoted", "<invalid>", "<invalid>", `"true"`, true},
+		{"atom-invalid-quoted-with-park-brake", `"<invalid>"`, `"<invalid>"`, `"true"`, true},
+		{"atom-empty-with-park-brake-plain", "", "", "true", true},
+		{"zero-speed-invalid-gear-with-brake", `"0"`, "<invalid>", `"true"`, true},
+		{"invalid-speed-p-gear-with-brake", "<invalid>", `"P"`, `"true"`, true},
+		{"invalid-without-park-brake", "<invalid>", "<invalid>", `"false"`, false},
+		{"all-invalid", "<invalid>", "<invalid>", "<invalid>", false},
+		{"drive-hold-rejected", `"0"`, `"D"`, `"true"`, false},
+		{"reverse-rejected", `"0"`, `"R"`, `"true"`, false},
+		{"neutral-rejected", `"0"`, `"N"`, `"true"`, false},
+		{"sna-gear-rejected", `"0"`, `"SNA"`, `"true"`, false},
+		{"nonzero-speed-in-p-rejected", `"1.5"`, `"P"`, `"true"`, false},
+		{"nonzero-speed-invalid-gear-rejected", `"5"`, "<invalid>", `"true"`, false},
+	}
+	for _, tc := range cases {
+		if got := isParked(tc.speed, tc.gear, tc.parkBrake); got != tc.want {
+			t.Errorf("%s: isParked(%q, %q, %q) = %v, want %v", tc.name, tc.speed, tc.gear, tc.parkBrake, got, tc.want)
+		}
+	}
+}

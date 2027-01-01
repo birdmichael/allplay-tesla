@@ -20,7 +20,7 @@ Bm Carplay 直接运行在车机上，无需额外的 CarPlay 盒子。首次配
 > [!IMPORTANT]
 > 本分支面向 **Intel Atom（阿童木）MCU2**。不同固件的 QtCar 界面插件可能不兼容，安装前请先[核对固件和构建配置](#使用前准备)。已安装的用户可以直接查看[首次配对](#首次配对)。
 >
-> 本文以 **2026.2.11** 的完整包为例。构建脚本不会自动识别车辆，省略配置参数会选用上游 AMD 固件的配置。
+> 本文以 **Intel Atom A3950、CN 2026.26.200.11** 完整包为例。请按运行中的三个宿主库选择构建目标。2026.2.11 使用另一套 ABI，两者不能混装。
 
 <p align="center">
   <img src="assets/demo.gif" width="800" alt="CarPlay 功能演示，包含分屏、全屏导航、切歌和倒车后恢复分屏">
@@ -39,13 +39,14 @@ Bm Carplay 直接运行在车机上，无需额外的 CarPlay 盒子。首次配
 
 ### 先核对固件，再选安装包
 
-确认车机为 **Intel Atom / MCU2**，再核对固件版本和 QtCar 实际加载的三个库。可参考[适配指南第 1、2 节](AI_AGENT_GUIDE.md)，在分析机上用 `readelf -n` 读取 `libQtCarGUI`、`libQtCarUIFramework`、`libQtCore` 的 GNU Build ID。使用 2026.2.11 配置时，三项都应与[这份清单](cmake/2026.2.11/qtcar.buildids)一致。任一项不同，请暂停安装并查看[适配其他固件](#适配其他固件)。
+确认车机为 **Intel Atom / MCU2**，再核对固件版本和 QtCar 实际加载的三个库。可参考[适配指南第 1、2 节](AI_AGENT_GUIDE.md)，在分析机上用 `readelf -n` 读取 `libQtCarGUI`、`libQtCarUIFramework`、`libQtCore` 的 GNU Build ID。200.11 对照[这份清单](cmake/qtcar.buildids)，2026.2.11 对照[另一份清单](cmake/2026.2.11/qtcar.buildids)。任一项不同，请暂停安装并查看[适配其他固件](#适配其他固件)。
 
 | 车机环境 | `ALLPLAY_QTCAR_PROFILE` | 包含内容 |
 | --- | --- | --- |
+| Intel MCU2，CN 2026.26.200.11，三库匹配 | `atom-2026.26.200.11-full` | 完整包，含 200.11 兼容性清单、蓝牙桥、UI 与启动组件 |
 | 与 2026.2.11 配置匹配，需要将应用注册到应用栏 | `2026.2.11-full` | 完整包，含界面插件、AppBox 启动器、蓝牙桥、启动脚本和兼容性文件 |
 | 与 2026.2.11 配置匹配，宿主已注册 AllPlayView、提供蓝牙服务和 MFi 身份 | `2026.2.11` | 由宿主管理启动，不含 `inject/`、`restart_media.sh` 和身份文件 |
-| 上游 AMD CN 2026.26.200.11 的参考配置 | `default`（省略参数时使用） | 仅供对照，不能据此判断 Atom 车机兼容 |
+| 本仓库早期开发配置 | `default`（省略参数时使用） | 沿用本仓库的 200.11 布局，不生成完整包兼容性目录。发布时显式选择对应固件 |
 
 完整包还依赖匹配的系统库和 AppBox 配置。Build ID 一致只说明这三个库匹配，蓝牙、热点、音频与车辆信号仍需分别验证。
 
@@ -64,22 +65,22 @@ Bm Carplay 直接运行在车机上，无需额外的 CarPlay 盒子。首次配
 
 ### GitHub Actions 自动编译
 
-推送到 `main` 或向 `main` 提交 PR 时，[Build Atom](https://github.com/birdmichael/allplay-tesla/actions/workflows/build.yml) 会并行编译、测试和校验两个 Atom 2026.2.11 安装包。也可以选择 **Run workflow** 手动构建。
+推送到 `main` 或向 `main` 提交 PR 时，[Build Atom](https://github.com/birdmichael/allplay-tesla/actions/workflows/build.yml) 会并行编译、测试和校验三份安装包，包括 200.11 完整包、2026.2.11 完整包和 hosted 包。也可以选择 **Run workflow** 手动构建。
 
 | 产物名称中的标记 | 适用环境 |
 | --- | --- |
 | `-full-` | 完整安装包，含 AppBox 启动器、启动脚本及配套兼容性文件 |
 | `-hosted-` | [已注册界面包](DEVELOPMENT.md#2026211-已注册界面)，由宿主管理 AllPlayView 的注册和启动 |
 
-**两种自动构建的包均不含 MFi 身份文件**。工作流在安装时设置 `ALLPLAY_SKIP_IDENTITY=1`，并在上传前按各自的文件清单检查压缩包。请在本地保留合法授权的身份文件，无需上传至 GitHub。工作流不会部署到车机。
+**所有自动构建的包均不含 MFi 身份文件**。工作流在安装时设置 `ALLPLAY_SKIP_IDENTITY=1`，并在上传前按各自的文件清单检查压缩包。请在本地保留合法授权的身份文件，无需上传至 GitHub。工作流不会部署到车机。
 
-推送到 `main` 或在 `main` 上手动构建时，两个包都通过测试和校验后，工作流会将它们一起发布到 [GitHub Releases](https://github.com/birdmichael/allplay-tesla/releases)。每次构建的标签格式为 `atom-运行编号-提交号前10位`。重新运行同一次构建不会覆盖已发布的版本。
+推送到 `main` 或在 `main` 上手动构建时，三份包都通过测试和校验后，工作流会将它们一起发布到 [GitHub Releases](https://github.com/birdmichael/allplay-tesla/releases)。每次构建的标签格式为 `atom-运行编号-提交号前10位`。重新运行同一次构建不会覆盖已发布的版本。
 
 从[最新版本](https://github.com/birdmichael/allplay-tesla/releases/latest)下载所需的 `.tar.gz` 和同名 `.tar.gz.sha256`。在 Linux 中运行 `sha256sum -c *.tar.gz.sha256` 校验，再解压 `.tar.gz` 以保留执行权限。
 
 Actions 中的原始 ZIP 保留 14 天。PR 只验证构建和打包，不上传产物或发布 Release。已过时的提交不会替换新版本。
 
-以下步骤适用于 **`2026.2.11-full` 完整包**。已由宿主管理应用注册和启动的环境，请按[已注册界面的构建说明](DEVELOPMENT.md#2026211-已注册界面)操作。仓库里的 Shell 脚本可用 `bash` 调用。
+以下步骤适用于 **`atom-2026.26.200.11-full` 完整包**。已由宿主管理应用注册和启动的环境，请按[已注册界面的构建说明](DEVELOPMENT.md#2026211-已注册界面)操作。仓库里的 Shell 脚本可用 `bash` 调用。
 
 ### 1. 编译
 
@@ -90,9 +91,11 @@ export QT4_INCLUDE=/path/to/qt4
 export ALLPLAY_BUILD_IMAGE=local/allplay-tesla:native-dri3
 
 bash scripts/build-ffmpeg.sh
-bash scripts/build.sh --build-dir atom-2026.2.11-full \
-    -DALLPLAY_QTCAR_PROFILE=2026.2.11-full
+bash scripts/build.sh --build-dir atom-2026.26.200.11-full \
+    -DALLPLAY_QTCAR_PROFILE=atom-2026.26.200.11-full
 ```
+
+需要 WebRTC 回声消除时，在 Linux amd64 上安装 Meson、Ninja、curl 与编译工具，运行 `bash scripts/build-webrtc-apm.sh`，再给上面的构建命令添加 `-DALLPLAY_WEBRTC_DIR=/src/build-deps/webrtc-apm`（Docker）或 `-DALLPLAY_WEBRTC_DIR="$PWD/build-deps/webrtc-apm"`（原生 Linux）。200.11 CI 包包含静态音频处理库。
 
 首次构建需要联网下载 FFmpeg 源码。使用 Docker 时，脚本还会按 [Dockerfile](Dockerfile) 构建缺少的工具链镜像。已有 `third_party/ffmpeg/libavformat.a` 时，脚本会跳过 FFmpeg 编译。**每次运行 `build.sh` 都要显式传入固件配置**，并为不同配置使用独立的构建目录。
 
@@ -103,10 +106,10 @@ bash scripts/build.sh --build-dir atom-2026.2.11-full \
 **Docker（macOS 默认）**
 
 ```sh
-mkdir -p dist/atom-2026.2.11-full
+mkdir -p dist/atom-2026.26.200.11-full
 docker run --rm --platform linux/amd64 --network none \
-    -v "$PWD:/src:ro" -v "$PWD/build/atom-2026.2.11-full:/build" \
-    -v "$PWD/dist/atom-2026.2.11-full:/dist" \
+    -v "$PWD:/src:ro" -v "$PWD/build/atom-2026.26.200.11-full:/build" \
+    -v "$PWD/dist/atom-2026.26.200.11-full:/dist" \
     --user "$(id -u):$(id -g)" "$ALLPLAY_BUILD_IMAGE" \
     cmake --install /build --prefix /dist/allplay-tesla
 ```
@@ -114,11 +117,11 @@ docker run --rm --platform linux/amd64 --network none \
 **Linux x86-64 本机构建**
 
 ```sh
-cmake --install build/atom-2026.2.11-full \
-    --prefix "$PWD/dist/atom-2026.2.11-full/allplay-tesla"
+cmake --install build/atom-2026.26.200.11-full \
+    --prefix "$PWD/dist/atom-2026.26.200.11-full/allplay-tesla"
 ```
 
-检查 `dist/atom-2026.2.11-full/allplay-tesla/`，应包含 `bin/` 下的六个程序、`apps/AllPlayView/`、`inject/`、`compatibility/2026.2.11/`、`restart_media.sh` 和 `bsa-dg-overlay.sh`。
+检查 `dist/atom-2026.26.200.11-full/allplay-tesla/`，应包含 `bin/` 下的六个程序、`apps/AllPlayView/`、`inject/`、`compatibility/2026.26.200.11/`、`restart_media.sh` 和 `bsa-dg-overlay.sh`。
 
 两份身份文件齐全时，打包会自动将它们复制到 `identity/`。缺少文件也可能打包成功，但没有可用身份时 CarPlay 认证会失败。**请勿分享含私钥的包。** 制作不含身份的包时，给 `docker run` 添加 `-e ALLPLAY_SKIP_IDENTITY=1`，或在 Linux 本机的 `cmake --install` 前加 `ALLPLAY_SKIP_IDENTITY=1`。
 
@@ -139,6 +142,18 @@ cmake --install build/atom-2026.2.11-full \
 这里使用的是 `/tmp` 临时运行目录。仅按上述步骤部署不会配置开机自启，车机重启后可能需要重新部署和配对。已有开机副本的车辆还需核对重启时实际加载的版本。
 
 ### 更新与回退
+
+GitHub 发布的 Atom 完整包可通过「高级设置 → 软件更新」检查版本。首次使用需手动安装带签名公钥的完整包，详见[发布配置](updater/README.md)。默认使用稳定版，每 24 小时检查一次，空闲时自动下载。自动安装默认关闭。切换体验版通道会关闭自动安装。此功能独立于原车 OTA。
+
+安装前请挂入 P 挡、停稳并断开投屏，等待至少 10 秒。安装器会自动识别原安装位置。
+
+- 有受支持的自启配置且运行程序与持久副本一致时，更新 `/home/allplay-tesla/live`，下次从该副本启动后生效。
+- 只有临时安装时，更新 `/tmp/allplay-tesla`，重新启动 AllPlay 后生效。车机重启可能清空临时安装及备份。
+- 无法确认来源或两个版本冲突时停止更新。不会自动建立自启或把临时安装迁移到持久目录。
+
+安装和回退都会保留目标目录的身份与配对数据。安装后不强制重启中控。下次启动由升级器检查新版本，验证失败时恢复旧版目录。也可以在软件更新页面手动回退到上一个已备份版本。
+
+**手动更新**
 
 更新前备份当前运行目录、已加载的界面插件、身份和配对数据。如有开机副本和启动配置，也一并备份。不要直接覆盖正在运行的程序。
 
@@ -168,6 +183,10 @@ cmake --install build/atom-2026.2.11-full \
 | 热点共享 | 显示密码或入网二维码。按需开启「共享 SIM 流量」，连接的设备会消耗车载流量。启用「空闲时关闭共享」后，连续 5 分钟未检测到连接时尝试关闭共享，热点保持开启。设备数和流量均为估算值。 |
 | 运行诊断 | 查看渲染路径、最近活跃帧率、接收器资源占用和无线接口，也可点「恢复画面」「恢复声音」或「保存诊断报告」。 |
 
+「手机连接」中，每部支持投屏的手机有独立的「自动回连 / 仅手动」按钮。切换到「仅手动」会保留原车配对和正在使用的会话，下一次仍可点「连接」。该选项限制 AllPlay 发起的蓝牙回连及新蓝牙引导，无法阻止手机利用已知热点直接发起 AirPlay。若要删除车机配对，请使用独立的「取消配对」。
+
+开启「导航与音乐卡片」后重新连接，可按手机提供的数据显示标题、歌手、封面和进度。直播、未提供时长的应用及原车优先状态仍显示输出状态。封面输入上限为 256 KiB。
+
 ### 车机声音和蓝牙媒体
 
 无线 CarPlay 的音乐通过 Wi-Fi 传输。保持手机蓝牙连接即可。使用 Atom 共享混音器时，请先选中原车网易云等网页播放器。CarPlay 开始播放音乐或检测到恢复播放时，如果原车播放器正在播放，AllPlay 会尝试发送一次暂停指令。两次切换之间无需等待。确认原车暂停且车内媒体通道可用后才输出声音。不会自动切换音源或调节原车音量。若原车未响应，请手动暂停原车媒体。
@@ -175,6 +194,24 @@ cmake --install build/atom-2026.2.11-full \
 「快捷控制」和「声音」中的媒体栏显示投屏音乐的输出状态。若正在输出音乐时切到蓝牙或恢复原车播放，AllPlay 会让出通道并尝试向当前 iPhone 发送一次暂停。切回后可手动继续播放。通话、状态不明或音频异常时，可能会静音但不向手机发指令。
 
 没有可用的开关记录时，「车机声音」默认关闭，同时影响 CarPlay 和驻车视频。原车声音和中控正常时，可在「快捷控制」打开。严重音频错误会暂停 AllPlay 的媒体输出，防止反复开关音频通道。若原车也无声或中控卡死，请停止使用投屏，不要反复切换音源或尝试恢复声音。
+
+### Atom 实验选项
+
+完整包的启动脚本读取以下环境变量。仅有支持补包的 AAC 音乐会话默认开启补包。其他选项默认关闭。需要测试时仅对本次启动将目标变量设为 `1`，恢复时移除变量并重新启动。已注册宿主需由宿主传递对应变量。请在驻车状态下逐项核对当前固件，先确认常规无线模式工作正常。
+
+| 变量 | 范围和回退行为 |
+| --- | --- |
+| `ALLPLAY_AUDIO_RESEND` | 已验证且提供控制端口的 102 音乐流允许短时补包。仅等待首个缺口最多 140 ms，迟到的补包会被丢弃。设为 0 恢复普通乱序处理。通话和导航不等待重传。 |
+| `ALLPLAY_ATOM_AEC` | 需要包含 WebRTC APM 的构建。只处理 48 kHz、整 10 ms 的采集块，使用内存中短时的播放参考进行回声消除、降噪和增益控制，处理超时或格式不匹配会旁路。 |
+| `ALLPLAY_BSS_REPAIR` | rootd 在空闲时检查板载 BCM 热点广播。只有同一代热点曾报告 up 后连续两次 down 才判断异常。默认只记录。开启后仅在无投屏、无交接、无已知热点客户端时尝试一次重建，查询失败不会主动重建。 |
+| `ALLPLAY_MEDIA_CARD` | 尝试对接固件本机 ChromiumAdapter 的 XimalayaWeb 媒体源。仅在确认 CarPlay 有可听音乐输出后申请显示。会在本机提供封面，并可能改变原车媒体界面。与驾驶面板卡片开关独立。封面只使用回环地址 18777，端口占用时停止启动卡片，18466 留给原厂 audiod。原车不支持、切歌重复或音源异常时关闭。 |
+| `ALLPLAY_VOICE_RECOVERY` | 手机明确请求非通话麦克风时，打开或采集失败最多重试两次。保留原车免提连接。若应用根本没有请求 CarPlay 麦克风，此设置无法切换其输入源。 |
+| `ALLPLAY_SPEED` | 全屏显示来自车辆运动数据的换算速度，单位 km/h。样本超过 750 ms、倒车或数据无效时隐藏，数值可能与仪表取整不同。 |
+| `ALLPLAY_ASSIST_LABEL` | 需同时开启车速显示。独立线程读取辅助驾驶状态，只有已识别的文字枚举才显示 AP 或 TACC。无读数、状态不明或超时即隐藏。驾驶时以原车仪表和警示为准。 |
+| `ALLPLAY_WIRED` | 启用有线 USB 实验。要求数据口、接收器有权访问的 iPhone USB 节点、可用的空闲接口和 MFi 身份。不会抢断使用中的无线会话。协商完成后仅在无线监听空闲时预留输出，启动超时或拔线释放。失败后重新插拔再试。 |
+| `ALLPLAY_VA_DOUBLE` | VA-API 显示尝试在两张画布间切换。需要额外显存，DRI3 优先级保持不变。遇到卡顿、花屏或资源占用上升时关闭。 |
+
+本地测试范围、兼容性限制与验收项目见 [Atom 扩展验证说明](ATOM-VALIDATION.md)。
 
 ### 调整画面
 
@@ -240,11 +277,11 @@ cmake --install build/atom-2026.2.11-full \
 
 QtCar 插件依赖固件的对象布局和接口，加载时会校验宿主库的 Build ID。固件更新后应重新核对，**不要只替换 Build ID 或混用不同固件的偏移量**，否则可能导致原车界面崩溃。
 
-| 2026.2.11 配置文件 | 用途 |
+| 200.11 配置文件 | 用途 |
 | --- | --- |
-| [qtcar.buildids](cmake/2026.2.11/qtcar.buildids) | 三个宿主库的 GNU Build ID |
-| [qtcar.layout](cmake/2026.2.11/qtcar.layout) | 界面对象大小及方向盘按键等字段的布局 |
-| [qtcar.appbox](cmake/2026.2.11/qtcar.appbox) | 完整包注册应用栏入口时使用的偏移量 |
+| [qtcar.buildids](cmake/qtcar.buildids) | 三个宿主库的 GNU Build ID |
+| [qtcar.layout](cmake/qtcar.layout) | 界面对象大小及方向盘按键等字段的布局 |
+| [qtcar.appbox](cmake/qtcar.appbox) | 完整包注册应用栏入口时使用的偏移量 |
 
 [开发文档](DEVELOPMENT.md)说明了两种 2026.2.11 配置的差异。[偏移量说明](OFFSETS.md)和 [AI 适配指南](AI_AGENT_GUIDE.md)中的 2026.26.200.11 路径、数值和命令是上游参考示例。请以目标固件实际加载的库和所选配置目录为准。
 
@@ -262,5 +299,7 @@ QtCar 插件依赖固件的对象布局和接口，加载时会校验宿主库�
 ## 致谢与许可
 
 本分支基于 [allplay-tesla](https://github.com/pjaxcn/allplay-tesla) 和 [AllPlay](https://github.com/UnmetDecade/AllPlay)。协议实现参考了 [DiPlay](https://github.com/shihabal3amri/DiPlay) 和 xcertplay。详见 [AllPlay 第三方声明](third_party/AllPlay/THIRD_PARTY_NOTICES.zh-CN.md)和[二维码组件许可](third_party/qr/LICENSE)。
+
+部分扩展参考或改编自 XiaoMiku01 和 taylorosie13 的 AllPlay 分支，包含 lwIP 2.2.0 子集。来源与许可见[扩展声明](third_party/allplay-extensions/NOTICE.md)。可用 `carplay-allplay --licenses` 查看随二进制提供的声明。
 
 本项目以 [GPL-3.0](LICENSE) 许可发布。
